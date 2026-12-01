@@ -877,7 +877,7 @@ exports.getTodayOrganizationAttendance = async (req, res) => {
     const search = req.query.search?.trim() || "";
     const statusId = req.query.status_id ? parseInt(req.query.status_id) : null;
 
-    /* ---------------- TODAY ---------------- */
+    /* ---------------- TODAY (IST) ---------------- */
     const [todayRow] = await sequelize.query(
       `
         SELECT
@@ -889,6 +889,34 @@ exports.getTodayOrganizationAttendance = async (req, res) => {
     );
 
     const today = todayRow.today;
+
+    /* ---------------- DATE FILTER ---------------- */
+    const dateParam = req.query.date?.trim() || "";
+
+    if (dateParam) {
+      const isFormatValid = /^\d{4}-\d{2}-\d{2}$/.test(dateParam);
+      const isRealDate =
+        isFormatValid &&
+        new Date(`${dateParam}T00:00:00Z`).toISOString().slice(0, 10) ===
+          dateParam;
+
+      if (!isRealDate) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid date. Use YYYY-MM-DD.",
+        });
+      }
+
+      // String comparison works for YYYY-MM-DD.
+      if (dateParam > today) {
+        return res.status(400).json({
+          success: false,
+          message: "Attendance cannot be viewed for a future date.",
+        });
+      }
+    }
+
+    const attendanceDate = dateParam || today;
 
     /*
      * ============================================================
@@ -944,6 +972,12 @@ exports.getTodayOrganizationAttendance = async (req, res) => {
       `;
     }
 
+    const baseReplacements = {
+      attendanceDate,
+      search: `%${search}%`,
+      statusId,
+    };
+
     /*
      * ============================================================
      * COUNT
@@ -960,7 +994,7 @@ exports.getTodayOrganizationAttendance = async (req, res) => {
 
       LEFT JOIN public.daily_attendance da
         ON TRIM(da.emp_id) = TRIM(o.or_emp_id)
-        AND da.attendance_date = :today
+        AND da.attendance_date = :attendanceDate
 
       LEFT JOIN public.attendence_status ast
         ON ast.id = da.status_id
@@ -970,11 +1004,7 @@ exports.getTodayOrganizationAttendance = async (req, res) => {
     `;
 
     const [countRow] = await sequelize.query(countQuery, {
-      replacements: {
-        today,
-        search: `%${search}%`,
-        statusId,
-      },
+      replacements: baseReplacements,
       type: sequelize.QueryTypes.SELECT,
     });
 
@@ -985,7 +1015,7 @@ exports.getTodayOrganizationAttendance = async (req, res) => {
      * SUMMARY
      * ============================================================
      *
-     * Summary also follows the search/filter.
+     * Summary also follows the search/filter and selected date.
      */
 
     const summaryQuery = `
@@ -1028,7 +1058,7 @@ exports.getTodayOrganizationAttendance = async (req, res) => {
 
       LEFT JOIN public.daily_attendance da
         ON TRIM(da.emp_id) = TRIM(o.or_emp_id)
-        AND da.attendance_date = :today
+        AND da.attendance_date = :attendanceDate
 
       LEFT JOIN public.attendence_status ast
         ON ast.id = da.status_id
@@ -1038,23 +1068,15 @@ exports.getTodayOrganizationAttendance = async (req, res) => {
     `;
 
     const [summaryRow] = await sequelize.query(summaryQuery, {
-      replacements: {
-        today,
-        search: `%${search}%`,
-        statusId,
-      },
+      replacements: baseReplacements,
       type: sequelize.QueryTypes.SELECT,
     });
 
     const attendanceSummary = {
       total_employees: parseInt(summaryRow.total_employees, 10) || 0,
-
       punch_in: parseInt(summaryRow.punch_in, 10) || 0,
-
       punch_out: parseInt(summaryRow.punch_out, 10) || 0,
-
       leave: parseInt(summaryRow.leave, 10) || 0,
-
       absent: parseInt(summaryRow.absent, 10) || 0,
     };
 
@@ -1067,9 +1089,7 @@ exports.getTodayOrganizationAttendance = async (req, res) => {
     const query = `
       SELECT
 
-        (
-          CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata'
-        )::DATE AS attendance_date,
+        CAST(:attendanceDate AS DATE) AS attendance_date,
 
         TRIM(o.or_emp_id) AS emp_id,
 
@@ -1181,7 +1201,7 @@ exports.getTodayOrganizationAttendance = async (req, res) => {
 
       LEFT JOIN public.daily_attendance da
         ON TRIM(da.emp_id) = TRIM(o.or_emp_id)
-        AND da.attendance_date = :today
+        AND da.attendance_date = :attendanceDate
 
       LEFT JOIN public.attendence_status ast
         ON ast.id = da.status_id
@@ -1197,16 +1217,12 @@ exports.getTodayOrganizationAttendance = async (req, res) => {
 
     const rows = await sequelize.query(query, {
       replacements: {
-        today,
-        search: `%${search}%`,
-        statusId,
+        ...baseReplacements,
         limit,
         offset,
       },
       type: sequelize.QueryTypes.SELECT,
     });
-
-    console.log("Attendance Rows Fetched: organization", rows);
 
     /*
      * ============================================================
@@ -1221,7 +1237,6 @@ exports.getTodayOrganizationAttendance = async (req, res) => {
 
       if (totalSeconds > 0) {
         const hours = Math.floor(totalSeconds / 3600);
-
         const minutes = Math.floor((totalSeconds % 3600) / 60);
 
         totalHours =
@@ -1257,34 +1272,23 @@ exports.getTodayOrganizationAttendance = async (req, res) => {
         attendance_date: `${row.attendance_date}T18:30:00.000Z`,
 
         emp_id: row.emp_id,
-
         is_active: row.is_active,
-
         name: row.name,
-
         email: row.email || "-",
-
         punch_in: punchIn,
-
         punch_out: punchOut,
-
         role: row.role,
-
         status_id: row.status_id || null,
-
         status: row.status || "Absent",
 
         /*
          * API STATUS COLORS
          */
         background_color: row.background_color || "#FEE2E2",
-
         font_color: row.font_color || "#991B1B",
 
         total_hours: totalHours,
-
         expected_hours: expectedHours,
-
         profile_image: row.profile_image || "-",
       };
     });
@@ -1298,15 +1302,13 @@ exports.getTodayOrganizationAttendance = async (req, res) => {
     return res.status(200).json({
       success: true,
 
+      date: attendanceDate,
+
       summary: {
         total_employees: attendanceSummary.total_employees,
-
         punch_in: attendanceSummary.punch_in,
-
         punch_out: attendanceSummary.punch_out,
-
         absent: attendanceSummary.absent,
-
         leave: attendanceSummary.leave,
       },
 
@@ -1314,11 +1316,8 @@ exports.getTodayOrganizationAttendance = async (req, res) => {
 
       pagination: {
         currentPage: page,
-
         totalItems: totalItems,
-
         totalPages: Math.ceil(totalItems / limit),
-
         limit: limit,
       },
     });

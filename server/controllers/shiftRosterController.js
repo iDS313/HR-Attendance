@@ -328,6 +328,8 @@ exports.assignShift = async (req, res) => {
       Esr_assignment_type = "MASTER",
     } = req.body;
 
+    console.log("----------assignShift Request Body:", req.body);
+    
     if (!Esr_pr_id || !Esr_shift_id || !Esr_from_date) {
       await transaction.rollback();
       return res.status(400).json({
