@@ -184,6 +184,7 @@ exports.createShift = async (req, res) => {
       Sm_shift_name,
       Sm_start_time,
       Sm_end_time,
+      Sm_CreatedBy,
       Sm_expected_hours = 9.0,
       Sm_half_day_hours = 5.0,
       Sm_grace_in_minutes = 0,
@@ -240,7 +241,7 @@ exports.createShift = async (req, res) => {
       Sm_half_day_after_minutes,
       Sm_early_go_minutes,
       Sm_is_overnight,
-      Sm_CreatedBy: userId,
+      Sm_CreatedBy,
       Sm_IsActive: true,
     });
 
@@ -250,7 +251,7 @@ exports.createShift = async (req, res) => {
         Smd_day_of_week: day.Smd_day_of_week,
         Smd_day_name: day.Smd_day_name,
         Smd_attendance_status_id: day.Smd_attendance_status_id,
-        Smd_CreatedBy: userId,
+        Smd_CreatedBy: Sm_CreatedBy,
         Smd_IsActive: true,
       }));
 
@@ -264,7 +265,7 @@ exports.createShift = async (req, res) => {
         Smb_start_time: item.Smb_start_time,
         Smb_end_time: item.Smb_end_time,
         Smb_is_paid: item.Smb_is_paid === undefined ? true : item.Smb_is_paid,
-        Smb_CreatedBy: userId,
+        Smb_CreatedBy: Sm_CreatedBy,
         Smb_IsActive: true,
       }));
 
@@ -440,6 +441,7 @@ exports.updateShift = async (req, res) => {
       Sm_IsActive,
       days,
       breaks,
+      Sm_UpdatedBy
     } = req.body;
 
     // Reject strings like "false", since they are truthy in JavaScript and SQL
@@ -547,7 +549,7 @@ exports.updateShift = async (req, res) => {
       updateData.Sm_IsActive = Sm_IsActive;
     }
 
-    updateData.Sm_UpdatedBy = userId;
+    updateData.Sm_UpdatedBy = Sm_UpdatedBy !== undefined ? Sm_UpdatedBy : userId;
 
     await shift.update(updateData, {
       transaction,
@@ -567,7 +569,7 @@ exports.updateShift = async (req, res) => {
           Smd_day_of_week: day.Smd_day_of_week,
           Smd_day_name: day.Smd_day_name,
           Smd_attendance_status_id: day.Smd_attendance_status_id,
-          Smd_CreatedBy: userId,
+          Smd_CreatedBy: day.Smd_CreatedBy !== undefined ? day.Smd_CreatedBy : userId,
           Smd_IsActive:
             day.Smd_IsActive === undefined ? true : day.Smd_IsActive,
         }));
@@ -593,7 +595,7 @@ exports.updateShift = async (req, res) => {
           Smb_start_time: item.Smb_start_time,
           Smb_end_time: item.Smb_end_time,
           Smb_is_paid: item.Smb_is_paid === undefined ? true : item.Smb_is_paid,
-          Smb_CreatedBy: userId,
+          Smb_CreatedBy: item.Smb_CreatedBy !== undefined ? item.Smb_CreatedBy : userId,
           Smb_IsActive:
             item.Smb_IsActive === undefined ? true : item.Smb_IsActive,
         }));
