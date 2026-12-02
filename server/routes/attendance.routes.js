@@ -1302,10 +1302,12 @@ router.get("/late-early-report", auth, isAdmin, async (req, res) => {
       });
     }
 
-    /*
+        /*
      * =========================================================
      * FILTERS
-     * Only rows with a late arrival or an early go.
+     * all   -> late arrival OR early go
+     * late  -> late arrival only
+     * early -> early go only
      * =========================================================
      */
 
@@ -1353,7 +1355,7 @@ router.get("/late-early-report", auth, isAdmin, async (req, res) => {
      * =========================================================
      */
 
-    const { rows: summaryRows } = await db.query(
+       const { rows: summaryRows } = await db.query(
       `
       SELECT
         COUNT(*) AS total,
@@ -1365,7 +1367,7 @@ router.get("/late-early-report", auth, isAdmin, async (req, res) => {
       ${fromClause}
       WHERE ${where}
       `,
-      { bind: undefined, replacements: undefined, ...{} } && params,
+      params,
     );
 
     const s = summaryRows[0];

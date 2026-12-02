@@ -1,6 +1,19 @@
 const BACKFILL_START_DATE =
   process.env.ATTENDANCE_BACKFILL_START_DATE || "2025-07-01";
 
+// Outgoing grace used when an employee has no active shift.
+// attendance_settings has no grace-out column, so this is configured here.
+const FALLBACK_GRACE_OUT_MINUTES = Number.isFinite(
+  parseInt(process.env.ATTENDANCE_FALLBACK_GRACE_OUT_MINUTES, 10)
+)
+  ? parseInt(process.env.ATTENDANCE_FALLBACK_GRACE_OUT_MINUTES, 10)
+  : 30;
+
+/*
+ * All timestamps are IST wall-clock values stored in "timestamp without
+ * time zone" columns. punch_time (timestamptz) is converted once to IST in
+ * punch_data; everything after that works on IST local time.
+ */
 async function generateWeeklyAttendance(client) {
   const query = `
 WITH current_day AS
@@ -10,6 +23,48 @@ WITH current_day AS
       CURRENT_TIMESTAMP
       AT TIME ZONE 'Asia/Kolkata'
     )::DATE AS attendance_date
+),
+
+/*
+ * Fallback rules used when an employee has no active shift
+ * for the date. Taken from the active attendance_settings row.
+ */
+default_settings AS
+(
+  SELECT
+    s.office_start_time AS start_time,
+    s.office_end_time   AS end_time,
+
+    (s.office_end_time <= s.office_start_time) AS is_overnight,
+
+    COALESCE(s.grace_period_minutes, 0) AS grace_in_minutes,
+    ${FALLBACK_GRACE_OUT_MINUTES}::INTEGER AS grace_out_minutes,
+    COALESCE(s.early_go_minutes, 0) AS early_go_minutes,
+    s.half_day_after_minutes AS half_day_after_minutes,
+
+    ROUND(
+      (
+        (
+          EXTRACT(EPOCH FROM (s.office_end_time - s.office_start_time))
+          +
+          CASE
+            WHEN s.office_end_time <= s.office_start_time
+              THEN 86400
+            ELSE 0
+          END
+        )
+        / 3600.0
+      )::NUMERIC,
+      2
+    ) AS expected_hours
+
+  FROM public.attendance_settings s
+
+  WHERE COALESCE(s.is_active, TRUE) = TRUE
+
+  ORDER BY s.id DESC
+
+  LIMIT 1
 ),
 
 punch_data AS
@@ -192,11 +247,51 @@ stale_punch_candidates AS
   ) d(attendance_date)
 ),
 
-stale_resolved AS
+/*
+ * Resolves the shift (or the settings fallback) for each
+ * stale candidate so the punch window can be checked.
+ */
+stale_shift AS
 (
-  SELECT DISTINCT
+  SELECT
     spc.emp_id,
-    spc.attendance_date
+    spc.attendance_date,
+    spc.punch_local,
+    spc.created_at,
+
+    o.or_joining_date,
+    o.or_leaving_date,
+    o.or_is_active,
+
+    CASE
+      WHEN sm.sm_shift_id IS NOT NULL
+        THEN sm.sm_start_time
+      ELSE ds.start_time
+    END AS start_time,
+
+    CASE
+      WHEN sm.sm_shift_id IS NOT NULL
+        THEN sm.sm_end_time
+      ELSE ds.end_time
+    END AS end_time,
+
+    CASE
+      WHEN sm.sm_shift_id IS NOT NULL
+        THEN COALESCE(sm.sm_is_overnight, FALSE)
+      ELSE COALESCE(ds.is_overnight, FALSE)
+    END AS is_overnight,
+
+    CASE
+      WHEN sm.sm_shift_id IS NOT NULL
+        THEN COALESCE(sm.sm_grace_in_minutes, 0)
+      ELSE ds.grace_in_minutes
+    END AS grace_in_minutes,
+
+    CASE
+      WHEN sm.sm_shift_id IS NOT NULL
+        THEN COALESCE(sm.sm_grace_out_minutes, 0)
+      ELSE ds.grace_out_minutes
+    END AS grace_out_minutes
 
   FROM stale_punch_candidates spc
 
@@ -233,42 +328,54 @@ stale_resolved AS
     LIMIT 1
   ) r ON TRUE
 
-  JOIN public.shift_master sm
+  LEFT JOIN public.shift_master sm
     ON sm.sm_shift_id =
        r.esr_shift_id
 
    AND sm.sm_isactive = TRUE
 
+  LEFT JOIN default_settings ds
+    ON TRUE
+),
+
+stale_resolved AS
+(
+  SELECT DISTINCT
+    ss.emp_id,
+    ss.attendance_date
+
+  FROM stale_shift ss
+
   WHERE COALESCE(
-    o.or_is_active,
+    ss.or_is_active,
     TRUE
   ) = TRUE
 
     AND
     (
-      o.or_joining_date IS NULL
-      OR o.or_joining_date <=
-         spc.attendance_date
+      ss.or_joining_date IS NULL
+      OR ss.or_joining_date <=
+         ss.attendance_date
     )
 
     AND
     (
-      o.or_leaving_date IS NULL
-      OR o.or_leaving_date >=
-         spc.attendance_date
+      ss.or_leaving_date IS NULL
+      OR ss.or_leaving_date >=
+         ss.attendance_date
     )
 
-    AND spc.punch_local BETWEEN
+    AND ss.start_time IS NOT NULL
+    AND ss.end_time IS NOT NULL
+
+    AND ss.punch_local BETWEEN
 
     (
-      spc.attendance_date
-      + sm.sm_start_time
+      ss.attendance_date
+      + ss.start_time
       -
       MAKE_INTERVAL(
-        mins => COALESCE(
-          sm.sm_grace_in_minutes,
-          0
-        )
+        mins => ss.grace_in_minutes
       )
     )
 
@@ -276,26 +383,20 @@ stale_resolved AS
 
     (
       CASE
-        WHEN COALESCE(
-          sm.sm_is_overnight,
-          FALSE
-        ) = TRUE
+        WHEN ss.is_overnight = TRUE
 
         THEN
-          spc.attendance_date
+          ss.attendance_date
           + INTERVAL '1 day'
-          + sm.sm_end_time
+          + ss.end_time
 
         ELSE
-          spc.attendance_date
-          + sm.sm_end_time
+          ss.attendance_date
+          + ss.end_time
       END
       +
       MAKE_INTERVAL(
-        mins => COALESCE(
-          sm.sm_grace_out_minutes,
-          0
-        )
+        mins => ss.grace_out_minutes
       )
     )
 
@@ -305,13 +406,13 @@ stale_resolved AS
       FROM public.weekly_attendance wa
 
       WHERE wa.emp_id =
-            spc.emp_id
+            ss.emp_id
 
         AND wa.attendance_date =
-            spc.attendance_date
+            ss.attendance_date
 
         AND wa.updated_at >=
-            spc.created_at
+            ss.created_at
     )
 ),
 
@@ -379,6 +480,10 @@ employees AS
     )
 ),
 
+/*
+ * Shift for the day. If there is no active shift, the
+ * attendance_settings values are used instead.
+ */
 employee_shift AS
 (
   SELECT
@@ -390,17 +495,62 @@ employee_shift AS
     r.esr_shift_id,
     r.esr_assignment_type,
 
-    sm.sm_shift_code,
-    sm.sm_shift_name,
-    sm.sm_start_time,
-    sm.sm_end_time,
-    sm.sm_grace_in_minutes,
-    sm.sm_grace_out_minutes,
-    sm.sm_half_day_after_minutes,
-    sm.sm_expected_hours,
-    sm.sm_half_day_hours,
-    sm.sm_early_go_minutes,
-    sm.sm_is_overnight,
+    (sm.sm_shift_id IS NOT NULL) AS has_shift,
+
+    CASE
+      WHEN sm.sm_shift_id IS NOT NULL
+        THEN sm.sm_start_time
+      ELSE ds.start_time
+    END AS start_time,
+
+    CASE
+      WHEN sm.sm_shift_id IS NOT NULL
+        THEN sm.sm_end_time
+      ELSE ds.end_time
+    END AS end_time,
+
+    CASE
+      WHEN sm.sm_shift_id IS NOT NULL
+        THEN COALESCE(sm.sm_is_overnight, FALSE)
+      ELSE COALESCE(ds.is_overnight, FALSE)
+    END AS is_overnight,
+
+    CASE
+      WHEN sm.sm_shift_id IS NOT NULL
+        THEN COALESCE(sm.sm_grace_in_minutes, 0)
+      ELSE ds.grace_in_minutes
+    END AS grace_in_minutes,
+
+    CASE
+      WHEN sm.sm_shift_id IS NOT NULL
+        THEN COALESCE(sm.sm_grace_out_minutes, 0)
+      ELSE ds.grace_out_minutes
+    END AS grace_out_minutes,
+
+    CASE
+      WHEN sm.sm_shift_id IS NOT NULL
+        THEN COALESCE(sm.sm_early_go_minutes, 0)
+      ELSE ds.early_go_minutes
+    END AS early_go_minutes,
+
+    CASE
+      WHEN sm.sm_shift_id IS NOT NULL
+        THEN sm.sm_half_day_after_minutes
+      ELSE ds.half_day_after_minutes
+    END AS half_day_after_minutes,
+
+    -- Settings table has no half-day hours, so the fallback is NULL
+    CASE
+      WHEN sm.sm_shift_id IS NOT NULL
+        THEN sm.sm_half_day_hours
+      ELSE NULL
+    END AS half_day_hours,
+
+    CASE
+      WHEN sm.sm_shift_id IS NOT NULL
+        THEN sm.sm_expected_hours
+      ELSE ds.expected_hours
+    END AS expected_hours,
 
     smd.smd_shift_day_id,
     smd.smd_day_of_week,
@@ -454,34 +604,69 @@ employee_shift AS
        )::INTEGER
 
    AND smd.smd_isactive = TRUE
+
+  LEFT JOIN default_settings ds
+    ON TRUE
 ),
 
-shift_rule AS
+shift_base AS
 (
   SELECT
-    es.*,
+    es.emp_id,
+    es.attendance_date,
+    es.pr_id,
+
+    es.esr_roster_id,
+    es.esr_shift_id,
+    es.has_shift,
+
+    es.start_time,
+    es.end_time,
+    es.is_overnight,
+
+    es.grace_in_minutes,
+    es.grace_out_minutes,
+    es.early_go_minutes,
+    es.half_day_after_minutes,
+    es.half_day_hours,
+    es.expected_hours,
+
+    es.smd_attendance_status_id,
 
     es.attendance_date
-    + es.sm_start_time
+    + es.start_time
     AS expected_start,
 
     CASE
-      WHEN COALESCE(
-        es.sm_is_overnight,
-        FALSE
-      ) = TRUE
+      WHEN es.is_overnight = TRUE
 
       THEN
         es.attendance_date
         + INTERVAL '1 day'
-        + es.sm_end_time
+        + es.end_time
 
       ELSE
         es.attendance_date
-        + es.sm_end_time
+        + es.end_time
     END AS expected_end
 
   FROM employee_shift es
+),
+
+/*
+ * Midpoint of the day's shift. A punch before the midpoint can be an
+ * arrival; a punch after it can only be an exit.
+ */
+shift_rule AS
+(
+  SELECT
+    sb.*,
+
+    sb.expected_start
+    + ((sb.expected_end - sb.expected_start) / 2.0)
+    AS punch_midpoint
+
+  FROM shift_base sb
 ),
 
 holiday_info AS
@@ -583,31 +768,21 @@ statuses AS
   WHERE is_active = TRUE
 ),
 
-punches AS
+/*
+ * Punches that fall inside each day's window
+ * (shift start - grace in, to shift end + grace out).
+ */
+punch_window AS
 (
   SELECT
     sr.emp_id,
     sr.attendance_date,
-
-    MIN(
-      pd.punch_local
-    ) AS punch_in,
-
-    CASE
-      WHEN MIN(pd.punch_local) IS NULL
-        THEN NULL
-
-      WHEN MIN(pd.punch_local) =
-           MAX(pd.punch_local)
-        THEN NULL
-
-      ELSE
-        MAX(pd.punch_local)
-    END AS punch_out
+    sr.punch_midpoint,
+    pd.punch_local
 
   FROM shift_rule sr
 
-  LEFT JOIN punch_data pd
+  JOIN punch_data pd
     ON pd.emp_id =
        sr.emp_id
 
@@ -618,7 +793,7 @@ punches AS
      -
      MAKE_INTERVAL(
        mins => COALESCE(
-         sr.sm_grace_in_minutes,
+         sr.grace_in_minutes,
          0
        )
      )
@@ -631,15 +806,86 @@ punches AS
      +
      MAKE_INTERVAL(
        mins => COALESCE(
-         sr.sm_grace_out_minutes,
+         sr.grace_out_minutes,
          0
        )
      )
    )
+),
+
+/*
+ * Arrival = first punch before the midpoint of the shift.
+ * A lone punch after the midpoint is not an arrival.
+ */
+punch_in_calc AS
+(
+  SELECT
+    pw.emp_id,
+    pw.attendance_date,
+
+    MIN(pw.punch_local)
+      FILTER (WHERE pw.punch_local < pw.punch_midpoint)
+    AS punch_in
+
+  FROM punch_window pw
 
   GROUP BY
+    pw.emp_id,
+    pw.attendance_date
+),
+
+/*
+ * Exit = last punch after the arrival (and inside the window).
+ */
+punch_out_calc AS
+(
+  SELECT
+    pw.emp_id,
+    pw.attendance_date,
+
+    MAX(pw.punch_local) AS punch_out
+
+  FROM punch_window pw
+
+  JOIN punch_in_calc pic
+    ON pic.emp_id =
+       pw.emp_id
+
+   AND pic.attendance_date =
+       pw.attendance_date
+
+  WHERE pic.punch_in IS NOT NULL
+    AND pw.punch_local > pic.punch_in
+
+  GROUP BY
+    pw.emp_id,
+    pw.attendance_date
+),
+
+punches AS
+(
+  SELECT
     sr.emp_id,
-    sr.attendance_date
+    sr.attendance_date,
+
+    pic.punch_in,
+    poc.punch_out
+
+  FROM shift_rule sr
+
+  LEFT JOIN punch_in_calc pic
+    ON pic.emp_id =
+       sr.emp_id
+
+   AND pic.attendance_date =
+       sr.attendance_date
+
+  LEFT JOIN punch_out_calc poc
+    ON poc.emp_id =
+       sr.emp_id
+
+   AND poc.attendance_date =
+       sr.attendance_date
 ),
 
 leave_info AS
@@ -698,18 +944,15 @@ calculated AS
       WHEN h.holiday_id IS NOT NULL
         THEN INTERVAL '0'
 
-      WHEN sr.esr_shift_id IS NULL
-        THEN INTERVAL '0'
-
       WHEN sr.smd_attendance_status_id =
            sid.weekly_off_id
         THEN INTERVAL '0'
 
-      WHEN sr.sm_expected_hours IS NULL
+      WHEN sr.expected_hours IS NULL
         THEN INTERVAL '0'
 
       ELSE
-        sr.sm_expected_hours *
+        sr.expected_hours *
         INTERVAL '1 hour'
     END AS expected_hours,
 
@@ -772,7 +1015,7 @@ calculated AS
              +
              MAKE_INTERVAL(
                mins => COALESCE(
-                 sr.sm_grace_in_minutes,
+                 sr.grace_in_minutes,
                  0
                )
              )
@@ -841,7 +1084,7 @@ calculated AS
              -
              MAKE_INTERVAL(
                mins => COALESCE(
-                 sr.sm_early_go_minutes,
+                 sr.early_go_minutes,
                  0
                )
              )
@@ -858,9 +1101,6 @@ calculated AS
       WHEN li.leave_request_id IS NOT NULL
         THEN sid.leave_id
 
-      WHEN sr.esr_shift_id IS NULL
-        THEN sid.absent_id
-
       WHEN sr.smd_attendance_status_id =
            sid.weekly_off_id
         THEN sid.weekly_off_id
@@ -876,7 +1116,7 @@ calculated AS
       WHEN p.punch_in IS NULL
         THEN sid.absent_id
 
-      WHEN sr.sm_half_day_after_minutes IS NOT NULL
+      WHEN sr.half_day_after_minutes IS NOT NULL
            AND sr.expected_start IS NOT NULL
            AND p.punch_in >=
            (
@@ -884,7 +1124,7 @@ calculated AS
              +
              MAKE_INTERVAL(
                mins =>
-               sr.sm_half_day_after_minutes
+               sr.half_day_after_minutes
              )
            )
         THEN sid.half_day_id
@@ -892,7 +1132,7 @@ calculated AS
       WHEN p.punch_out IS NULL
         THEN sid.working_id
 
-      WHEN sr.sm_half_day_hours IS NOT NULL
+      WHEN sr.half_day_hours IS NOT NULL
            AND
            (
              EXTRACT(
@@ -904,10 +1144,10 @@ calculated AS
              ) / 3600
            )
            <
-           sr.sm_half_day_hours
+           sr.half_day_hours
         THEN sid.half_day_id
 
-      WHEN sr.sm_expected_hours IS NOT NULL
+      WHEN sr.expected_hours IS NOT NULL
            AND
            (
              EXTRACT(
@@ -919,7 +1159,7 @@ calculated AS
              ) / 3600
            )
            >=
-           sr.sm_expected_hours
+           sr.expected_hours
         THEN sid.present_id
 
       ELSE sid.working_id
