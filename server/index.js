@@ -58,6 +58,9 @@ const employeeDetailsRoutes = require("./routes/employee.routes");
 const attendanceRegularizationRoutes = require("./routes/attendanceRegularizationRoutes");
 const empshiftRoutes =  require("./routes/shiftRoutes");
 const shiftRosterRoutes =  require("./routes/shiftRosterRoutes");
+const missingPunchRoutes = require("./routes/missingPunch.routes");
+
+
 
 
 require("./cron/attendance.cron");
@@ -178,6 +181,7 @@ app.use("/api/attendance-regularization", attendanceRegularizationRoutes);
 app.use("/api/employee", employeeDetailsRoutes);
 app.use("/api/shifts",  empshiftRoutes);
 app.use("/api/shift-roster", shiftRosterRoutes);
+app.use("/api/attendance", missingPunchRoutes);
 
 app.get("/health", async (req, res) => {
   try {
