@@ -536,7 +536,7 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
         Math.round(
           (new Date(`${weekEnd}T00:00:00Z`) -
             new Date(`${weekStart}T00:00:00Z`)) /
-            (1000 * 60 * 60 * 24),
+          (1000 * 60 * 60 * 24),
         ) + 1;
 
       if (rangeDays > MAX_RANGE_DAYS) {
@@ -570,7 +570,7 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
       today = istToday;
       fromDate = shiftYmd(istToday, -(WEEK_SPAN_DAYS - 1));
     }
-    
+
 
     /*
      * =========================================================
@@ -599,11 +599,11 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
 
     const totalItems = parseInt(countResult.rows[0].total, 10);
 
-      /*
-     * =========================================================
-     * ATTENDANCE SUMMARY (for the selected end date)
-     * =========================================================
-     */
+    /*
+   * =========================================================
+   * ATTENDANCE SUMMARY (for the selected end date)
+   * =========================================================
+   */
 
     const todayAttendanceQuery = `
       WITH active_employees AS (
@@ -998,18 +998,18 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
     const formattedRows = rows.map((row) => {
       const punchIn = row.punch_in
         ? new Date(row.punch_in).toLocaleTimeString("en-IN", {
-            hour: "2-digit",
-            minute: "2-digit",
-            hour12: true,
-          })
+          hour: "2-digit",
+          minute: "2-digit",
+          hour12: true,
+        })
         : "-";
 
       const punchOut = row.punch_out
         ? new Date(row.punch_out).toLocaleTimeString("en-IN", {
-            hour: "2-digit",
-            minute: "2-digit",
-            hour12: true,
-          })
+          hour: "2-digit",
+          minute: "2-digit",
+          hour12: true,
+        })
         : "-";
 
       return {
@@ -1302,14 +1302,14 @@ router.get("/late-early-report", auth, isAdmin, async (req, res) => {
       });
     }
 
-        /*
-     * =========================================================
-     * FILTERS
-     * all   -> late arrival OR early go
-     * late  -> late arrival only
-     * early -> early go only
-     * =========================================================
-     */
+    /*
+ * =========================================================
+ * FILTERS
+ * all   -> late arrival OR early go
+ * late  -> late arrival only
+ * early -> early go only
+ * =========================================================
+ */
 
     const params = [rangeStart, rangeEnd];
     let where = `
@@ -1355,7 +1355,7 @@ router.get("/late-early-report", auth, isAdmin, async (req, res) => {
      * =========================================================
      */
 
-       const { rows: summaryRows } = await db.query(
+    const { rows: summaryRows } = await db.query(
       `
       SELECT
         COUNT(*) AS total,
@@ -1419,11 +1419,11 @@ router.get("/late-early-report", auth, isAdmin, async (req, res) => {
     const formatTime = (value) =>
       value
         ? new Date(value).toLocaleTimeString("en-IN", {
-            hour: "2-digit",
-            minute: "2-digit",
-            hour12: true,
-            timeZone: "Asia/Kolkata",
-          })
+          hour: "2-digit",
+          minute: "2-digit",
+          hour12: true,
+          timeZone: "Asia/Kolkata",
+        })
         : null;
 
     const formatMinutes = (m) => {
@@ -1493,4 +1493,729 @@ router.get("/late-early-report", auth, isAdmin, async (req, res) => {
   }
 });
 
+router.get("/incorrect-punch-report", auth, isAdmin, async (req, res) => {
+  try {
+    const period = (req.query.period || "monthly").toLowerCase();
+    const type = (req.query.type || "all").toLowerCase();
+    const search = req.query.search?.trim() || "";
+    const dateParam = req.query.date?.trim() || "";
+    const page = Math.max(parseInt(req.query.page) || 1, 1);
+    const limit = Math.min(Math.max(parseInt(req.query.limit) || 10, 1), 500);
+    const offset = (page - 1) * limit;
+
+    /*
+     * =========================================================
+     * VALIDATION
+     * =========================================================
+     */
+
+    if (!["daily", "weekly", "monthly"].includes(period)) {
+      return res.status(400).json({
+        success: false,
+        message: "period must be daily, weekly or monthly",
+      });
+    }
+
+    if (!["all", "late", "early", "single"].includes(type)) {
+      return res.status(400).json({
+        success: false,
+        message: "type must be all, late, early or single",
+      });
+    }
+
+    const isValidYmd = (value) => {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+      const d = new Date(`${value}T00:00:00Z`);
+      return !isNaN(d.getTime()) && d.toISOString().slice(0, 10) === value;
+    };
+
+    if (dateParam && !isValidYmd(dateParam)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid date. Use YYYY-MM-DD.",
+      });
+    }
+
+    /*
+     * =========================================================
+     * RESOLVE RANGE (computed in the database, IST)
+     * =========================================================
+     */
+
+    const { rows: ctxRows } = await db.query(
+      `
+      WITH today AS (
+        SELECT (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::DATE AS d
+      ),
+      anchor AS (
+        SELECT COALESCE(NULLIF($1, '')::DATE, (SELECT d FROM today)) AS d
+      )
+      SELECT
+        TO_CHAR((SELECT d FROM today), 'YYYY-MM-DD') AS today,
+
+        TO_CHAR(
+          CASE $2
+            WHEN 'daily' THEN anchor.d
+            WHEN 'weekly' THEN anchor.d - (EXTRACT(ISODOW FROM anchor.d)::INT - 1)
+            ELSE DATE_TRUNC('month', anchor.d)::DATE
+          END,
+          'YYYY-MM-DD'
+        ) AS range_start,
+
+        TO_CHAR(
+          CASE $2
+            WHEN 'daily' THEN anchor.d
+            WHEN 'weekly' THEN anchor.d - (EXTRACT(ISODOW FROM anchor.d)::INT - 1) + 6
+            ELSE (DATE_TRUNC('month', anchor.d) + INTERVAL '1 month - 1 day')::DATE
+          END,
+          'YYYY-MM-DD'
+        ) AS range_end
+
+      FROM anchor
+      `,
+      [dateParam, period],
+    );
+
+    const { today, range_start: rangeStart, range_end: rangeEnd } = ctxRows[0];
+
+    if (dateParam && dateParam > today) {
+      return res.status(400).json({
+        success: false,
+        message: "Report cannot be generated for a future date.",
+      });
+    }
+
+    /*
+     * =========================================================
+     * FILTERS
+     * single punch = attendance status "Working"
+     * (the frontend displays this status as "Single Punch")
+     * =========================================================
+     */
+
+    const SINGLE_PUNCH_SQL = `(
+  ast.status_name = 'Working'
+  AND wa.attendance_date < (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::DATE
+)`;
+
+    const params = [rangeStart, rangeEnd];
+    let where = `
+      wa.attendance_date BETWEEN $1::DATE AND $2::DATE
+      AND COALESCE(o.or_is_active, FALSE) = TRUE
+    `;
+
+    if (type === "late") {
+      where += ` AND wa.is_late_arrived = TRUE`;
+    } else if (type === "early") {
+      where += ` AND wa.is_early_gone = TRUE`;
+    } else if (type === "single") {
+      where += ` AND ${SINGLE_PUNCH_SQL}`;
+    } else {
+      where += ` AND (
+        wa.is_late_arrived = TRUE
+        OR wa.is_early_gone = TRUE
+        OR ${SINGLE_PUNCH_SQL}
+      )`;
+    }
+
+    if (search) {
+      params.push(`%${search}%`);
+      const n = params.length;
+      where += `
+        AND (
+          TRIM(wa.emp_id) ILIKE $${n}
+          OR TRIM(CONCAT_WS(' ', p.pr_first_name, p.pr_last_name)) ILIKE $${n}
+        )
+      `;
+    }
+
+    const fromClause = `
+      FROM public.weekly_attendance wa
+
+      INNER JOIN public.organizations o
+        ON TRIM(o.or_emp_id) = TRIM(wa.emp_id)
+
+      INNER JOIN public.personal p
+        ON p.pr_id = o.pr_id
+
+      LEFT JOIN public.attendence_status ast
+        ON ast.id = wa.status_id
+    `;
+
+    /*
+     * =========================================================
+     * SUMMARY
+     * =========================================================
+     */
+
+    const { rows: summaryRows } = await db.query(
+      `
+      SELECT
+        COUNT(*) AS total,
+        COUNT(*) FILTER (WHERE wa.is_late_arrived = TRUE) AS late_count,
+        COUNT(*) FILTER (WHERE wa.is_early_gone = TRUE) AS early_count,
+        COUNT(*) FILTER (WHERE ${SINGLE_PUNCH_SQL}) AS single_count,
+        COALESCE(SUM(wa.late_arrival) FILTER (WHERE wa.is_late_arrived = TRUE), 0) AS late_minutes,
+        COALESCE(SUM(wa.early_go) FILTER (WHERE wa.is_early_gone = TRUE), 0) AS early_minutes,
+        COUNT(DISTINCT TRIM(wa.emp_id)) AS employees
+      ${fromClause}
+      WHERE ${where}
+      `,
+      params,
+    );
+
+    const s = summaryRows[0];
+    const totalItems = parseInt(s.total, 10) || 0;
+    const lateMinutes = Number(s.late_minutes) || 0;
+    const earlyMinutes = Number(s.early_minutes) || 0;
+
+    /*
+     * =========================================================
+     * LIST
+     * =========================================================
+     */
+
+    const listParams = [...params, limit, offset];
+    const limitIdx = listParams.length - 1;
+    const offsetIdx = listParams.length;
+
+    const { rows } = await db.query(
+      `
+      SELECT
+        TO_CHAR(wa.attendance_date, 'YYYY-MM-DD') AS date,
+        TRIM(wa.emp_id) AS emp_id,
+        TRIM(CONCAT_WS(' ', p.pr_first_name, p.pr_last_name)) AS name,
+        wa.punch_in,
+        wa.punch_out,
+        TO_CHAR(wa.expected_hours, 'HH24:MI') AS expected_hours,
+        COALESCE(wa.late_arrival, 0) AS late_minutes,
+        COALESCE(wa.is_late_arrived, FALSE) AS is_late_arrived,
+        COALESCE(wa.early_go, 0) AS early_minutes,
+        COALESCE(wa.is_early_gone, FALSE) AS is_early_gone,
+        (${SINGLE_PUNCH_SQL}) AS is_single_punch,
+        ast.status_name AS status,
+        ast.background_color,
+        ast.font_color
+      ${fromClause}
+      WHERE ${where}
+      ORDER BY wa.attendance_date DESC, TRIM(wa.emp_id) ASC
+      LIMIT $${limitIdx}
+      OFFSET $${offsetIdx}
+      `,
+      listParams,
+    );
+
+    /*
+     * =========================================================
+     * FORMAT
+     * =========================================================
+     */
+
+    const formatTime = (value) =>
+      value
+        ? new Date(value).toLocaleTimeString("en-IN", {
+          hour: "2-digit",
+          minute: "2-digit",
+          hour12: true,
+          timeZone: "Asia/Kolkata",
+        })
+        : null;
+
+    const formatMinutes = (m) => {
+      const n = Number(m) || 0;
+      if (n <= 0) return "-";
+      const h = Math.floor(n / 60);
+      const min = n % 60;
+      return h > 0 ? `${h}h ${String(min).padStart(2, "0")}m` : `${min}m`;
+    };
+
+    const data = rows.map((row) => {
+      const issues = [];
+      if (row.is_late_arrived) issues.push("late");
+      if (row.is_early_gone) issues.push("early_go");
+      if (row.is_single_punch) issues.push("single_punch");
+
+      return {
+        date: row.date,
+        emp_id: row.emp_id,
+        name: row.name || "-",
+        punch_in: formatTime(row.punch_in),
+        punch_out: formatTime(row.punch_out),
+        expected_hours: row.expected_hours || "00:00",
+        issues,
+        late: {
+          flagged: row.is_late_arrived,
+          minutes: Number(row.late_minutes) || 0,
+          label: formatMinutes(row.late_minutes),
+        },
+        early_go: {
+          flagged: row.is_early_gone,
+          minutes: Number(row.early_minutes) || 0,
+          label: formatMinutes(row.early_minutes),
+        },
+        single_punch: {
+          flagged: row.is_single_punch,
+        },
+        status: row.status || "-",
+        background_color: row.background_color || "#94A3B8",
+        font_color: row.font_color || "#FFFFFF",
+      };
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: "Incorrect punch report fetched successfully",
+
+      period,
+      type,
+      range: { from: rangeStart, to: rangeEnd },
+
+      summary: {
+        total_records: totalItems,
+        employees: parseInt(s.employees, 10) || 0,
+        late_count: parseInt(s.late_count, 10) || 0,
+        early_count: parseInt(s.early_count, 10) || 0,
+        single_punch_count: parseInt(s.single_count, 10) || 0,
+        late_minutes: lateMinutes,
+        late_label: formatMinutes(lateMinutes),
+        early_minutes: earlyMinutes,
+        early_label: formatMinutes(earlyMinutes),
+      },
+
+      data,
+
+      pagination: {
+        currentPage: page,
+        totalItems,
+        totalPages: Math.max(Math.ceil(totalItems / limit), 1),
+        limit,
+      },
+    });
+  } catch (error) {
+    console.error("Incorrect punch report error:", error);
+    return res.status(500).json({
+      success: false,
+      error: error.message,
+    });
+  }
+});
+
+router.get("/half-day-report", auth, isAdmin, async (req, res) => {
+  try {
+    const search = req.query.search?.trim() || "";
+    const dateParam = req.query.date?.trim() || "";
+    const page = Math.max(parseInt(req.query.page) || 1, 1);
+    const limit = Math.min(Math.max(parseInt(req.query.limit) || 10, 1), 500);
+    const offset = (page - 1) * limit;
+
+    /*
+     * =========================================================
+     * VALIDATION
+     * =========================================================
+     */
+
+    const isValidYmd = (value) => {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+      const d = new Date(`${value}T00:00:00Z`);
+      return !isNaN(d.getTime()) && d.toISOString().slice(0, 10) === value;
+    };
+
+    if (dateParam && !isValidYmd(dateParam)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid date. Use YYYY-MM-DD.",
+      });
+    }
+
+    /*
+     * =========================================================
+     * RESOLVE MONTH RANGE (computed in the database, IST)
+     * Any date inside the month selects that whole month.
+     * =========================================================
+     */
+
+    const { rows: ctxRows } = await db.query(
+      `
+      WITH today AS (
+        SELECT (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::DATE AS d
+      ),
+      anchor AS (
+        SELECT COALESCE(NULLIF($1, '')::DATE, (SELECT d FROM today)) AS d
+      )
+      SELECT
+        TO_CHAR((SELECT d FROM today), 'YYYY-MM-DD') AS today,
+        TO_CHAR(DATE_TRUNC('month', anchor.d)::DATE, 'YYYY-MM-DD') AS range_start,
+        TO_CHAR(
+          (DATE_TRUNC('month', anchor.d) + INTERVAL '1 month - 1 day')::DATE,
+          'YYYY-MM-DD'
+        ) AS range_end
+      FROM anchor
+      `,
+      [dateParam],
+    );
+
+    const { today, range_start: rangeStart, range_end: rangeEnd } = ctxRows[0];
+
+    if (dateParam && dateParam > today) {
+      return res.status(400).json({
+        success: false,
+        message: "Report cannot be generated for a future date.",
+      });
+    }
+
+    /*
+     * =========================================================
+     * FILTERS
+     * half day = attendance status "Half Day"
+     * Change HALF_DAY_SQL here if your data marks half days differently.
+     * =========================================================
+     */
+
+    const HALF_DAY_SQL = `LOWER(TRIM(ast.status_name)) = 'half day'`;
+
+    const params = [rangeStart, rangeEnd];
+    let where = `
+      wa.attendance_date BETWEEN $1::DATE AND $2::DATE
+      AND COALESCE(o.or_is_active, FALSE) = TRUE
+      AND ${HALF_DAY_SQL}
+    `;
+
+    if (search) {
+      params.push(`%${search}%`);
+      const n = params.length;
+      where += `
+        AND (
+          TRIM(wa.emp_id) ILIKE $${n}
+          OR TRIM(CONCAT_WS(' ', p.pr_first_name, p.pr_last_name)) ILIKE $${n}
+        )
+      `;
+    }
+
+    const fromClause = `
+      FROM public.weekly_attendance wa
+
+      INNER JOIN public.organizations o
+        ON TRIM(o.or_emp_id) = TRIM(wa.emp_id)
+
+      INNER JOIN public.personal p
+        ON p.pr_id = o.pr_id
+
+      LEFT JOIN public.attendence_status ast
+        ON ast.id = wa.status_id
+    `;
+
+    /*
+     * =========================================================
+     * COUNT
+     * =========================================================
+     */
+
+    const { rows: countRows } = await db.query(
+      `
+      SELECT COUNT(*) AS total
+      ${fromClause}
+      WHERE ${where}
+      `,
+      params,
+    );
+
+    const totalItems = parseInt(countRows[0].total, 10) || 0;
+
+    /*
+     * =========================================================
+     * LIST
+     * =========================================================
+     */
+
+    const listParams = [...params, limit, offset];
+    const limitIdx = listParams.length - 1;
+    const offsetIdx = listParams.length;
+
+    const { rows } = await db.query(
+      `
+      SELECT
+        TO_CHAR(wa.attendance_date, 'YYYY-MM-DD') AS date,
+        TRIM(wa.emp_id) AS emp_id,
+        TRIM(CONCAT_WS(' ', p.pr_first_name, p.pr_last_name)) AS name,
+        wa.punch_in,
+        wa.punch_out,
+        TO_CHAR(wa.expected_hours, 'HH24:MI') AS expected_hours,
+        ast.status_name AS status,
+        ast.background_color,
+        ast.font_color
+      ${fromClause}
+      WHERE ${where}
+      ORDER BY wa.attendance_date DESC, TRIM(wa.emp_id) ASC
+      LIMIT $${limitIdx}
+      OFFSET $${offsetIdx}
+      `,
+      listParams,
+    );
+
+    /*
+     * =========================================================
+     * FORMAT
+     * =========================================================
+     */
+
+    const formatTime = (value) =>
+      value
+        ? new Date(value).toLocaleTimeString("en-IN", {
+          hour: "2-digit",
+          minute: "2-digit",
+          hour12: true,
+          timeZone: "Asia/Kolkata",
+        })
+        : null;
+
+    const data = rows.map((row) => ({
+      date: row.date,
+      emp_id: row.emp_id,
+      name: row.name || "-",
+      punch_in: formatTime(row.punch_in),
+      punch_out: formatTime(row.punch_out),
+      expected_hours: row.expected_hours || "00:00",
+      status: row.status || "Half Day",
+      background_color: row.background_color || "#94A3B8",
+      font_color: row.font_color || "#FFFFFF",
+    }));
+
+    return res.status(200).json({
+      success: true,
+      message: "Half day report fetched successfully",
+
+      range: { from: rangeStart, to: rangeEnd },
+
+      data,
+
+      pagination: {
+        currentPage: page,
+        totalItems,
+        totalPages: Math.max(Math.ceil(totalItems / limit), 1),
+        limit,
+      },
+    });
+  } catch (error) {
+    console.error("Half day report error:", error);
+    return res.status(500).json({
+      success: false,
+      error: error.message,
+    });
+  }
+});
+
+router.get("/missing-punch-single-report", auth, isAdmin, async (req, res) => {
+  try {
+    const search = req.query.search?.trim() || "";
+    const dateParam = req.query.date?.trim() || "";
+    const pageSize = req.query.pageSize === "all" ? "all" : null;
+    const page = Math.max(parseInt(req.query.page) || 1, 1);
+    const limit = pageSize
+      ? null
+      : Math.min(Math.max(parseInt(req.query.limit) || 10, 1), 1000);
+    const offset = limit ? (page - 1) * limit : 0;
+
+    /*
+     * =========================================================
+     * VALIDATION
+     * =========================================================
+     */
+
+    const isValidYmd = (value) => {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+      const d = new Date(`${value}T00:00:00Z`);
+      return !isNaN(d.getTime()) && d.toISOString().slice(0, 10) === value;
+    };
+
+    if (dateParam && !isValidYmd(dateParam)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid date. Use YYYY-MM-DD.",
+      });
+    }
+
+    /*
+     * =========================================================
+     * RESOLVE MONTH RANGE (computed in the database, IST)
+     * Any date inside the month selects that whole month.
+     * =========================================================
+     */
+
+    const { rows: ctxRows } = await db.query(
+      `
+      WITH today AS (
+        SELECT (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::DATE AS d
+      ),
+      anchor AS (
+        SELECT COALESCE(NULLIF($1, '')::DATE, (SELECT d FROM today)) AS d
+      )
+      SELECT
+        TO_CHAR((SELECT d FROM today), 'YYYY-MM-DD') AS today,
+        TO_CHAR(DATE_TRUNC('month', anchor.d)::DATE, 'YYYY-MM-DD') AS range_start,
+        TO_CHAR(
+          (DATE_TRUNC('month', anchor.d) + INTERVAL '1 month - 1 day')::DATE,
+          'YYYY-MM-DD'
+        ) AS range_end
+      FROM anchor
+      `,
+      [dateParam],
+    );
+
+    const { today, range_start: rangeStart, range_end: rangeEnd } = ctxRows[0];
+
+    if (dateParam && dateParam > today) {
+      return res.status(400).json({
+        success: false,
+        message: "Report cannot be generated for a future date.",
+      });
+    }
+
+    /*
+     * =========================================================
+     * FILTERS
+     * Single punch missing = exactly one of punch_in / punch_out is NULL.
+     * Today is excluded, so open shifts are not flagged.
+     * =========================================================
+     */
+
+    const params = [rangeStart, rangeEnd];
+    let where = `
+      wa.attendance_date BETWEEN $1::DATE AND $2::DATE
+      AND wa.attendance_date < (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::DATE
+      AND COALESCE(o.or_is_active, FALSE) = TRUE
+      AND ((wa.punch_in IS NULL) <> (wa.punch_out IS NULL))
+    `;
+
+    if (search) {
+      params.push(`%${search}%`);
+      const n = params.length;
+      where += `
+        AND (
+          TRIM(wa.emp_id) ILIKE $${n}
+          OR TRIM(CONCAT_WS(' ', p.pr_first_name, p.pr_last_name)) ILIKE $${n}
+        )
+      `;
+    }
+
+    const fromClause = `
+      FROM public.weekly_attendance wa
+
+      INNER JOIN public.organizations o
+        ON TRIM(o.or_emp_id) = TRIM(wa.emp_id)
+
+      INNER JOIN public.personal p
+        ON p.pr_id = o.pr_id
+    `;
+
+    /*
+     * =========================================================
+     * SUMMARY
+     * =========================================================
+     */
+
+    const { rows: summaryRows } = await db.query(
+      `
+      SELECT
+        COUNT(*) AS total,
+        COUNT(*) FILTER (WHERE wa.punch_in IS NULL) AS missing_in,
+        COUNT(*) FILTER (WHERE wa.punch_out IS NULL) AS missing_out
+      ${fromClause}
+      WHERE ${where}
+      `,
+      params,
+    );
+
+    const s = summaryRows[0];
+    const totalItems = parseInt(s.total, 10) || 0;
+
+    /*
+     * =========================================================
+     * LIST
+     * =========================================================
+     */
+
+    const listParams = [...params];
+    let limitSql = "";
+
+    if (limit) {
+      listParams.push(limit, offset);
+      limitSql = `LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`;
+    }
+
+    const { rows } = await db.query(
+      `
+      SELECT
+        wa.id,
+        TO_CHAR(wa.attendance_date, 'YYYY-MM-DD') AS attendance_date,
+        TRIM(wa.emp_id) AS emp_id,
+        TRIM(CONCAT_WS(' ', p.pr_first_name, p.pr_last_name)) AS employee_name,
+        TO_CHAR(wa.punch_in, 'YYYY-MM-DD HH24:MI:SS') AS punch_in,
+        TO_CHAR(wa.punch_out, 'YYYY-MM-DD HH24:MI:SS') AS punch_out,
+        TO_CHAR(wa.expected_hours, 'HH24:MI') AS expected_hours
+      ${fromClause}
+      WHERE ${where}
+      ORDER BY wa.attendance_date DESC, TRIM(wa.emp_id) ASC
+      ${limitSql}
+      `,
+      listParams,
+    );
+
+    /*
+     * =========================================================
+     * FORMAT
+     * =========================================================
+     */
+
+    const data = rows.map((row) => ({
+      id: row.id,
+      attendance_date: row.attendance_date,
+      emp_id: row.emp_id,
+      employee_name: row.employee_name || "-",
+      punch_in: row.punch_in,
+      punch_out: row.punch_out,
+      expected_hours: row.expected_hours || "00:00",
+      missing_punch: row.punch_in == null ? "Missing Punch In" : "Missing Punch Out",
+    }));
+
+    const totalPages = limit ? Math.max(Math.ceil(totalItems / limit), 1) : 1;
+
+    return res.status(200).json({
+      success: true,
+      message: "Single punch missing report fetched successfully",
+
+      data: {
+        filters: {
+          period: "month",
+          date: rangeStart,
+          from_date: rangeStart,
+          to_date: today < rangeEnd ? today : rangeEnd,
+          missing_type: "single",
+        },
+
+        summary: {
+          total_missing_records: totalItems,
+          missing_punch_in: parseInt(s.missing_in, 10) || 0,
+          missing_punch_out: parseInt(s.missing_out, 10) || 0,
+        },
+
+        pagination: {
+          currentPage: page,
+          pageSize: pageSize ? "All" : limit,
+          totalRecords: totalItems,
+          totalPages,
+          hasPrevious: page > 1,
+          hasNext: page < totalPages,
+        },
+
+        data,
+      },
+    });
+  } catch (error) {
+    console.error("Single punch missing report error:", error);
+    return res.status(500).json({
+      success: false,
+      error: error.message,
+    });
+  }
+});
 module.exports = router;
