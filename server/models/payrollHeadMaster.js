@@ -10,7 +10,7 @@ module.exports = (sequelize, DataTypes) => {
       ph_value: { type: DataTypes.DECIMAL(12, 2), allowNull: false },
       ph_based_on: {
         type: DataTypes.STRING(30),
-        allowNull: false,
+        allowNull: true,
         validate: { isIn: [["CTC_ANNUAL", "BASIC", "GROSS", "TAXABLE", "MONTHLY"]] },
       },
       ph_display_order: { type: DataTypes.INTEGER, allowNull: false, defaultValue: 0 },
