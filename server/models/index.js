@@ -368,6 +368,12 @@ db.Nominee.belongsTo(db.Personal, {
   as: "personal",
 });
 
+/* ---------- Payroll models ---------- */
+db.PayrollHeadMaster = require("./payrollHeadMaster")(sequelize, DataTypes);
+db.EmployeeSalaryConfig = require("./employeeSalaryConfig")(sequelize, DataTypes);
+db.EmployeeSalaryConfigDetail = require("./EmployeeSalaryConfigDetail")(sequelize, DataTypes);
+db.SalaryAdjustment = require("./salaryAdjustment")(sequelize, DataTypes);
+
 /* ---------- Organizations -> Master Data ---------- */
 
 db.Organizations.belongsTo(db.VendorMaster, {
@@ -908,5 +914,15 @@ db.BranchMaster.hasMany(db.ActivityLogMobile, {
   as: "activityLogs",
   constraints: false,
 });
+
+
+
+/* ---------- Payroll associations ---------- */
+db.EmployeeSalaryConfig.hasMany(db.EmployeeSalaryConfigDetail, { foreignKey: "escd_esc_id", sourceKey: "esc_id", as: "details" });
+db.EmployeeSalaryConfigDetail.belongsTo(db.EmployeeSalaryConfig, { foreignKey: "escd_esc_id", targetKey: "esc_id", as: "config" });
+db.EmployeeSalaryConfigDetail.belongsTo(db.PayrollHeadMaster, { foreignKey: "escd_head_id", targetKey: "ph_id", as: "head" });
+db.EmployeeSalaryConfig.belongsTo(db.Personal, { foreignKey: "esc_pr_id", targetKey: "pr_id", as: "employee" });
+db.SalaryAdjustment.belongsTo(db.Personal, { foreignKey: "sa_pr_id", targetKey: "pr_id", as: "employee" });
+db.SalaryAdjustment.belongsTo(db.PayrollHeadMaster, { foreignKey: "sa_head_id", targetKey: "ph_id", as: "head", constraints: false });
 
 module.exports = db;

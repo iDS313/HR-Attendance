@@ -183,6 +183,11 @@ app.use("/api/shifts",  empshiftRoutes);
 app.use("/api/shift-roster", shiftRosterRoutes);
 app.use("/api/attendance", missingPunchRoutes);
 
+/* ---------- Payroll ---------- */
+app.use("/api/payroll/heads", require("./routes/payrollHead.routes"));
+app.use("/api/payroll/salary-config", require("./routes/employeeSalaryConfig.routes"));
+app.use("/api/payroll/adjustments", require("./routes/salaryAdjustment.routes"));
+
 app.get("/health", async (req, res) => {
   try {
     await sequelize.authenticate();
