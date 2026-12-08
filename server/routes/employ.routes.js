@@ -5,6 +5,7 @@ const {db} = require("../db/connectDB");
 const { isAdmin } = require("../middlewares/roleMiddleware");
 const authMiddleware = require("../middlewares/authMiddleware");
 const { getAllEmployees } = require("../controllers/user.controllers");
+const { getMyAttendanceReport } = require("../controllers/myAttendanceReportController");
 
 const router = express.Router();
 
@@ -27,5 +28,5 @@ router.get("/holiday",auth,getMyHolidays);
 router.get("/all-emp", authMiddleware, isAdmin, getAllEmployees);
 
 
-
+router.get("/my-reports/:type", auth, getMyAttendanceReport);
 module.exports = router;
