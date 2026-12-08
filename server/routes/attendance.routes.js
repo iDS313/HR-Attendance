@@ -1836,6 +1836,8 @@ router.get("/half-day-report", auth, isAdmin, async (req, res) => {
     const period = (req.query.period || "monthly").toLowerCase();
     const search = req.query.search?.trim() || "";
     const dateParam = req.query.date?.trim() || "";
+    const fromDate = req.query.fromDate?.trim() || "";
+    const toDate = req.query.toDate?.trim() || "";
 
     /*
      * =========================================================
@@ -1861,6 +1863,27 @@ router.get("/half-day-report", auth, isAdmin, async (req, res) => {
         success: false,
         message: "Invalid date. Use YYYY-MM-DD.",
       });
+    }
+
+    if (fromDate || toDate) {
+      if (!fromDate || !toDate) {
+        return res.status(400).json({
+          success: false,
+          message: "Both fromDate and toDate are required.",
+        });
+      }
+      if (!isValidYmd(fromDate) || !isValidYmd(toDate)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid date range. Use YYYY-MM-DD.",
+        });
+      }
+      if (fromDate > toDate) {
+        return res.status(400).json({
+          success: false,
+          message: "fromDate cannot be after toDate.",
+        });
+      }
     }
 
     /*
@@ -1902,13 +1925,28 @@ router.get("/half-day-report", auth, isAdmin, async (req, res) => {
       [dateParam, period],
     );
 
-    const { today, range_start: rangeStart, range_end: rangeEnd } = ctxRows[0];
+    const { today, range_start, range_end } = ctxRows[0];
 
     if (dateParam && dateParam > today) {
       return res.status(400).json({
         success: false,
         message: "Report cannot be generated for a future date.",
       });
+    }
+
+    let rangeStart = range_start;
+    let rangeEnd = range_end;
+
+    // Custom range overrides the period range. The end is capped at today.
+    if (fromDate && toDate) {
+      if (fromDate > today) {
+        return res.status(400).json({
+          success: false,
+          message: "Report cannot be generated for a future date.",
+        });
+      }
+      rangeStart = fromDate;
+      rangeEnd = toDate > today ? today : toDate;
     }
 
     /*
