@@ -1,0 +1,1314 @@
+const { Op } = require("sequelize");
+const db = require("../models");
+
+const Config = db.EmployeeSalaryConfiguration;
+const Item = db.EmployeeSalaryComponent;
+const Master = db.PayrollComponentMaster;
+const Type = db.PayrollComponentType;
+const Personal = db.Personal;
+const Organizations = db.Organizations;
+const sequelize = db.sequelize;
+
+/* =========================================================
+ * HELPERS
+ * ========================================================= */
+
+class ApiError extends Error {
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
+
+const CALC_TYPES = ["FIXED", "PERCENTAGE"];
+const CALC_BASES = ["BASIC", "GROSS", "CTC"];
+const SUPPORTED_TYPES = ["EARNING", "DEDUCTION"];
+const MAX_CTC = 999999999999.99; // NUMERIC(14,2)
+const MAX_VALUE = 9999999999.99; // NUMERIC(12,2)
+
+const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
+const up = (v) => String(v).trim().toUpperCase();
+const hasVal = (v) => v !== undefined && v !== null && v !== "";
+
+const YMD_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+
+const isValidYmd = (value) => {
+  if (typeof value !== "string" || !YMD_REGEX.test(value)) return false;
+  const d = new Date(`${value}T00:00:00Z`);
+  return !isNaN(d.getTime()) && d.toISOString().slice(0, 10) === value;
+};
+
+const shiftYmd = (value, days) => {
+  const d = new Date(`${value}T00:00:00Z`);
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+};
+
+const todayIst = () =>
+  new Date().toLocaleDateString("en-CA", { timeZone: "Asia/Kolkata" });
+
+const parseId = (value, name) => {
+  const n = parseInt(value, 10);
+  if (isNaN(n) || n <= 0) throw new ApiError(400, `Invalid ${name}`);
+  return n;
+};
+
+const parseUserId = (value, field, required = false) => {
+  if (!hasVal(value)) {
+    if (required) throw new ApiError(400, `${field} is required`);
+    return null;
+  }
+  const n = parseInt(value, 10);
+  if (isNaN(n) || n <= 0) throw new ApiError(400, `${field} must be a valid user id`);
+  return n;
+};
+
+const employeeInclude = {
+  model: Personal,
+  as: "employee",
+  required: true,
+  attributes: ["pr_id", "pr_first_name", "pr_last_name", "pr_email", "pr_is_active"],
+};
+
+const componentInclude = {
+  model: Master,
+  as: "payrollComponent",
+  attributes: [
+    "pcm_id",
+    "pcm_code",
+    "pcm_name",
+    "pcm_display_order",
+    "pcm_calculation_type",
+    "pcm_calculation_base",
+    "pcm_value",
+  ],
+};
+
+const sendError = (res, error, fallbackMessage) => {
+  if (error instanceof ApiError) {
+    return res.status(error.status).json({ success: false, message: error.message });
+  }
+
+  console.error(fallbackMessage, error);
+
+  if (error.name === "SequelizeUniqueConstraintError") {
+    return res.status(409).json({
+      success: false,
+      message:
+        "Duplicate record: the employee already has a configuration with this effective date or a current configuration, or the component is already added",
+    });
+  }
+
+  if (error.name === "SequelizeForeignKeyConstraintError") {
+    return res.status(400).json({
+      success: false,
+      message: "Invalid reference: check the user id (created_by / updated_by) and other ids",
+    });
+  }
+
+  return res.status(500).json({
+    success: false,
+    message: fallbackMessage,
+    error: error.message,
+  });
+};
+
+/* =========================================================
+ * VALIDATION + CALCULATION ENGINE
+ * ========================================================= */
+
+const validateAnnualCtc = (value) => {
+  if (!hasVal(value) || isNaN(Number(value))) return "esc_annual_ctc must be a number";
+  if (Number(value) <= 0) return "esc_annual_ctc must be greater than zero";
+  if (Number(value) > MAX_CTC) return "esc_annual_ctc is too large";
+  return null;
+};
+
+/*
+ * One component's rules (returns an error string or null):
+ *  - FIXED       : no base, value is an amount
+ *  - PERCENTAGE  : base required (BASIC/GROSS/CTC), value 0 to 100
+ *  - an EARNING cannot be a percentage of GROSS (circular)
+ *  - BASIC must be FIXED or a percentage of CTC
+ */
+const validateComponent = ({ code, type, calcType, base, value }) => {
+  if (!CALC_TYPES.includes(calcType)) return "calculation_type must be FIXED or PERCENTAGE";
+  if (!hasVal(value) || isNaN(Number(value))) return "value must be a number";
+  if (Number(value) < 0) return "value cannot be negative";
+  if (Number(value) > MAX_VALUE) return "value is too large";
+
+  if (calcType === "FIXED") {
+    if (base) return "calculation_base must be empty for FIXED";
+  } else {
+    if (!base) return "calculation_base is required for PERCENTAGE";
+    if (!CALC_BASES.includes(base)) return "calculation_base must be BASIC, GROSS or CTC";
+    if (Number(value) > 100) return "value must be between 0 and 100 for PERCENTAGE";
+    if (base === code) return "a component cannot be a percentage of itself";
+    if (type === "EARNING" && base === "GROSS") {
+      return "an earning cannot be calculated on GROSS (it would be circular)";
+    }
+  }
+
+  if (code === "BASIC" && type === "EARNING" && !(calcType === "FIXED" || base === "CTC")) {
+    return "BASIC must be FIXED or a percentage of CTC";
+  }
+
+  return null;
+};
+
+/*
+ * Pure calculation. items: [{ id, code, type, calcType, base, value }]
+ * Order: 1) FIXED  2) % of CTC  3) % of BASIC  4) earnings total (gross)  5) % of GROSS
+ */
+const calculate = (items, monthlyCtc) => {
+  const monthly = new Map();
+  const ctc = Number(monthlyCtc);
+  const pct = (item, baseAmount) => round2((baseAmount * item.value) / 100);
+
+  items.forEach((i) => {
+    if (i.calcType === "FIXED") monthly.set(i.id, round2(i.value));
+  });
+
+  items.forEach((i) => {
+    if (i.calcType === "PERCENTAGE" && i.base === "CTC") monthly.set(i.id, pct(i, ctc));
+  });
+
+  if (items.some((i) => i.calcType === "PERCENTAGE" && i.base === "BASIC")) {
+    const basic = items.find((i) => i.code === "BASIC" && i.type === "EARNING");
+    if (!basic || monthly.get(basic.id) === undefined) {
+      throw new ApiError(
+        400,
+        "A BASIC earning component is required because other components are calculated as a percentage of BASIC"
+      );
+    }
+    const basicAmount = monthly.get(basic.id);
+    items.forEach((i) => {
+      if (i.calcType === "PERCENTAGE" && i.base === "BASIC") {
+        monthly.set(i.id, pct(i, basicAmount));
+      }
+    });
+  }
+
+  const earningsTotal = round2(
+    items
+      .filter((i) => i.type === "EARNING")
+      .reduce((sum, i) => sum + (monthly.get(i.id) || 0), 0)
+  );
+
+  items.forEach((i) => {
+    if (i.calcType === "PERCENTAGE" && i.base === "GROSS") {
+      monthly.set(i.id, pct(i, earningsTotal));
+    }
+  });
+
+  return { monthly, earningsTotal };
+};
+
+const buildSummary = (config, rows) => {
+  const ctc = Number(config.esc_monthly_ctc);
+  let earnings = 0;
+  let deductions = 0;
+
+  rows.forEach((r) => {
+    const amount = Number(r.escd_monthly_amount) || 0;
+    if (r.escd_component_type === "EARNING") earnings += amount;
+    else if (r.escd_component_type === "DEDUCTION") deductions += amount;
+  });
+
+  earnings = round2(earnings);
+  deductions = round2(deductions);
+
+  return {
+    component_count: rows.length,
+    annual_ctc: Number(config.esc_annual_ctc),
+    monthly_ctc: ctc,
+    earnings_total_monthly: earnings,
+    earnings_total_annual: round2(earnings * 12),
+    deductions_total_monthly: deductions,
+    deductions_total_annual: round2(deductions * 12),
+    gross_salary_monthly: earnings,
+    net_salary_monthly: round2(earnings - deductions),
+    unallocated_ctc_monthly: round2(ctc - earnings),
+    is_balanced: Math.abs(ctc - earnings) < 0.01,
+  };
+};
+
+const getSummary = async (escId, transaction) => {
+  const config = await Config.findByPk(escId, { transaction });
+  if (!config) throw new ApiError(404, "Salary configuration not found");
+
+  const rows = await Item.findAll({
+    where: { escd_esc_id: escId },
+    attributes: ["escd_component_type", "escd_monthly_amount"],
+    raw: true,
+    transaction,
+  });
+
+  return buildSummary(config, rows);
+};
+
+/*
+ * Recalculates every component's monthly/annual amount and saves them.
+ * Throws (so the caller's transaction rolls back) if the structure is invalid,
+ * earnings exceed the monthly CTC, or (optional) the salary is not balanced.
+ */
+const recalculate = async (escId, transaction, { requireBalanced = false } = {}) => {
+  const config = await Config.findByPk(escId, { transaction });
+  if (!config) throw new ApiError(404, "Salary configuration not found");
+
+  const rows = await Item.findAll({
+    where: { escd_esc_id: escId },
+    include: [{ model: Master, as: "payrollComponent", attributes: ["pcm_code"] }],
+    order: [["escd_id", "ASC"]],
+    transaction,
+  });
+
+const items = rows.map((r) => {
+  if (!r.payrollComponent) {
+    throw new ApiError(
+      400,
+      `Payroll component master not found for pcm_id: ${r.escd_pcm_id}`
+    );
+  }
+
+  return {
+    id: r.escd_id,
+    code: r.payrollComponent.pcm_code,
+    type: r.escd_component_type,
+    calcType: r.escd_calculation_type,
+    base: r.escd_calculation_base,
+    value: Number(r.escd_value),
+  };
+});
+  const { monthly, earningsTotal } = calculate(items, config.esc_monthly_ctc);
+
+  if (earningsTotal > Number(config.esc_monthly_ctc) + 0.005) {
+    throw new ApiError(
+      400,
+      `Total monthly earnings (${earningsTotal}) exceed the monthly CTC (${Number(
+        config.esc_monthly_ctc
+      )})`
+    );
+  }
+
+  for (const row of rows) {
+    const m = monthly.get(row.escd_id) || 0;
+    await row.update(
+      { escd_monthly_amount: m, escd_annual_amount: round2(m * 12) },
+      { transaction }
+    );
+  }
+
+  const summary = await getSummary(escId, transaction);
+
+  if (requireBalanced && rows.length > 0 && !summary.is_balanced) {
+    throw new ApiError(
+      400,
+      `Salary is not balanced: earnings ${summary.earnings_total_monthly} vs monthly CTC ${summary.monthly_ctc} (unallocated ${summary.unallocated_ctc_monthly})`
+    );
+  }
+
+  return summary;
+};
+
+/* =========================================================
+ * COMPONENT HELPERS (overrides happen here)
+ * ========================================================= */
+
+const normalizeEntries = (list, allowEmpty = false) => {
+  if (!Array.isArray(list)) throw new ApiError(400, "components must be an array");
+  if (!allowEmpty && list.length === 0) {
+    throw new ApiError(400, "components cannot be empty");
+  }
+  if (list.length > 50) throw new ApiError(400, "At most 50 components per request");
+
+  const seen = new Set();
+  list.forEach((entry) => {
+    const id = parseInt(entry && entry.pcm_id, 10);
+    if (isNaN(id)) throw new ApiError(400, "pcm_id is required for every component");
+    if (seen.has(id)) throw new ApiError(400, `pcm_id ${id} is repeated in the request`);
+    seen.add(id);
+  });
+
+  return list;
+};
+
+/*
+ * Turns one request entry into a validated component.
+ * Defaults come from payroll_component_master; anything HR sends overrides it:
+ *   calculation_type, calculation_base, value
+ * e.g. master BASIC = 40% of CTC (20000)  ->  HR sends
+ *      { pcm_id: 1, calculation_type: "FIXED", value: 25000 }  -> BASIC = 25000
+ */
+const resolveEntry = async (entry, transaction) => {
+  const pcmId = parseInt(entry.pcm_id, 10);
+
+  const master = await Master.findByPk(pcmId, {
+    include: [{ model: Type, as: "componentType" }],
+    transaction,
+  });
+  if (!master) throw new ApiError(400, `Payroll component ${pcmId} not found`);
+  if (!master.pcm_is_active) throw new ApiError(400, `${master.pcm_code} is inactive`);
+
+  const type = master.componentType ? up(master.componentType.pct_name) : "";
+  if (!SUPPORTED_TYPES.includes(type)) {
+    throw new ApiError(
+      400,
+      `${master.pcm_code}: only Earning and Deduction components can be added to a salary structure`
+    );
+  }
+
+  const calcType = hasVal(entry.calculation_type)
+    ? up(entry.calculation_type)
+    : master.pcm_calculation_type;
+
+  let base = null;
+  if (calcType === "PERCENTAGE") {
+    base = hasVal(entry.calculation_base)
+      ? up(entry.calculation_base)
+      : master.pcm_calculation_base;
+  }
+
+  const value = hasVal(entry.value) ? entry.value : master.pcm_value;
+
+  const error = validateComponent({ code: master.pcm_code, type, calcType, base, value });
+  if (error) throw new ApiError(400, `${master.pcm_code}: ${error}`);
+
+  return {
+    pcmId,
+    master,
+    code: master.pcm_code,
+    name: master.pcm_name,
+    type,
+    calcType,
+    base,
+    value: Number(value),
+  };
+};
+
+// Saves components (amounts are filled in by recalculate afterwards)
+const insertComponents = async (escId, entries, transaction) => {
+  for (const entry of entries) {
+    const r = await resolveEntry(entry, transaction);
+
+    const exists = await Item.findOne({
+      where: { escd_esc_id: escId, escd_pcm_id: r.pcmId },
+      transaction,
+    });
+    if (exists) throw new ApiError(409, `${r.code} is already added to this configuration`);
+
+await Item.create(
+  {
+    escd_esc_id: escId,
+    escd_pcm_id: r.pcmId,
+    escd_component_type: r.type,
+    escd_calculation_type: r.calcType,
+    escd_calculation_base: r.base,
+    escd_value: r.value,
+    escd_monthly_amount: 0,
+    escd_annual_amount: 0,
+  },
+  { transaction }
+);
+  }
+};
+
+// Component row for the API, with the master default and an is_overridden flag
+const toApi = (row) => {
+  const r = row.toJSON();
+  const m = r.payrollComponent  || {};
+
+  const defaultBase = m.pcm_calculation_base || null;
+  const currentBase = r.escd_calculation_base || null;
+
+  r.default_calculation_type = m.pcm_calculation_type || null;
+  r.default_calculation_base = defaultBase;
+  r.default_value = m.pcm_value !== undefined ? Number(m.pcm_value) : null;
+  r.is_overridden =
+    r.escd_calculation_type !== m.pcm_calculation_type ||
+    currentBase !== defaultBase ||
+    Number(r.escd_value) !== Number(m.pcm_value);
+
+  return r;
+};
+
+const loadFull = async (escId) => {
+  const header = await Config.findByPk(escId, { include: [employeeInclude] });
+  if (!header) return null;
+
+  const items = await Item.findAll({
+    where: { escd_esc_id: escId },
+    include: [componentInclude],
+    order: [
+      [{ model: Master, as: "payrollComponent" }, "pcm_display_order", "ASC"],
+      ["escd_id", "ASC"],
+    ],
+  });
+
+  const summary = await getSummary(escId);
+
+  return { ...header.toJSON(), components: items.map(toApi), summary };
+};
+
+const assertCurrent = (config) => {
+  if (!config) throw new ApiError(404, "Salary configuration not found");
+  if (!config.esc_is_current) {
+    throw new ApiError(
+      409,
+      "Only the current salary configuration can be changed. Create a new configuration for a revision"
+    );
+  }
+};
+
+const lockCurrentConfig = async (escId, transaction) => {
+  const config = await Config.findByPk(escId, { transaction, lock: transaction.LOCK.UPDATE });
+  assertCurrent(config);
+  return config;
+};
+
+const touchHeader = (config, updatedBy, transaction) =>
+  config.update(
+    {
+      esc_updated_by: updatedBy !== null ? updatedBy : config.esc_updated_by,
+      esc_updated_at: new Date(),
+    },
+    { transaction }
+  );
+
+/* =========================================================
+ * HEADER APIs
+ * ========================================================= */
+
+/*
+ * LIST (paginated)
+ * GET /api/payroll/salary-configurations
+ * ?page=1&limit=10&search=2020&pr_id=25&is_current=true
+ *  &effective_on=2026-04-15&sortBy=esc_id&sortOrder=DESC
+ */
+exports.getAll = async (req, res) => {
+  try {
+    const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 10, 1), 100);
+    const offset = (page - 1) * limit;
+
+    const allowedSort = [
+      "esc_id",
+      "esc_emp_id",
+      "esc_annual_ctc",
+      "esc_effective_from",
+      "esc_created_at",
+    ];
+    const sortBy = allowedSort.includes(req.query.sortBy) ? req.query.sortBy : "esc_id";
+    const sortOrder = String(req.query.sortOrder).toUpperCase() === "ASC" ? "ASC" : "DESC";
+
+    const where = {};
+
+    if (req.query.search && req.query.search.trim()) {
+      const term = `%${req.query.search.trim()}%`;
+      where[Op.or] = [
+        { esc_emp_id: { [Op.iLike]: term } },
+        { "$employee.pr_first_name$": { [Op.iLike]: term } },
+        { "$employee.pr_last_name$": { [Op.iLike]: term } },
+      ];
+    }
+
+    if (req.query.pr_id && !isNaN(parseInt(req.query.pr_id, 10))) {
+      where.esc_pr_id = parseInt(req.query.pr_id, 10);
+    }
+
+    if (req.query.is_current === "true" || req.query.is_current === "false") {
+      where.esc_is_current = req.query.is_current === "true";
+    }
+
+    if (req.query.effective_on) {
+      if (!isValidYmd(req.query.effective_on)) {
+        return res
+          .status(400)
+          .json({ success: false, message: "effective_on must be YYYY-MM-DD" });
+      }
+      where.esc_effective_from = { [Op.lte]: req.query.effective_on };
+      where[Op.and] = [
+        {
+          [Op.or]: [
+            { esc_effective_to: null },
+            { esc_effective_to: { [Op.gte]: req.query.effective_on } },
+          ],
+        },
+      ];
+    }
+
+    const { count, rows } = await Config.findAndCountAll({
+      where,
+      attributes: {
+        include: [
+          [
+            sequelize.literal(
+               `(SELECT COUNT(*)::int
+    FROM employee_salary_component_itd c
+    WHERE c.escd_esc_id = "EmployeeSalaryConfiguration"."esc_id")`
+            ),
+            "component_count",
+          ],
+        ],
+      },
+      include: [employeeInclude],
+      limit,
+      offset,
+      order: [
+        [sortBy, sortOrder],
+        ["esc_id", "DESC"],
+      ],
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: "Salary configurations fetched successfully",
+      data: rows,
+      pagination: {
+        currentPage: page,
+        totalItems: count,
+        totalPages: Math.max(Math.ceil(count / limit), 1),
+        limit,
+      },
+    });
+  } catch (error) {
+    return sendError(res, error, "Failed to fetch salary configurations");
+  }
+};
+
+/*
+ * GET BY ID (header + components + totals)
+ * GET /api/payroll/salary-configurations/:id
+ */
+exports.getById = async (req, res) => {
+  try {
+    const data = await loadFull(parseId(req.params.id, "id"));
+
+    if (!data) {
+      return res
+        .status(404)
+        .json({ success: false, message: "Salary configuration not found" });
+    }
+
+    return res.status(200).json({ success: true, data });
+  } catch (error) {
+    return sendError(res, error, "Failed to fetch salary configuration");
+  }
+};
+
+/*
+ * CURRENT CONFIGURATION OF AN EMPLOYEE (header + components + totals)
+ * GET /api/payroll/salary-configurations/employee/:prId/current
+ */
+exports.getCurrentByEmployee = async (req, res) => {
+  try {
+    const prId = parseId(req.params.prId, "employee id");
+
+    const header = await Config.findOne({
+      where: { esc_pr_id: prId, esc_is_current: true },
+      attributes: ["esc_id"],
+    });
+
+    if (!header) {
+      return res.status(404).json({
+        success: false,
+        message: "No current salary configuration found for this employee",
+      });
+    }
+
+    const data = await loadFull(header.esc_id);
+    return res.status(200).json({ success: true, data });
+  } catch (error) {
+    return sendError(res, error, "Failed to fetch current salary configuration");
+  }
+};
+
+/*
+ * PREVIEW (nothing is saved)
+ * POST /api/payroll/salary-configurations/preview
+ * Body: { esc_annual_ctc, components: [ { pcm_id, calculation_type?, calculation_base?, value? } ] }
+ * Shows the calculated amounts, including HR overrides, before saving.
+ */
+exports.preview = async (req, res) => {
+  try {
+    const ctcError = validateAnnualCtc(req.body.esc_annual_ctc);
+    if (ctcError) return res.status(400).json({ success: false, message: ctcError });
+
+    const entries = normalizeEntries(req.body.components);
+
+    const annual = round2(req.body.esc_annual_ctc);
+    const monthlyCtc = round2(annual / 12);
+
+    const resolved = [];
+    for (const entry of entries) {
+      resolved.push(await resolveEntry(entry));
+    }
+
+    const items = resolved.map((r, index) => ({
+      id: index,
+      code: r.code,
+      type: r.type,
+      calcType: r.calcType,
+      base: r.base,
+      value: r.value,
+    }));
+
+    const { monthly } = calculate(items, monthlyCtc);
+
+    const rows = resolved
+      .map((r, index) => {
+        const m = monthly.get(index) || 0;
+        const defaultBase = r.master.pcm_calculation_base || null;
+        return {
+          pcm_id: r.pcmId,
+          pcm_code: r.code,
+          pcm_name: r.name,
+          display_order: r.master.pcm_display_order,
+          escd_component_type: r.type,
+          escd_calculation_type: r.calcType,
+          escd_calculation_base: r.base,
+          escd_value: r.value,
+          default_calculation_type: r.master.pcm_calculation_type,
+          default_calculation_base: defaultBase,
+          default_value: Number(r.master.pcm_value),
+          is_overridden:
+            r.calcType !== r.master.pcm_calculation_type ||
+            (r.base || null) !== defaultBase ||
+            r.value !== Number(r.master.pcm_value),
+          escd_monthly_amount: m,
+          escd_annual_amount: round2(m * 12),
+        };
+      })
+      .sort((a, b) => a.display_order - b.display_order);
+
+    const summary = buildSummary(
+      { esc_annual_ctc: annual, esc_monthly_ctc: monthlyCtc },
+      rows
+    );
+
+    const warnings = [];
+    if (summary.unallocated_ctc_monthly < 0) {
+      warnings.push(
+        `Earnings exceed the monthly CTC by ${Math.abs(summary.unallocated_ctc_monthly)}. Saving will be rejected`
+      );
+    } else if (!summary.is_balanced) {
+      warnings.push(
+        `${summary.unallocated_ctc_monthly} of the monthly CTC is not allocated to any earning`
+      );
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Salary preview calculated (not saved)",
+      data: { components: rows, summary, warnings },
+    });
+  } catch (error) {
+    return sendError(res, error, "Failed to calculate salary preview");
+  }
+};
+
+/*
+ * CREATE header + components (with manual overrides) in ONE request
+ * POST /api/payroll/salary-configurations
+ *
+ * Body:
+ * {
+ *   "esc_pr_id": 25,
+ *   "esc_annual_ctc": 600000,
+ *   "esc_effective_from": "2026-04-01",
+ *   "esc_remarks": "Initial salary setup",
+ *   "esc_created_by": 101,
+ *   "require_balanced": false,            // optional: reject if earnings != monthly CTC
+ *   "components": [                       // optional
+ *     { "pcm_id": 1 },                                              // master defaults
+ *     { "pcm_id": 2, "value": 45 },                                 // override %
+ *     { "pcm_id": 3, "calculation_type": "FIXED", "value": 25000 }  // override to fixed amount
+ *   ]
+ * }
+ *
+ * - esc_emp_id is taken from organizations.or_emp_id
+ * - esc_monthly_ctc = esc_annual_ctc / 12
+ * - the employee's previous current configuration is closed automatically
+ */
+exports.create = async (req, res) => {
+  try {
+    const { esc_pr_id, esc_annual_ctc, esc_effective_from, esc_remarks } = req.body;
+
+    const prId = parseId(esc_pr_id, "esc_pr_id");
+    const createdBy = parseUserId(req.body.esc_created_by, "esc_created_by", true);
+
+    const ctcError = validateAnnualCtc(esc_annual_ctc);
+    if (ctcError) return res.status(400).json({ success: false, message: ctcError });
+
+    if (!isValidYmd(esc_effective_from)) {
+      return res.status(400).json({
+        success: false,
+        message: "esc_effective_from is required and must be YYYY-MM-DD",
+      });
+    }
+
+    const entries =
+      req.body.components !== undefined ? normalizeEntries(req.body.components, true) : [];
+
+    const employee = await Personal.findByPk(prId);
+    if (!employee) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Invalid esc_pr_id: employee not found" });
+    }
+    if (employee.pr_is_active === false) {
+      return res.status(400).json({ success: false, message: "Employee is inactive" });
+    }
+
+    const org = await Organizations.findOne({
+      where: { pr_id: prId, or_emp_id: { [Op.ne]: null } },
+      order: [["or_id", "DESC"]],
+    });
+    const empId = org && org.or_emp_id ? String(org.or_emp_id).trim() : "";
+    if (!empId) {
+      return res.status(400).json({
+        success: false,
+        message: "Employee has no organization employee id (or_emp_id)",
+      });
+    }
+
+    const annual = round2(esc_annual_ctc);
+    const monthly = round2(annual / 12);
+
+    let createdId;
+
+    await sequelize.transaction(async (t) => {
+      const latest = await Config.findOne({
+        where: { esc_pr_id: prId },
+        order: [["esc_effective_from", "DESC"]],
+        transaction: t,
+        lock: t.LOCK.UPDATE,
+      });
+
+      if (latest) {
+        if (esc_effective_from <= latest.esc_effective_from) {
+          throw new ApiError(
+            409,
+            `esc_effective_from must be after the latest configuration start date (${latest.esc_effective_from})`
+          );
+        }
+
+        if (latest.esc_is_current) {
+          await latest.update(
+            {
+              esc_is_current: false,
+              esc_effective_to: shiftYmd(esc_effective_from, -1),
+              esc_updated_by: createdBy,
+              esc_updated_at: new Date(),
+            },
+            { transaction: t }
+          );
+        } else if (latest.esc_effective_to && latest.esc_effective_to >= esc_effective_from) {
+          throw new ApiError(
+            409,
+            `esc_effective_from overlaps the previous configuration which ends on ${latest.esc_effective_to}`
+          );
+        }
+      }
+
+      const header = await Config.create(
+        {
+          esc_emp_id: empId,
+          esc_pr_id: prId,
+          esc_annual_ctc: annual,
+          esc_monthly_ctc: monthly,
+          esc_effective_from,
+          esc_effective_to: null,
+          esc_is_current: true,
+          esc_remarks: hasVal(esc_remarks) ? String(esc_remarks).trim() : null,
+          esc_created_by: createdBy,
+        },
+        { transaction: t }
+      );
+
+      createdId = header.esc_id;
+
+      if (entries.length > 0) {
+        await insertComponents(header.esc_id, entries, t);
+        await recalculate(header.esc_id, t, {
+          requireBalanced: req.body.require_balanced === true,
+        });
+      }
+    });
+
+    return res.status(201).json({
+      success: true,
+      message: "Salary configuration created successfully",
+      data: await loadFull(createdId),
+    });
+  } catch (error) {
+    return sendError(res, error, "Failed to create salary configuration");
+  }
+};
+
+/*
+ * UPDATE header and (optionally) replace ALL components
+ * PUT /api/payroll/salary-configurations/:id
+ *
+ * Body (all optional): esc_annual_ctc, esc_effective_from, esc_remarks, esc_updated_by,
+ *                      require_balanced, components
+ * - "components" present  -> the full component list is REPLACED by the one sent
+ *                            (use this to save an edited salary screen with overrides)
+ * - "components" absent   -> components stay; amounts are recalculated if CTC changed
+ * - Closed (old) configurations: only esc_remarks can be changed.
+ */
+exports.update = async (req, res) => {
+  try {
+    const id = parseId(req.params.id, "id");
+    const { esc_annual_ctc, esc_effective_from, esc_remarks } = req.body;
+
+    if (req.body.esc_pr_id !== undefined) {
+      return res
+        .status(400)
+        .json({ success: false, message: "esc_pr_id cannot be changed" });
+    }
+
+    const updatedBy = parseUserId(req.body.esc_updated_by, "esc_updated_by");
+
+    if (esc_annual_ctc !== undefined) {
+      const ctcError = validateAnnualCtc(esc_annual_ctc);
+      if (ctcError) return res.status(400).json({ success: false, message: ctcError });
+    }
+
+    if (esc_effective_from !== undefined && !isValidYmd(esc_effective_from)) {
+      return res
+        .status(400)
+        .json({ success: false, message: "esc_effective_from must be YYYY-MM-DD" });
+    }
+
+    const replacing = req.body.components !== undefined;
+    const entries = replacing ? normalizeEntries(req.body.components, true) : null;
+    const changingCore = esc_annual_ctc !== undefined || esc_effective_from !== undefined;
+
+    await sequelize.transaction(async (t) => {
+      const record = await Config.findByPk(id, { transaction: t, lock: t.LOCK.UPDATE });
+      if (!record) throw new ApiError(404, "Salary configuration not found");
+
+      if ((changingCore || replacing) && !record.esc_is_current) {
+        throw new ApiError(
+          409,
+          "Only the current configuration can change CTC, effective date or components. Create a new configuration for a salary revision"
+        );
+      }
+
+      if (esc_annual_ctc !== undefined) {
+        const annual = round2(esc_annual_ctc);
+        record.esc_annual_ctc = annual;
+        record.esc_monthly_ctc = round2(annual / 12);
+      }
+
+      if (esc_effective_from !== undefined && esc_effective_from !== record.esc_effective_from) {
+        const previous = await Config.findOne({
+          where: {
+            esc_pr_id: record.esc_pr_id,
+            esc_id: { [Op.ne]: record.esc_id },
+            esc_effective_from: { [Op.lt]: record.esc_effective_from },
+          },
+          order: [["esc_effective_from", "DESC"]],
+          transaction: t,
+          lock: t.LOCK.UPDATE,
+        });
+
+        if (previous) {
+          if (esc_effective_from <= previous.esc_effective_from) {
+            throw new ApiError(
+              409,
+              `esc_effective_from must be after the previous configuration start date (${previous.esc_effective_from})`
+            );
+          }
+          await previous.update(
+            {
+              esc_effective_to: shiftYmd(esc_effective_from, -1),
+              esc_updated_by: updatedBy,
+              esc_updated_at: new Date(),
+            },
+            { transaction: t }
+          );
+        }
+
+        record.esc_effective_from = esc_effective_from;
+      }
+
+      if (esc_remarks !== undefined) {
+        record.esc_remarks = hasVal(esc_remarks) ? String(esc_remarks).trim() : null;
+      }
+
+      record.esc_updated_by = updatedBy;
+      record.esc_updated_at = new Date();
+      await record.save({ transaction: t });
+
+      if (replacing) {
+        await Item.destroy({ where: { escd_esc_id: record.esc_id }, transaction: t });
+        await insertComponents(record.esc_id, entries, t);
+      }
+
+      if (replacing || esc_annual_ctc !== undefined) {
+        await recalculate(record.esc_id, t, {
+          requireBalanced: req.body.require_balanced === true,
+        });
+      }
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: "Salary configuration updated successfully",
+      data: await loadFull(id),
+    });
+  } catch (error) {
+    return sendError(res, error, "Failed to update salary configuration");
+  }
+};
+
+/*
+ * CURRENT / ENDED  (esc_is_current)
+ * PATCH /api/payroll/salary-configurations/:id/status
+ * Body: { "is_current": false, "effective_to": "2026-12-31", "updated_by": 101 }
+ */
+exports.updateStatus = async (req, res) => {
+  try {
+    const id = parseId(req.params.id, "id");
+    const { is_current, effective_to } = req.body;
+    const updatedBy = parseUserId(req.body.updated_by, "updated_by");
+
+    if (typeof is_current !== "boolean") {
+      return res
+        .status(400)
+        .json({ success: false, message: "is_current must be true or false" });
+    }
+
+    if (hasVal(effective_to) && !isValidYmd(effective_to)) {
+      return res
+        .status(400)
+        .json({ success: false, message: "effective_to must be YYYY-MM-DD" });
+    }
+
+    await sequelize.transaction(async (t) => {
+      const record = await Config.findByPk(id, { transaction: t, lock: t.LOCK.UPDATE });
+      if (!record) throw new ApiError(404, "Salary configuration not found");
+
+      if (record.esc_is_current === is_current) {
+        throw new ApiError(
+          409,
+          `Salary configuration is already ${is_current ? "current" : "not current"}`
+        );
+      }
+
+      if (is_current === false) {
+        const endDate = hasVal(effective_to) ? effective_to : todayIst();
+
+        if (endDate < record.esc_effective_from) {
+          throw new ApiError(
+            400,
+            `effective_to cannot be before effective_from (${record.esc_effective_from})`
+          );
+        }
+
+        record.esc_is_current = false;
+        record.esc_effective_to = endDate;
+      } else {
+        const latest = await Config.findOne({
+          where: { esc_pr_id: record.esc_pr_id },
+          order: [["esc_effective_from", "DESC"]],
+          transaction: t,
+        });
+
+        if (latest.esc_id !== record.esc_id) {
+          throw new ApiError(
+            409,
+            "Only the latest salary configuration of the employee can be made current again"
+          );
+        }
+
+        const otherCurrent = await Config.findOne({
+          where: {
+            esc_pr_id: record.esc_pr_id,
+            esc_is_current: true,
+            esc_id: { [Op.ne]: record.esc_id },
+          },
+          transaction: t,
+        });
+        if (otherCurrent) {
+          throw new ApiError(409, "Employee already has a current salary configuration");
+        }
+
+        record.esc_is_current = true;
+        record.esc_effective_to = null;
+      }
+
+      record.esc_updated_by = updatedBy;
+      record.esc_updated_at = new Date();
+      await record.save({ transaction: t });
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: `Salary configuration ${is_current ? "set as current" : "ended"} successfully`,
+      data: await loadFull(id),
+    });
+  } catch (error) {
+    return sendError(res, error, "Failed to update salary configuration status");
+  }
+};
+
+/*
+ * RECALCULATE all component amounts
+ * POST /api/payroll/salary-configurations/:id/recalculate
+ * (use after a component master value was changed and you want it re-applied;
+ *  note that components store their own values, so master edits do not
+ *  change saved structures by themselves)
+ */
+exports.recalculateConfig = async (req, res) => {
+  try {
+    const id = parseId(req.params.id, "id");
+    const updatedBy = parseUserId(req.body.updated_by, "updated_by");
+
+    await sequelize.transaction(async (t) => {
+      const config = await lockCurrentConfig(id, t);
+      await recalculate(id, t);
+      await touchHeader(config, updatedBy, t);
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: "Salary components recalculated successfully",
+      data: await loadFull(id),
+    });
+  } catch (error) {
+    return sendError(res, error, "Failed to recalculate salary components");
+  }
+};
+
+/* =========================================================
+ * ITEM (COMPONENT) APIs
+ * ========================================================= */
+
+/*
+ * LIST components (paginated) + totals
+ * GET /api/payroll/salary-configurations/:id/components
+ * ?page=1&limit=20&type=EARNING&search=basic&sortBy=display_order&sortOrder=ASC
+ */
+exports.getComponents = async (req, res) => {
+  try {
+    const escId = parseId(req.params.id, "id");
+
+    const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 20, 1), 100);
+    const offset = (page - 1) * limit;
+
+    const sortMap = {
+      display_order: [{ model: Master, as: "payrollComponent" }, "pcm_display_order"],
+      escd_id: ["escd_id"],
+      escd_monthly_amount: ["escd_monthly_amount"],
+      escd_annual_amount: ["escd_annual_amount"],
+    };
+    const sortKey = sortMap[req.query.sortBy] ? req.query.sortBy : "display_order";
+    const sortOrder = String(req.query.sortOrder).toUpperCase() === "DESC" ? "DESC" : "ASC";
+
+    const where = { escd_esc_id: escId };
+
+    const type = up(req.query.type || "");
+    if (SUPPORTED_TYPES.includes(type)) where.escd_component_type = type;
+
+    if (req.query.search && req.query.search.trim()) {
+      const term = `%${req.query.search.trim()}%`;
+      where[Op.or] = [
+        { "$payrollComponent.pcm_code$": { [Op.iLike]: term } },
+        { "$payrollComponent.pcm_name$": { [Op.iLike]: term } },
+      ];
+    }
+
+    const summary = await getSummary(escId); // 404 if the configuration does not exist
+
+    const { count, rows } = await Item.findAndCountAll({
+      where,
+      include: [{ ...componentInclude, required: true }],
+      limit,
+      offset,
+      order: [
+        [...sortMap[sortKey], sortOrder],
+        ["escd_id", "ASC"],
+      ],
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: "Salary components fetched successfully",
+      data: rows.map(toApi),
+      summary,
+      pagination: {
+        currentPage: page,
+        totalItems: count,
+        totalPages: Math.max(Math.ceil(count / limit), 1),
+        limit,
+      },
+    });
+  } catch (error) {
+    return sendError(res, error, "Failed to fetch salary components");
+  }
+};
+
+/*
+ * ADD one or many components (with overrides)
+ * POST /api/payroll/salary-configurations/:id/components
+ * Single: { "pcm_id": 3, "calculation_type": "FIXED", "value": 2500, "updated_by": 101 }
+ * Many:   { "components": [ { "pcm_id": 3 }, { "pcm_id": 4, "value": 10 } ], "updated_by": 101 }
+ */
+exports.addComponents = async (req, res) => {
+  try {
+    const escId = parseId(req.params.id, "id");
+    const updatedBy = parseUserId(req.body.updated_by, "updated_by");
+
+    const list = Array.isArray(req.body.components) ? req.body.components : [req.body];
+    const entries = normalizeEntries(list);
+
+    await sequelize.transaction(async (t) => {
+      const config = await lockCurrentConfig(escId, t);
+      await insertComponents(escId, entries, t);
+      await recalculate(escId, t, { requireBalanced: req.body.require_balanced === true });
+      await touchHeader(config, updatedBy, t);
+    });
+
+    return res.status(201).json({
+      success: true,
+      message: "Salary component(s) added successfully",
+      data: await loadFull(escId),
+    });
+  } catch (error) {
+    return sendError(res, error, "Failed to add salary component");
+  }
+};
+
+/*
+ * UPDATE / OVERRIDE one component
+ * PUT /api/payroll/salary-configurations/:id/components/:escdId
+ * Body (any of): calculation_type, calculation_base, value, updated_by
+ *                reset_to_default: true  -> back to the master's type, base and value
+ * e.g. { "calculation_type": "FIXED", "value": 15000 }
+ */
+exports.updateComponent = async (req, res) => {
+  try {
+    const escId = parseId(req.params.id, "id");
+    const escdId = parseId(req.params.escdId, "component id");
+    const updatedBy = parseUserId(req.body.updated_by, "updated_by");
+
+    const { calculation_type, calculation_base, value, reset_to_default } = req.body;
+
+    if (req.body.pcm_id !== undefined) {
+      return res.status(400).json({
+        success: false,
+        message: "pcm_id cannot be changed. Delete this row and add a new one",
+      });
+    }
+    if (
+      reset_to_default !== true &&
+      !hasVal(calculation_type) &&
+      !hasVal(calculation_base) &&
+      !hasVal(value)
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Send at least one of calculation_type, calculation_base, value or reset_to_default",
+      });
+    }
+
+    await sequelize.transaction(async (t) => {
+      const config = await lockCurrentConfig(escId, t);
+
+      const row = await Item.findOne({
+        where: { escd_id: escdId, escd_esc_id: escId },
+        transaction: t,
+      });
+      if (!row) throw new ApiError(404, "Salary component not found in this configuration");
+
+      const master = await Master.findByPk(row.escd_pcm_id, { transaction: t });
+
+      let calcType;
+      let base;
+      let newValue;
+
+      if (reset_to_default === true) {
+        calcType = master.pcm_calculation_type;
+        base = calcType === "PERCENTAGE" ? master.pcm_calculation_base : null;
+        newValue = master.pcm_value;
+      } else {
+        calcType = hasVal(calculation_type) ? up(calculation_type) : row.escd_calculation_type;
+        base =
+          calcType === "PERCENTAGE"
+            ? hasVal(calculation_base)
+              ? up(calculation_base)
+              : row.escd_calculation_base
+            : null;
+        newValue = hasVal(value) ? value : row.escd_value;
+      }
+
+      const error = validateComponent({
+        code: master.pcm_code,
+        type: row.escd_component_type,
+        calcType,
+        base,
+        value: newValue,
+      });
+      if (error) throw new ApiError(400, `${master.pcm_code}: ${error}`);
+
+      await row.update(
+        {
+          escd_calculation_type: calcType,
+          escd_calculation_base: base,
+          escd_value: Number(newValue),
+        },
+        { transaction: t }
+      );
+
+      await recalculate(escId, t, { requireBalanced: req.body.require_balanced === true });
+      await touchHeader(config, updatedBy, t);
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: "Salary component updated successfully",
+      data: await loadFull(escId),
+    });
+  } catch (error) {
+    return sendError(res, error, "Failed to update salary component");
+  }
+};
+
+/*
+ * REMOVE one component (this table has no is_active column)
+ * DELETE /api/payroll/salary-configurations/:id/components/:escdId?updated_by=101
+ * Fails if other components depend on it (e.g. BASIC while HRA is % of BASIC).
+ */
+exports.removeComponent = async (req, res) => {
+  try {
+    const escId = parseId(req.params.id, "id");
+    const escdId = parseId(req.params.escdId, "component id");
+    const updatedBy = parseUserId(req.query.updated_by, "updated_by");
+
+    await sequelize.transaction(async (t) => {
+      const config = await lockCurrentConfig(escId, t);
+
+      const row = await Item.findOne({
+        where: { escd_id: escdId, escd_esc_id: escId },
+        transaction: t,
+      });
+      if (!row) throw new ApiError(404, "Salary component not found in this configuration");
+
+      await row.destroy({ transaction: t });
+      await recalculate(escId, t);
+      await touchHeader(config, updatedBy, t);
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: "Salary component removed successfully",
+      data: await loadFull(escId),
+    });
+  } catch (error) {
+    return sendError(res, error, "Failed to remove salary component");
+  }
+};

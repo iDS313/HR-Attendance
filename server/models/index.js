@@ -370,11 +370,13 @@ db.Nominee.belongsTo(db.Personal, {
   as: "personal",
 });
 
-/* ---------- Payroll models ---------- */
-db.PayrollHeadMaster = require("./payrollHeadMaster")(sequelize, DataTypes);
-db.EmployeeSalaryConfig = require("./employeeSalaryConfig")(sequelize, DataTypes);
-db.EmployeeSalaryConfigDetail = require("./EmployeeSalaryConfigDetail")(sequelize, DataTypes);
-db.SalaryAdjustment = require("./salaryAdjustment")(sequelize, DataTypes);
+
+/* ---------- new  Payroll models ---------- */
+db.PayrollComponentType = require("./payrollComponentType.model")(sequelize, DataTypes);
+db.PayrollComponentMaster = require("./payrollComponentMaster")(sequelize, DataTypes);
+db.PayrollStatus = require("./payrollStatus")(sequelize, DataTypes);
+db.EmployeeSalaryConfiguration = require("./employeeSalaryConfiguration")(sequelize, DataTypes);
+db.EmployeeSalaryComponent = require("./employeeSalaryComponent")(sequelize, DataTypes);
 
 /* ---------- Organizations -> Master Data ---------- */
 
@@ -933,11 +935,39 @@ db.BranchMaster.hasMany(db.ActivityLogMobile, {
 
 
 /* ---------- Payroll associations ---------- */
-db.EmployeeSalaryConfig.hasMany(db.EmployeeSalaryConfigDetail, { foreignKey: "escd_esc_id", sourceKey: "esc_id", as: "details" });
-db.EmployeeSalaryConfigDetail.belongsTo(db.EmployeeSalaryConfig, { foreignKey: "escd_esc_id", targetKey: "esc_id", as: "config" });
-db.EmployeeSalaryConfigDetail.belongsTo(db.PayrollHeadMaster, { foreignKey: "escd_head_id", targetKey: "ph_id", as: "head" });
-db.EmployeeSalaryConfig.belongsTo(db.Personal, { foreignKey: "esc_pr_id", targetKey: "pr_id", as: "employee" });
-db.SalaryAdjustment.belongsTo(db.Personal, { foreignKey: "sa_pr_id", targetKey: "pr_id", as: "employee" });
-db.SalaryAdjustment.belongsTo(db.PayrollHeadMaster, { foreignKey: "sa_head_id", targetKey: "ph_id", as: "head", constraints: false });
+// Payroll Step 2: Component Master <-> Component Type
+db.PayrollComponentMaster.belongsTo(db.PayrollComponentType, {
+  foreignKey: "pcm_pct_id",
+  targetKey: "pct_id",
+  as: "componentType",
+});
+
+db.PayrollComponentType.hasMany(db.PayrollComponentMaster, {
+  foreignKey: "pcm_pct_id",
+  sourceKey: "pct_id",
+  as: "components",
+});
+
+// Payroll Step 4: Salary Configuration <-> Personal
+db.EmployeeSalaryConfiguration.belongsTo(db.Personal, {
+  foreignKey: "esc_pr_id",
+  targetKey: "pr_id",
+  as: "employee",
+});
+
+db.Personal.hasMany(db.EmployeeSalaryConfiguration, {
+  foreignKey: "esc_pr_id",
+  sourceKey: "pr_id",
+  as: "salaryConfigurations",
+});
+
+db.EmployeeSalaryComponent.belongsTo(
+  db.PayrollComponentMaster,
+  {
+    foreignKey: "escd_pcm_id",
+    targetKey: "pcm_id",
+    as: "payrollComponent",
+  }
+);
 
 module.exports = db;
