@@ -2,6 +2,7 @@ require("./pgTypeParsers");
 
 const { DataTypes } = require("sequelize");
 const { sequelize, connectDB } = require("../db/SequelizeDB");
+const personal = require("./personal");
 
 const db = {};
 
@@ -24,6 +25,7 @@ db.Login = require("./login")(sequelize, DataTypes);
 db.UserImage = require("./userImage")(sequelize, DataTypes);
 db.Address = require("./address")(sequelize, DataTypes);
 db.BankAccount = require("./bankAccount")(sequelize, DataTypes);
+db.EmpTaxDetails = require("./EmpTaxDetails")(sequelize, DataTypes);
 db.Contact = require("./contact")(sequelize, DataTypes);
 db.DepartmentMaster = require("./departmentMaster")(sequelize, DataTypes);
 db.DesignationMaster = require("./designationMaster")(sequelize, DataTypes);
@@ -455,6 +457,19 @@ db.AttendanceRegularization.hasMany(db.MonthlyAttendance, {
   constraints: false,
 });
 
+/* ---------- Personal <-> Employee Tax Details ---------- */
+
+db.Personal.hasOne(db.EmpTaxDetails, {
+  foreignKey: "pr_id",
+  sourceKey: "pr_id",
+  as: "taxDetails",
+});
+
+db.EmpTaxDetails.belongsTo(db.Personal, {
+  foreignKey: "pr_id",
+  targetKey: "pr_id",
+  as: "personal",
+});
 
 db.AttendanceStatus.hasMany(db.DailyAttendance, {foreignKey: "status_id", as: "attendanceRecords",});
 // Holidays

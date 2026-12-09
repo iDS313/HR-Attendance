@@ -6,7 +6,7 @@ const Config = db.EmployeeSalaryConfig;
 const Detail = db.EmployeeSalaryConfigDetail;
 const Head = db.PayrollHeadMaster;
 
-const userId = (req) => req.user?.id || req.user?.pr_id || null; // same helper as step 1 - adjust to your auth
+const userId = (req) => req.user?.id || req.user?.pr_id || null;
 const httpError = (status, message) => Object.assign(new Error(message), { status });
 const fail = (res, e, fallback) => {
   if (e.status) return res.status(e.status).json({ success: false, message: e.message });
@@ -20,6 +20,7 @@ const prevDay = (d) => {
   x.setUTCDate(x.getUTCDate() - 1);
   return x.toISOString().slice(0, 10);
 };
+const has = (v) => v !== undefined && v !== null && v !== "";
 
 /* ---------- build + validate items from request ---------- */
 async function buildItems(details, ctcAnnual, transaction) {
@@ -36,11 +37,19 @@ async function buildItems(details, ctcAnnual, transaction) {
   const items = details.map((d) => {
     const h = heads.find((x) => x.ph_id === Number(d.head_id));
     const calc_type = d.calc_type || h.ph_calc_type;
-    const hasValue = d.value !== undefined && d.value !== null && d.value !== "";
-    const value = hasValue ? Number(d.value) : Number(h.ph_value);
+    const value = has(d.value) ? Number(d.value) : Number(h.ph_value);
     if (!["PERCENTAGE", "FIXED"].includes(calc_type)) throw httpError(400, `Invalid calc type for ${h.ph_name}`);
     if (!Number.isFinite(value) || value < 0) throw httpError(400, `Invalid value for ${h.ph_name}`);
     if (calc_type === "PERCENTAGE" && value > 100) throw httpError(400, `${h.ph_name}: percentage cannot exceed 100`);
+
+    // HR manual adjustment (monthly final amount)
+    let override_amount = null;
+    if (has(d.override_amount)) {
+      override_amount = Number(d.override_amount);
+      if (!Number.isFinite(override_amount) || override_amount < 0)
+        throw httpError(400, `Invalid override amount for ${h.ph_name}`);
+    }
+
     return {
       head_id: h.ph_id,
       head_code: h.ph_code,
@@ -49,6 +58,7 @@ async function buildItems(details, ctcAnnual, transaction) {
       calc_type,
       value,
       based_on: h.ph_based_on, // base always comes from the master
+      override_amount,
     };
   });
 
@@ -58,29 +68,56 @@ async function buildItems(details, ctcAnnual, transaction) {
     throw httpError(400, "Basic Salary must be selected because a selected deduction is based on Basic");
 
   const result = calculate(Number(ctcAnnual), items);
+
   if (result.summary.gross_monthly > result.summary.ctc_monthly + 0.01)
     throw httpError(
       400,
       `Total earnings (${result.summary.gross_monthly}) exceed monthly CTC (${result.summary.ctc_monthly})`
     );
+  if (result.lines.some((l) => l.head_type === "DEDUCTION" && l.monthly > result.summary.gross_monthly + 0.01))
+    throw httpError(400, "A deduction cannot be greater than gross earnings");
+
   return result;
 }
 
 /* ---------- read current config with details ---------- */
 function format(cfg) {
   if (!cfg) return null;
+
   const j = cfg.toJSON();
-  const sum = (t) => r2((j.details || []).filter((d) => d.escd_head_type === t).reduce((s, d) => s + Number(d.escd_monthly_amount), 0));
+
+  const sum = (type) =>
+    r2(
+      (j.details || [])
+        .filter((d) => d.escd_head_type === type)
+        .reduce(
+          (total, d) => total + Number(d.escd_monthly_amount || 0),
+          0
+        )
+    );
+
   const gross = sum("EARNING");
   const ded = sum("DEDUCTION");
-  const ctcM = Number(j.esc_ctc_monthly);
+  const ctcM = Number(j.esc_ctc_monthly) || 0;
+
   j.summary = {
     gross_monthly: gross,
     total_deduction_monthly: ded,
+
+    // Total deduction percentage against monthly CTC
+    deduction_percent_of_ctc: ctcM
+      ? r2((ded / ctcM) * 100)
+      : 0,
+
     net_monthly: r2(gross - ded),
-    earning_percent_of_ctc: ctcM ? r2((gross / ctcM) * 100) : 0,
+
+    earning_percent_of_ctc: ctcM
+      ? r2((gross / ctcM) * 100)
+      : 0,
+
     unallocated_monthly: r2(ctcM - gross),
   };
+
   return j;
 }
 
@@ -102,7 +139,6 @@ async function loadCurrent(prId, transaction) {
 
 /* ================= endpoints ================= */
 
-// GET /api/payroll/salary-config/employees?department_id=
 exports.employees = async (req, res) => {
   try {
     const where = { or_is_active: true };
@@ -134,17 +170,37 @@ exports.employees = async (req, res) => {
   }
 };
 
-// GET /api/payroll/salary-config/:prId  -> current config (data = null if never configured)
+// GET /api/payroll/salary-config/:prId
 exports.getCurrent = async (req, res) => {
   try {
-    const data = await loadCurrent(Number(req.params.prId));
-    res.json({ success: true, data });
+    const prId = Number(req.params.prId);
+
+    if (!Number.isInteger(prId) || prId <= 0) {
+      return res.status(400).json({
+        success: false,
+        message: "Valid employee pr_id is required",
+      });
+    }
+
+    const data = await loadCurrent(prId);
+
+    if (!data) {
+      return res.status(404).json({
+        success: false,
+        message: "Salary configuration not found for this employee",
+        data: null,
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      data,
+    });
   } catch (e) {
     fail(res, e, "Failed to fetch salary configuration");
   }
 };
 
-// GET /api/payroll/salary-config/history/:prId
 exports.history = async (req, res) => {
   try {
     const rows = await Config.findAll({
@@ -157,8 +213,7 @@ exports.history = async (req, res) => {
   }
 };
 
-// POST /api/payroll/salary-config/preview   body: { ctc_annual, details:[{head_id, calc_type?, value?}] }
-// Live calculation for the screen - nothing is saved
+// POST /preview  body: { ctc_annual, details:[{head_id, calc_type?, value?, override_amount?}] }
 exports.preview = async (req, res) => {
   try {
     const result = await buildItems(req.body.details, req.body.ctc_annual);
@@ -168,8 +223,7 @@ exports.preview = async (req, res) => {
   }
 };
 
-// POST /api/payroll/salary-config
-// body: { pr_id, ctc_annual, effective_from?, remarks?, details:[{head_id, calc_type?, value?}] }
+// POST /  body: { pr_id, ctc_annual, effective_from?, remarks?, details:[...] }
 exports.save = async (req, res) => {
   try {
     const b = req.body;
@@ -234,7 +288,10 @@ exports.save = async (req, res) => {
           escd_calc_type: l.calc_type,
           escd_value: l.value,
           escd_based_on: l.based_on,
-          escd_monthly_amount: l.monthly,
+          escd_calculated_amount: l.calculated,                      // rule result
+          escd_override_amount: l.is_overridden ? l.monthly : null,  // HR value
+          escd_is_overridden: l.is_overridden,
+          escd_monthly_amount: l.monthly,                            // FINAL
           escd_annual_amount: l.annual,
         })),
         { transaction: t }

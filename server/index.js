@@ -59,7 +59,7 @@ const attendanceRegularizationRoutes = require("./routes/attendanceRegularizatio
 const empshiftRoutes =  require("./routes/shiftRoutes");
 const shiftRosterRoutes =  require("./routes/shiftRosterRoutes");
 const missingPunchRoutes = require("./routes/missingPunch.routes");
-
+const empTaxDetailsRoutes = require("./routes/empTaxDetails.routes");
 
 
 
@@ -182,7 +182,7 @@ app.use("/api/employee", employeeDetailsRoutes);
 app.use("/api/shifts",  empshiftRoutes);
 app.use("/api/shift-roster", shiftRosterRoutes);
 app.use("/api/attendance", missingPunchRoutes);
-
+app.use("/api/employees", empTaxDetailsRoutes);
 /* ---------- Payroll ---------- */
 app.use("/api/payroll/heads", require("./routes/payrollHead.routes"));
 app.use("/api/payroll/salary-config", require("./routes/employeeSalaryConfig.routes"));

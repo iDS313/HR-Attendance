@@ -17,6 +17,7 @@ const {
   deleteSalarySlip,
   getSalarySlipPdf,
   getDepartmentEmployeesSalarySlipsV2,
+  getDepartmentEmployeesv2,
   bulkPublishSalarySlips,
 } = require("../controllers/salarySlip.controller");
 
@@ -38,6 +39,8 @@ router.get("/", getSalarySlips);
 router.get("/paginated", getSalarySlipsPaginated);
 
 router.get("/EmpyDepartpaginated_v2", getDepartmentEmployeesSalarySlipsV2);
+
+router.get("/EmpyDepartment_v2", getDepartmentEmployeesv2);
 
 /* ---------------- DYNAMIC ROUTES AFTER ---------------- */
 
