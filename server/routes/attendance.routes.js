@@ -1212,6 +1212,8 @@ router.get("/late-early-report", auth, isAdmin, async (req, res) => {
     const type = (req.query.type || "all").toLowerCase();
     const search = req.query.search?.trim() || "";
     const dateParam = req.query.date?.trim() || "";
+    const fromParam = req.query.fromDate?.trim() || "";
+    const toParam = req.query.toDate?.trim() || "";
     const page = Math.max(parseInt(req.query.page) || 1, 1);
     const limit = Math.min(Math.max(parseInt(req.query.limit) || 10, 1), 500);
     const offset = (page - 1) * limit;
@@ -1249,9 +1251,35 @@ router.get("/late-early-report", auth, isAdmin, async (req, res) => {
       });
     }
 
+    // Custom range: fromDate and toDate must come together
+    if (Boolean(fromParam) !== Boolean(toParam)) {
+      return res.status(400).json({
+        success: false,
+        message: "fromDate and toDate must be sent together.",
+      });
+    }
+
+    const isCustom = Boolean(fromParam && toParam);
+
+    if (isCustom) {
+      if (!isValidYmd(fromParam) || !isValidYmd(toParam)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid fromDate or toDate. Use YYYY-MM-DD.",
+        });
+      }
+      if (fromParam > toParam) {
+        return res.status(400).json({
+          success: false,
+          message: "fromDate cannot be after toDate.",
+        });
+      }
+    }
+
     /*
      * =========================================================
      * RESOLVE RANGE (computed in the database, IST)
+     * custom  -> fromDate to toDate
      * daily   -> the selected day
      * weekly  -> Monday to Sunday containing the selected day
      * monthly -> first to last day of the month containing the selected day
@@ -1271,31 +1299,38 @@ router.get("/late-early-report", auth, isAdmin, async (req, res) => {
         TO_CHAR((SELECT d FROM today), 'YYYY-MM-DD') AS today,
 
         TO_CHAR(
-          CASE $2
-            WHEN 'daily' THEN anchor.d
-            WHEN 'weekly' THEN anchor.d - (EXTRACT(ISODOW FROM anchor.d)::INT - 1)
-            ELSE DATE_TRUNC('month', anchor.d)::DATE
+          CASE
+            WHEN $3::DATE IS NOT NULL THEN $3::DATE
+            ELSE CASE $2
+              WHEN 'daily' THEN anchor.d
+              WHEN 'weekly' THEN anchor.d - (EXTRACT(ISODOW FROM anchor.d)::INT - 1)
+              ELSE DATE_TRUNC('month', anchor.d)::DATE
+            END
           END,
           'YYYY-MM-DD'
         ) AS range_start,
 
         TO_CHAR(
-          CASE $2
-            WHEN 'daily' THEN anchor.d
-            WHEN 'weekly' THEN anchor.d - (EXTRACT(ISODOW FROM anchor.d)::INT - 1) + 6
-            ELSE (DATE_TRUNC('month', anchor.d) + INTERVAL '1 month - 1 day')::DATE
+          CASE
+            WHEN $4::DATE IS NOT NULL THEN $4::DATE
+            ELSE CASE $2
+              WHEN 'daily' THEN anchor.d
+              WHEN 'weekly' THEN anchor.d - (EXTRACT(ISODOW FROM anchor.d)::INT - 1) + 6
+              ELSE (DATE_TRUNC('month', anchor.d) + INTERVAL '1 month - 1 day')::DATE
+            END
           END,
           'YYYY-MM-DD'
         ) AS range_end
 
       FROM anchor
       `,
-      [dateParam, period],
+      [dateParam, period, isCustom ? fromParam : null, isCustom ? toParam : null],
     );
 
     const { today, range_start: rangeStart, range_end: rangeEnd } = ctxRows[0];
 
-    if (dateParam && dateParam > today) {
+    const anchorDate = isCustom ? toParam : dateParam;
+    if (anchorDate && anchorDate > today) {
       return res.status(400).json({
         success: false,
         message: "Report cannot be generated for a future date.",
@@ -1303,13 +1338,13 @@ router.get("/late-early-report", auth, isAdmin, async (req, res) => {
     }
 
     /*
- * =========================================================
- * FILTERS
- * all   -> late arrival OR early go
- * late  -> late arrival only
- * early -> early go only
- * =========================================================
- */
+     * =========================================================
+     * FILTERS
+     * all   -> late arrival OR early go
+     * late  -> late arrival only
+     * early -> early go only
+     * =========================================================
+     */
 
     const params = [rangeStart, rangeEnd];
     let where = `
@@ -1353,19 +1388,20 @@ router.get("/late-early-report", auth, isAdmin, async (req, res) => {
   LEFT JOIN public.attendence_status ast
     ON ast.id = wa.status_id
 
-        LEFT JOIN LATERAL (
-        SELECT
-          ar.ar_id,
-          ar.ar_created_at,
-          ar.ar_request_id,
-          ar.ar_status
-        FROM public.attendance_regularization ar
-        WHERE ar.ar_pr_id = p.pr_id
-          AND ar.ar_attendance_date = wa.attendance_date
-        ORDER BY ar.ar_created_at DESC, ar.ar_id DESC
-        LIMIT 1
-      ) reg ON TRUE
+  LEFT JOIN LATERAL (
+    SELECT
+      ar.ar_id,
+      ar.ar_created_at,
+      ar.ar_request_id,
+      ar.ar_status
+    FROM public.attendance_regularization ar
+    WHERE ar.ar_pr_id = p.pr_id
+      AND ar.ar_attendance_date = wa.attendance_date
+    ORDER BY ar.ar_created_at DESC, ar.ar_id DESC
+    LIMIT 1
+  ) reg ON TRUE
 `;
+
     /*
      * =========================================================
      * SUMMARY (same filters as the list)
@@ -1472,7 +1508,6 @@ router.get("/late-early-report", auth, isAdmin, async (req, res) => {
         minutes: Number(row.early_minutes) || 0,
         label: formatMinutes(row.early_minutes),
       },
-
       regularization: row.reg_status
         ? {
           request_date: row.reg_request_date,
@@ -1484,7 +1519,6 @@ router.get("/late-early-report", auth, isAdmin, async (req, res) => {
       status: row.status || "-",
       background_color: row.background_color || "#94A3B8",
       font_color: row.font_color || "#FFFFFF",
-
     }));
 
     return res.status(200).json({
@@ -2087,6 +2121,8 @@ router.get("/missing-punch-single-report", auth, isAdmin, async (req, res) => {
     const period = (req.query.period || "monthly").toLowerCase();
     const search = req.query.search?.trim() || "";
     const dateParam = req.query.date?.trim() || "";
+    const fromParam = req.query.fromDate?.trim() || "";
+    const toParam = req.query.toDate?.trim() || "";
 
     /*
      * =========================================================
@@ -2114,9 +2150,38 @@ router.get("/missing-punch-single-report", auth, isAdmin, async (req, res) => {
       });
     }
 
+    // Custom range: fromDate and toDate must come together
+    if (Boolean(fromParam) !== Boolean(toParam)) {
+      return res.status(400).json({
+        success: false,
+        message: "fromDate and toDate must be sent together.",
+      });
+    }
+
+    const isCustom = Boolean(fromParam && toParam);
+
+    if (isCustom) {
+      if (!isValidYmd(fromParam) || !isValidYmd(toParam)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid fromDate or toDate. Use YYYY-MM-DD.",
+        });
+      }
+      if (fromParam > toParam) {
+        return res.status(400).json({
+          success: false,
+          message: "fromDate cannot be after toDate.",
+        });
+      }
+    }
+
     /*
      * =========================================================
      * RESOLVE RANGE (computed in the database, IST)
+     * custom  -> fromDate to toDate
+     * daily   -> the selected day
+     * weekly  -> Monday to Sunday containing the selected day
+     * monthly -> first to last day of the month containing the selected day
      * =========================================================
      */
 
@@ -2132,30 +2197,42 @@ router.get("/missing-punch-single-report", auth, isAdmin, async (req, res) => {
         TO_CHAR((SELECT d FROM today), 'YYYY-MM-DD') AS today,
 
         TO_CHAR(
-          CASE $2
-            WHEN 'daily' THEN anchor.d
-            WHEN 'weekly' THEN anchor.d - (EXTRACT(ISODOW FROM anchor.d)::INT - 1)
-            ELSE DATE_TRUNC('month', anchor.d)::DATE
+          CASE
+            WHEN $3::DATE IS NOT NULL THEN $3::DATE
+            ELSE CASE $2
+              WHEN 'daily' THEN anchor.d
+              WHEN 'weekly' THEN anchor.d - (EXTRACT(ISODOW FROM anchor.d)::INT - 1)
+              ELSE DATE_TRUNC('month', anchor.d)::DATE
+            END
           END,
           'YYYY-MM-DD'
         ) AS range_start,
 
         TO_CHAR(
-          CASE $2
-            WHEN 'daily' THEN anchor.d
-            WHEN 'weekly' THEN anchor.d - (EXTRACT(ISODOW FROM anchor.d)::INT - 1) + 6
-            ELSE (DATE_TRUNC('month', anchor.d) + INTERVAL '1 month - 1 day')::DATE
+          CASE
+            WHEN $4::DATE IS NOT NULL THEN $4::DATE
+            ELSE CASE $2
+              WHEN 'daily' THEN anchor.d
+              WHEN 'weekly' THEN anchor.d - (EXTRACT(ISODOW FROM anchor.d)::INT - 1) + 6
+              ELSE (DATE_TRUNC('month', anchor.d) + INTERVAL '1 month - 1 day')::DATE
+            END
           END,
           'YYYY-MM-DD'
         ) AS range_end
       FROM anchor
       `,
-      [dateParam, period],
+      [
+        dateParam,
+        period,
+        isCustom ? fromParam : null,
+        isCustom ? toParam : null,
+      ],
     );
 
     const { today, range_start: rangeStart, range_end: rangeEnd } = ctxRows[0];
 
-    if (dateParam && dateParam > today) {
+    const anchorDate = isCustom ? toParam : dateParam;
+    if (anchorDate && anchorDate > today) {
       return res.status(400).json({
         success: false,
         message: "Report cannot be generated for a future date.",
@@ -2280,6 +2357,8 @@ router.get("/leave-report", auth, isAdmin, async (req, res) => {
     const period = (req.query.period || "monthly").toLowerCase();
     const search = req.query.search?.trim() || "";
     const dateParam = req.query.date?.trim() || "";
+    const fromParam = req.query.fromDate?.trim() || "";
+    const toParam = req.query.toDate?.trim() || "";
     const leaveType = (req.query.leaveType || "all").trim().toLowerCase();
     const status = (req.query.status || "all").trim().toLowerCase();
 
@@ -2309,9 +2388,38 @@ router.get("/leave-report", auth, isAdmin, async (req, res) => {
       });
     }
 
+    // Custom range: fromDate and toDate must come together
+    if (Boolean(fromParam) !== Boolean(toParam)) {
+      return res.status(400).json({
+        success: false,
+        message: "fromDate and toDate must be sent together.",
+      });
+    }
+
+    const isCustom = Boolean(fromParam && toParam);
+
+    if (isCustom) {
+      if (!isValidYmd(fromParam) || !isValidYmd(toParam)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid fromDate or toDate. Use YYYY-MM-DD.",
+        });
+      }
+      if (fromParam > toParam) {
+        return res.status(400).json({
+          success: false,
+          message: "fromDate cannot be after toDate.",
+        });
+      }
+    }
+
     /*
      * =========================================================
      * RESOLVE RANGE (computed in the database, IST)
+     * custom  -> fromDate to toDate
+     * daily   -> the selected day
+     * weekly  -> Monday to Sunday containing the selected day
+     * monthly -> first to last day of the month containing the selected day
      * =========================================================
      */
 
@@ -2327,30 +2435,42 @@ router.get("/leave-report", auth, isAdmin, async (req, res) => {
         TO_CHAR((SELECT d FROM today), 'YYYY-MM-DD') AS today,
 
         TO_CHAR(
-          CASE $2
-            WHEN 'daily' THEN anchor.d
-            WHEN 'weekly' THEN anchor.d - (EXTRACT(ISODOW FROM anchor.d)::INT - 1)
-            ELSE DATE_TRUNC('month', anchor.d)::DATE
+          CASE
+            WHEN $3::DATE IS NOT NULL THEN $3::DATE
+            ELSE CASE $2
+              WHEN 'daily' THEN anchor.d
+              WHEN 'weekly' THEN anchor.d - (EXTRACT(ISODOW FROM anchor.d)::INT - 1)
+              ELSE DATE_TRUNC('month', anchor.d)::DATE
+            END
           END,
           'YYYY-MM-DD'
         ) AS range_start,
 
         TO_CHAR(
-          CASE $2
-            WHEN 'daily' THEN anchor.d
-            WHEN 'weekly' THEN anchor.d - (EXTRACT(ISODOW FROM anchor.d)::INT - 1) + 6
-            ELSE (DATE_TRUNC('month', anchor.d) + INTERVAL '1 month - 1 day')::DATE
+          CASE
+            WHEN $4::DATE IS NOT NULL THEN $4::DATE
+            ELSE CASE $2
+              WHEN 'daily' THEN anchor.d
+              WHEN 'weekly' THEN anchor.d - (EXTRACT(ISODOW FROM anchor.d)::INT - 1) + 6
+              ELSE (DATE_TRUNC('month', anchor.d) + INTERVAL '1 month - 1 day')::DATE
+            END
           END,
           'YYYY-MM-DD'
         ) AS range_end
       FROM anchor
       `,
-      [dateParam, period],
+      [
+        dateParam,
+        period,
+        isCustom ? fromParam : null,
+        isCustom ? toParam : null,
+      ],
     );
 
     const { today, range_start: rangeStart, range_end: rangeEnd } = ctxRows[0];
 
-    if (dateParam && dateParam > today) {
+    const anchorDate = isCustom ? toParam : dateParam;
+    if (anchorDate && anchorDate > today) {
       return res.status(400).json({
         success: false,
         message: "Report cannot be generated for a future date.",

@@ -45,7 +45,8 @@ const REPORT_FILTERS = {
   `,
 };
 
-const resolveRange = async (dateParam, period) => {
+// fromDate and toDate are null unless a custom range was requested
+const resolveRange = async ({ dateParam, period, fromDate, toDate }) => {
   const [row] = await sequelize.query(
     `
     WITH today AS (
@@ -57,25 +58,31 @@ const resolveRange = async (dateParam, period) => {
     SELECT
       TO_CHAR((SELECT d FROM today), 'YYYY-MM-DD') AS today,
       TO_CHAR(
-        CASE $2
-          WHEN 'daily' THEN anchor.d
-          WHEN 'weekly' THEN anchor.d - (EXTRACT(ISODOW FROM anchor.d)::INT - 1)
-          ELSE DATE_TRUNC('month', anchor.d)::DATE
+        CASE
+          WHEN $3::DATE IS NOT NULL THEN $3::DATE
+          ELSE CASE $2
+            WHEN 'daily' THEN anchor.d
+            WHEN 'weekly' THEN anchor.d - (EXTRACT(ISODOW FROM anchor.d)::INT - 1)
+            ELSE DATE_TRUNC('month', anchor.d)::DATE
+          END
         END,
         'YYYY-MM-DD'
       ) AS range_start,
       TO_CHAR(
-        CASE $2
-          WHEN 'daily' THEN anchor.d
-          WHEN 'weekly' THEN anchor.d - (EXTRACT(ISODOW FROM anchor.d)::INT - 1) + 6
-          ELSE (DATE_TRUNC('month', anchor.d) + INTERVAL '1 month - 1 day')::DATE
+        CASE
+          WHEN $4::DATE IS NOT NULL THEN $4::DATE
+          ELSE CASE $2
+            WHEN 'daily' THEN anchor.d
+            WHEN 'weekly' THEN anchor.d - (EXTRACT(ISODOW FROM anchor.d)::INT - 1) + 6
+            ELSE (DATE_TRUNC('month', anchor.d) + INTERVAL '1 month - 1 day')::DATE
+          END
         END,
         'YYYY-MM-DD'
       ) AS range_end
     FROM anchor
     `,
     {
-      bind: [dateParam, period],
+      bind: [dateParam, period, fromDate, toDate],
       type: sequelize.QueryTypes.SELECT,
     },
   );
@@ -88,6 +95,8 @@ exports.getMyAttendanceReport = async (req, res) => {
     const type = String(req.params.type || "").toLowerCase();
     const period = String(req.query.period || "monthly").toLowerCase();
     const dateParam = String(req.query.date || "").trim();
+    const fromParam = String(req.query.fromDate || "").trim();
+    const toParam = String(req.query.toDate || "").trim();
 
     if (!REPORT_FILTERS[type]) {
       return res.status(400).json({
@@ -110,12 +119,44 @@ exports.getMyAttendanceReport = async (req, res) => {
       });
     }
 
-    const range = await resolveRange(dateParam, period);
+    // Custom range: fromDate and toDate must come together
+    if (Boolean(fromParam) !== Boolean(toParam)) {
+      return res.status(400).json({
+        success: false,
+        message: "fromDate and toDate must be sent together.",
+      });
+    }
+
+    const isCustom = Boolean(fromParam && toParam);
+
+    if (isCustom) {
+      if (!isValidYmd(fromParam) || !isValidYmd(toParam)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid fromDate or toDate. Use YYYY-MM-DD.",
+        });
+      }
+      if (fromParam > toParam) {
+        return res.status(400).json({
+          success: false,
+          message: "fromDate cannot be after toDate.",
+        });
+      }
+    }
+
+    const range = await resolveRange({
+      dateParam,
+      period,
+      fromDate: isCustom ? fromParam : null,
+      toDate: isCustom ? toParam : null,
+    });
+
     const today = range.today;
     const rangeStart = range.range_start;
     const rangeEnd = range.range_end;
 
-    if (dateParam && dateParam > today) {
+    const anchorDate = isCustom ? toParam : dateParam;
+    if (anchorDate && anchorDate > today) {
       return res.status(400).json({
         success: false,
         message: "Report cannot be generated for a future date.",
