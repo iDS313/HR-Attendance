@@ -377,6 +377,9 @@ db.PayrollComponentMaster = require("./payrollComponentMaster")(sequelize, DataT
 db.PayrollStatus = require("./payrollStatus")(sequelize, DataTypes);
 db.EmployeeSalaryConfiguration = require("./employeeSalaryConfiguration")(sequelize, DataTypes);
 db.EmployeeSalaryComponent = require("./employeeSalaryComponent")(sequelize, DataTypes);
+db.MonthlyPayroll = require("./monthlyPayroll")(sequelize, DataTypes);
+db.MonthlyPayrollDetail = require("./monthlyPayrollDetail")(sequelize, DataTypes);
+db.EmployeeSalaryAdjustment = require("./employeeSalaryAdjustment")(sequelize, DataTypes);
 
 /* ---------- Organizations -> Master Data ---------- */
 
@@ -969,5 +972,76 @@ db.EmployeeSalaryComponent.belongsTo(
     as: "payrollComponent",
   }
 );
+db.EmployeeSalaryAdjustment.belongsTo(db.PayrollComponentType, {
+  foreignKey: "esa_pct_id",
+  targetKey: "pct_id",
+  as: "componentType",
+});
+
+db.EmployeeSalaryAdjustment.belongsTo(db.MonthlyPayroll, {
+  foreignKey: "esa_mp_id",
+  targetKey: "mp_id",
+  as: "payroll",
+  constraints: false,
+});
+
+// Payroll Step 6: Salary Adjustment <-> Personal
+db.EmployeeSalaryAdjustment.belongsTo(db.Personal, {
+  foreignKey: "esa_pr_id",
+  targetKey: "pr_id",
+  as: "employee",
+});
+
+db.Personal.hasMany(db.EmployeeSalaryAdjustment, {
+  foreignKey: "esa_pr_id",
+  sourceKey: "pr_id",
+  as: "salaryAdjustments",
+});
+
+db.MonthlyPayroll.belongsTo(db.Personal, {
+  foreignKey: "mp_pr_id",
+  targetKey: "pr_id",
+  as: "employee",
+});
+
+db.Personal.hasMany(db.MonthlyPayroll, {
+  foreignKey: "mp_pr_id",
+  sourceKey: "pr_id",
+  as: "monthlyPayrolls",
+});
+
+db.MonthlyPayroll.belongsTo(db.EmployeeSalaryConfiguration, {
+  foreignKey: "mp_esc_id",
+  targetKey: "esc_id",
+  as: "salaryConfiguration",
+  constraints: false,
+});
+
+db.MonthlyPayroll.belongsTo(db.PayrollStatus, {
+  foreignKey: "mp_ps_status",
+  targetKey: "ps_id",
+  as: "status",
+});
+
+db.MonthlyPayroll.hasMany(db.MonthlyPayrollDetail, {
+  foreignKey: "mpd_mp_id",
+  sourceKey: "mp_id",
+  as: "details",
+});
+
+db.MonthlyPayrollDetail.belongsTo(db.MonthlyPayroll, {
+  foreignKey: "mpd_mp_id",
+  targetKey: "mp_id",
+  as: "payroll",
+});
+
+db.MonthlyPayrollDetail.belongsTo(db.EmployeeSalaryAdjustment, {
+  foreignKey: "mpd_esa_id",
+  targetKey: "esa_id",
+  as: "adjustment",
+  constraints: false,
+});
+
+
 
 module.exports = db;
