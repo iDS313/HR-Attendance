@@ -4,6 +4,7 @@ const controller = require("../controllers/monthlyPayroll.controller");
 
 router.get("/", controller.getAll);
 router.get("/employee-status", controller.employeeStatus); 
+router.get("/employee-month", controller.employeeMonth);
 router.post("/generate", controller.generate);
 router.post("/release", controller.releaseBulk);
 router.get("/:id", controller.getById);

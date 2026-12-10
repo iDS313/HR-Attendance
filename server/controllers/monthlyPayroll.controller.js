@@ -1295,3 +1295,214 @@ exports.employeeStatus = async (req, res) => {
     return sendError(res, error, "Failed to fetch employee payroll status");
   }
 };
+
+exports.employeeMonth = async (req, res) => {
+  try {
+    const prId = parseId(req.query.pr_id, "pr_id");
+    const month = parseMonth(req.query.month);
+    const year = parseYear(req.query.year);
+    const { from, to, totalDays } = buildPeriod(year, month);
+    const monthEnded = to < todayIst();
+
+    const employee = await Personal.findByPk(prId, {
+      attributes: ["pr_id", "pr_first_name", "pr_last_name", "pr_email"],
+    });
+    if (!employee) throw new ApiError(404, "Employee not found");
+
+    const org = await db.Organizations.findOne({
+      where: { pr_id: prId, or_emp_id: { [Op.ne]: null } },
+      order: [["or_id", "DESC"]],
+    });
+    const empId = org && org.or_emp_id ? String(org.or_emp_id).trim() : null;
+
+    const statuses = await loadStatuses();
+
+    const config = await findConfig(prId, from, to);
+    let items = [];
+    let salaryStructure = null;
+
+    if (config) {
+      items = await loadConfigItems(config.esc_id);
+
+      const earnings = round2(
+        items.filter((i) => i.type === "EARNING").reduce((sum, i) => sum + i.monthly, 0)
+      );
+      const deductions = round2(
+        items.filter((i) => i.type === "DEDUCTION").reduce((sum, i) => sum + i.monthly, 0)
+      );
+      const monthlyCtc = Number(config.esc_monthly_ctc);
+
+      salaryStructure = {
+        esc_id: config.esc_id,
+        annual_ctc: Number(config.esc_annual_ctc),
+        monthly_ctc: monthlyCtc,
+        effective_from: config.esc_effective_from,
+        effective_to: config.esc_effective_to,
+        is_current: config.esc_is_current,
+        remarks: config.esc_remarks,
+        components: items.map((i) => ({
+          escd_id: i.escdId,
+          pcm_id: i.pcmId,
+          code: i.code,
+          name: i.name,
+          type: i.type,
+          calculation_type: i.calcType,
+          calculation_base: i.base,
+          value: i.value,
+          monthly_amount: i.monthly,
+          annual_amount: round2(i.monthly * 12),
+        })),
+        totals: {
+          earnings_monthly: earnings,
+          deductions_monthly: deductions,
+          net_monthly: round2(earnings - deductions),
+          unallocated_monthly: round2(monthlyCtc - earnings),
+          is_balanced: Math.abs(monthlyCtc - earnings) < 0.01,
+        },
+      };
+    }
+
+    const adjustmentRows = await Adjustment.findAll({
+      where: { esa_pr_id: prId, esa_payroll_month: month, esa_payroll_year: year },
+      include: [{ model: Type, as: "componentType", attributes: ["pct_name"] }],
+      order: [["esa_id", "ASC"]],
+    });
+
+    const adjustmentItems = adjustmentRows.map((a) => ({
+      esa_id: a.esa_id,
+      adjustment_type: a.esa_adjustment_type,
+      label: titleCase(a.esa_adjustment_type),
+      nature: a.componentType ? up(a.componentType.pct_name) : null,
+      amount: Number(a.esa_amount),
+      applied_amount: Number(a.esa_applied_amount),
+      balance_amount: Number(a.esa_balance_amount),
+      status: a.esa_status,
+      reason: a.esa_reason,
+      remarks: a.esa_remarks,
+      mp_id: a.esa_mp_id,
+    }));
+
+    const sumOf = (list, field) => round2(list.reduce((sum, a) => sum + a[field], 0));
+    const pendingList = adjustmentItems.filter((a) => a.status === "PENDING");
+    const appliedList = adjustmentItems.filter((a) => a.status === "APPLIED");
+
+    const adjustments = {
+      items: adjustmentItems,
+      totals: {
+        pending_earning: sumOf(pendingList.filter((a) => a.nature === "EARNING"), "balance_amount"),
+        pending_deduction: sumOf(pendingList.filter((a) => a.nature === "DEDUCTION"), "balance_amount"),
+        applied_earning: sumOf(appliedList.filter((a) => a.nature === "EARNING"), "applied_amount"),
+        applied_deduction: sumOf(appliedList.filter((a) => a.nature === "DEDUCTION"), "applied_amount"),
+      },
+    };
+
+    const payrollRow = await Payroll.findOne({
+      where: {
+        mp_pr_id: prId,
+        mp_year: year,
+        mp_month: month,
+        mp_ps_status: { [Op.ne]: statuses.CANCELLED },
+      },
+      order: [["mp_id", "DESC"]],
+    });
+
+    const cancelledPayrolls = await Payroll.findAll({
+      where: { mp_pr_id: prId, mp_year: year, mp_month: month, mp_ps_status: statuses.CANCELLED },
+      attributes: ["mp_id", "mp_cancel_reason", "mp_updated_at"],
+      order: [["mp_id", "DESC"]],
+      raw: true,
+    });
+
+    let payroll = null;
+    let attendance = null;
+    let attendanceSource = null;
+    let payrollPreview = null;
+
+    if (payrollRow) {
+      payroll = await loadOne(payrollRow.mp_id);
+      attendanceSource = "PAYROLL";
+      attendance = {
+        total_days: Number(payrollRow.mp_total_days),
+        weekly_off_days: Number(payrollRow.mp_weekly_off_days),
+        holiday_days: Number(payrollRow.mp_holiday_days),
+        working_days: Number(payrollRow.mp_working_days),
+        worked_days: Number(payrollRow.mp_actual_worked_days),
+        absent_days: Number(payrollRow.mp_absent_days),
+        paid_leave_days: Number(payrollRow.mp_paid_leave_days),
+        unpaid_leave_days: Number(payrollRow.mp_unpaid_leave_days),
+        paid_days: Number(payrollRow.mp_paid_days),
+        lop_days: Number(payrollRow.mp_lop_days),
+      };
+    } else {
+      const attendanceEmpId = config ? String(config.esc_emp_id).trim() : empId;
+
+      if (attendanceEmpId) {
+        const att = await computeAttendance({ prId, empId: attendanceEmpId, from, to, totalDays });
+        attendanceSource = "LIVE";
+        attendance = {
+          total_days: totalDays,
+          weekly_off_days: att.weeklyOffDays,
+          holiday_days: att.holidayDays,
+          working_days: att.workingDays,
+          worked_days: att.workedDays,
+          absent_days: att.absentDays,
+          paid_leave_days: att.paidLeaveDays,
+          unpaid_leave_days: att.unpaidLeaveDays,
+          paid_days: att.paidDays,
+          lop_days: att.lopDays,
+          attendance_records_found: att.recordCount,
+        };
+
+        if (config && items.length > 0 && att.recordCount > 0) {
+          const regularLines = buildRegularLines(items, Number(config.esc_monthly_ctc), att);
+          const adjustmentLines = await buildAdjustmentLines(prId, month, year);
+          const lines = [...regularLines, ...adjustmentLines];
+          const totals = computeTotals(lines);
+
+          payrollPreview = {
+            note: "Preview only. Nothing is saved until you generate the payroll",
+            lines,
+            totals: {
+              total_earnings: totals.earnings,
+              total_deductions: totals.deductions,
+              gross_salary: totals.gross,
+              net_salary: totals.net,
+            },
+          };
+        }
+      }
+    }
+
+    let stage;
+    if (payrollRow) {
+      stage = Object.keys(statuses).find((code) => statuses[code] === payrollRow.mp_ps_status);
+    } else if (!config) {
+      stage = "NOT_CONFIGURED";
+    } else {
+      stage = "NOT_GENERATED";
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Employee month details fetched successfully",
+      period: { year, month, from, to, month_ended: monthEnded },
+      stage,
+      ready_to_generate: monthEnded && !!config && items.length > 0 && !payrollRow,
+      employee: {
+        pr_id: employee.pr_id,
+        emp_id: empId,
+        name: `${employee.pr_first_name || ""} ${employee.pr_last_name || ""}`.trim(),
+        email: employee.pr_email,
+      },
+      salary_structure: salaryStructure,
+      adjustments,
+      attendance_source: attendanceSource,
+      attendance,
+      payroll,
+      payroll_preview: payrollPreview,
+      cancelled_payrolls: cancelledPayrolls,
+    });
+  } catch (error) {
+    return sendError(res, error, "Failed to fetch employee month details");
+  }
+};
