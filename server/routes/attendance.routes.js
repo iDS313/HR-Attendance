@@ -536,7 +536,7 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
         Math.round(
           (new Date(`${weekEnd}T00:00:00Z`) -
             new Date(`${weekStart}T00:00:00Z`)) /
-            (1000 * 60 * 60 * 24),
+          (1000 * 60 * 60 * 24),
         ) + 1;
 
       if (rangeDays > MAX_RANGE_DAYS) {
@@ -570,7 +570,7 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
       today = istToday;
       fromDate = shiftYmd(istToday, -(WEEK_SPAN_DAYS - 1));
     }
-    
+
 
     /*
      * =========================================================
@@ -599,11 +599,11 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
 
     const totalItems = parseInt(countResult.rows[0].total, 10);
 
-      /*
-     * =========================================================
-     * ATTENDANCE SUMMARY (for the selected end date)
-     * =========================================================
-     */
+    /*
+   * =========================================================
+   * ATTENDANCE SUMMARY (for the selected end date)
+   * =========================================================
+   */
 
     const todayAttendanceQuery = `
       WITH active_employees AS (
@@ -998,18 +998,18 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
     const formattedRows = rows.map((row) => {
       const punchIn = row.punch_in
         ? new Date(row.punch_in).toLocaleTimeString("en-IN", {
-            hour: "2-digit",
-            minute: "2-digit",
-            hour12: true,
-          })
+          hour: "2-digit",
+          minute: "2-digit",
+          hour12: true,
+        })
         : "-";
 
       const punchOut = row.punch_out
         ? new Date(row.punch_out).toLocaleTimeString("en-IN", {
-            hour: "2-digit",
-            minute: "2-digit",
-            hour12: true,
-          })
+          hour: "2-digit",
+          minute: "2-digit",
+          hour12: true,
+        })
         : "-";
 
       return {
@@ -1212,6 +1212,8 @@ router.get("/late-early-report", auth, isAdmin, async (req, res) => {
     const type = (req.query.type || "all").toLowerCase();
     const search = req.query.search?.trim() || "";
     const dateParam = req.query.date?.trim() || "";
+    const fromParam = req.query.fromDate?.trim() || "";
+    const toParam = req.query.toDate?.trim() || "";
     const page = Math.max(parseInt(req.query.page) || 1, 1);
     const limit = Math.min(Math.max(parseInt(req.query.limit) || 10, 1), 500);
     const offset = (page - 1) * limit;
@@ -1249,13 +1251,359 @@ router.get("/late-early-report", auth, isAdmin, async (req, res) => {
       });
     }
 
+    // Custom range: fromDate and toDate must come together
+    if (Boolean(fromParam) !== Boolean(toParam)) {
+      return res.status(400).json({
+        success: false,
+        message: "fromDate and toDate must be sent together.",
+      });
+    }
+
+    const isCustom = Boolean(fromParam && toParam);
+
+    if (isCustom) {
+      if (!isValidYmd(fromParam) || !isValidYmd(toParam)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid fromDate or toDate. Use YYYY-MM-DD.",
+        });
+      }
+      if (fromParam > toParam) {
+        return res.status(400).json({
+          success: false,
+          message: "fromDate cannot be after toDate.",
+        });
+      }
+    }
+
     /*
      * =========================================================
      * RESOLVE RANGE (computed in the database, IST)
+     * custom  -> fromDate to toDate
      * daily   -> the selected day
      * weekly  -> Monday to Sunday containing the selected day
      * monthly -> first to last day of the month containing the selected day
      * default -> current month
+     * =========================================================
+     */
+
+    const { rows: ctxRows } = await db.query(
+      `
+      WITH today AS (
+        SELECT (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::DATE AS d
+      ),
+      anchor AS (
+        SELECT COALESCE(NULLIF($1, '')::DATE, (SELECT d FROM today)) AS d
+      )
+      SELECT
+        TO_CHAR((SELECT d FROM today), 'YYYY-MM-DD') AS today,
+
+        TO_CHAR(
+          CASE
+            WHEN $3::DATE IS NOT NULL THEN $3::DATE
+            ELSE CASE $2
+              WHEN 'daily' THEN anchor.d
+              WHEN 'weekly' THEN anchor.d - (EXTRACT(ISODOW FROM anchor.d)::INT - 1)
+              ELSE DATE_TRUNC('month', anchor.d)::DATE
+            END
+          END,
+          'YYYY-MM-DD'
+        ) AS range_start,
+
+        TO_CHAR(
+          CASE
+            WHEN $4::DATE IS NOT NULL THEN $4::DATE
+            ELSE CASE $2
+              WHEN 'daily' THEN anchor.d
+              WHEN 'weekly' THEN anchor.d - (EXTRACT(ISODOW FROM anchor.d)::INT - 1) + 6
+              ELSE (DATE_TRUNC('month', anchor.d) + INTERVAL '1 month - 1 day')::DATE
+            END
+          END,
+          'YYYY-MM-DD'
+        ) AS range_end
+
+      FROM anchor
+      `,
+      [dateParam, period, isCustom ? fromParam : null, isCustom ? toParam : null],
+    );
+
+    const { today, range_start: rangeStart, range_end: rangeEnd } = ctxRows[0];
+
+    const anchorDate = isCustom ? toParam : dateParam;
+    if (anchorDate && anchorDate > today) {
+      return res.status(400).json({
+        success: false,
+        message: "Report cannot be generated for a future date.",
+      });
+    }
+
+    /*
+     * =========================================================
+     * FILTERS
+     * all   -> late arrival OR early go
+     * late  -> late arrival only
+     * early -> early go only
+     * =========================================================
+     */
+
+    const params = [rangeStart, rangeEnd];
+    let where = `
+      wa.attendance_date BETWEEN $1::DATE AND $2::DATE
+      AND COALESCE(o.or_is_active, FALSE) = TRUE
+      AND (
+        ast.status_name IS NULL
+        OR LOWER(TRIM(ast.status_name)) NOT LIKE '%half%'
+      )
+      AND LOWER(TRIM(COALESCE(ast.status_name, ''))) NOT IN ('working', 'single punch')
+    `;
+
+    if (type === "late") {
+      where += ` AND wa.is_late_arrived = TRUE`;
+    } else if (type === "early") {
+      where += ` AND wa.is_early_gone = TRUE`;
+    } else {
+      where += ` AND (wa.is_late_arrived = TRUE OR wa.is_early_gone = TRUE)`;
+    }
+
+    if (search) {
+      params.push(`%${search}%`);
+      const n = params.length;
+      where += `
+        AND (
+          TRIM(wa.emp_id) ILIKE $${n}
+          OR TRIM(CONCAT_WS(' ', p.pr_first_name, p.pr_last_name)) ILIKE $${n}
+        )
+      `;
+    }
+
+    const fromClause = `
+  FROM public.weekly_attendance wa
+
+  INNER JOIN public.organizations o
+    ON TRIM(o.or_emp_id) = TRIM(wa.emp_id)
+
+  INNER JOIN public.personal p
+    ON p.pr_id = o.pr_id
+
+  LEFT JOIN public.attendence_status ast
+    ON ast.id = wa.status_id
+
+  LEFT JOIN LATERAL (
+    SELECT
+      ar.ar_id,
+      ar.ar_created_at,
+      ar.ar_request_id,
+      ar.ar_status
+    FROM public.attendance_regularization ar
+    WHERE ar.ar_pr_id = p.pr_id
+      AND ar.ar_attendance_date = wa.attendance_date
+    ORDER BY ar.ar_created_at DESC, ar.ar_id DESC
+    LIMIT 1
+  ) reg ON TRUE
+`;
+
+    /*
+     * =========================================================
+     * SUMMARY (same filters as the list)
+     * =========================================================
+     */
+
+    const { rows: summaryRows } = await db.query(
+      `
+      SELECT
+        COUNT(*) AS total,
+        COUNT(*) FILTER (WHERE wa.is_late_arrived = TRUE) AS late_count,
+        COUNT(*) FILTER (WHERE wa.is_early_gone = TRUE) AS early_count,
+        COALESCE(SUM(wa.late_arrival) FILTER (WHERE wa.is_late_arrived = TRUE), 0) AS late_minutes,
+        COALESCE(SUM(wa.early_go) FILTER (WHERE wa.is_early_gone = TRUE), 0) AS early_minutes,
+        COUNT(DISTINCT TRIM(wa.emp_id)) AS employees
+      ${fromClause}
+      WHERE ${where}
+      `,
+      params,
+    );
+
+    const s = summaryRows[0];
+    const totalItems = parseInt(s.total, 10) || 0;
+    const lateMinutes = Number(s.late_minutes) || 0;
+    const earlyMinutes = Number(s.early_minutes) || 0;
+
+    /*
+     * =========================================================
+     * LIST
+     * =========================================================
+     */
+
+    const listParams = [...params, limit, offset];
+    const limitIdx = listParams.length - 1;
+    const offsetIdx = listParams.length;
+
+    const { rows } = await db.query(
+      `
+      SELECT
+        TO_CHAR(wa.attendance_date, 'YYYY-MM-DD') AS date,
+        TRIM(wa.emp_id) AS emp_id,
+        TRIM(CONCAT_WS(' ', p.pr_first_name, p.pr_last_name)) AS name,
+        wa.punch_in,
+        wa.punch_out,
+        TO_CHAR(wa.expected_hours, 'HH24:MI') AS expected_hours,
+        COALESCE(wa.late_arrival, 0) AS late_minutes,
+        COALESCE(wa.is_late_arrived, FALSE) AS is_late_arrived,
+        COALESCE(wa.early_go, 0) AS early_minutes,
+        COALESCE(wa.is_early_gone, FALSE) AS is_early_gone,
+        ast.status_name AS status,
+        ast.background_color,
+        ast.font_color,
+        TO_CHAR(reg.ar_created_at, 'YYYY-MM-DD') AS reg_request_date,
+        reg.ar_request_id AS reg_request_type,
+        reg.ar_status AS reg_status,
+        reg.ar_id AS reg_id
+      ${fromClause}
+      WHERE ${where}
+      ORDER BY wa.attendance_date DESC, TRIM(wa.emp_id) ASC
+      LIMIT $${limitIdx}
+      OFFSET $${offsetIdx}
+      `,
+      listParams,
+    );
+
+    /*
+     * =========================================================
+     * FORMAT
+     * =========================================================
+     */
+
+    const formatTime = (value) =>
+      value
+        ? new Date(value).toLocaleTimeString("en-IN", {
+          hour: "2-digit",
+          minute: "2-digit",
+          hour12: true,
+          timeZone: "Asia/Kolkata",
+        })
+        : null;
+
+    const formatMinutes = (m) => {
+      const n = Number(m) || 0;
+      if (n <= 0) return "-";
+      const h = Math.floor(n / 60);
+      const min = n % 60;
+      return h > 0 ? `${h}h ${String(min).padStart(2, "0")}m` : `${min}m`;
+    };
+
+    const data = rows.map((row) => ({
+      date: row.date,
+      emp_id: row.emp_id,
+      name: row.name || "-",
+      punch_in: formatTime(row.punch_in),
+      punch_out: formatTime(row.punch_out),
+      expected_hours: row.expected_hours || "00:00",
+      late: {
+        flagged: row.is_late_arrived,
+        minutes: Number(row.late_minutes) || 0,
+        label: formatMinutes(row.late_minutes),
+      },
+      early_go: {
+        flagged: row.is_early_gone,
+        minutes: Number(row.early_minutes) || 0,
+        label: formatMinutes(row.early_minutes),
+      },
+      regularization: row.reg_status
+        ? {
+          request_date: row.reg_request_date,
+          request_type: row.reg_request_type,
+          status: row.reg_status,
+          reg_id: row.reg_id,
+        }
+        : null,
+      status: row.status || "-",
+      background_color: row.background_color || "#94A3B8",
+      font_color: row.font_color || "#FFFFFF",
+    }));
+
+    return res.status(200).json({
+      success: true,
+      message: "Late and early go report fetched successfully",
+
+      period,
+      type,
+      range: { from: rangeStart, to: rangeEnd },
+
+      summary: {
+        total_records: totalItems,
+        employees: parseInt(s.employees, 10) || 0,
+        late_count: parseInt(s.late_count, 10) || 0,
+        early_count: parseInt(s.early_count, 10) || 0,
+        late_minutes: lateMinutes,
+        late_label: formatMinutes(lateMinutes),
+        early_minutes: earlyMinutes,
+        early_label: formatMinutes(earlyMinutes),
+      },
+
+      data,
+
+      pagination: {
+        currentPage: page,
+        totalItems,
+        totalPages: Math.max(Math.ceil(totalItems / limit), 1),
+        limit,
+      },
+    });
+  } catch (error) {
+    console.error("Late/Early report error:", error);
+    return res.status(500).json({
+      success: false,
+      error: error.message,
+    });
+  }
+});
+
+router.get("/incorrect-punch-report", auth, isAdmin, async (req, res) => {
+  try {
+    const period = (req.query.period || "monthly").toLowerCase();
+    const type = (req.query.type || "all").toLowerCase();
+    const search = req.query.search?.trim() || "";
+    const dateParam = req.query.date?.trim() || "";
+    const page = Math.max(parseInt(req.query.page) || 1, 1);
+    const limit = Math.min(Math.max(parseInt(req.query.limit) || 10, 1), 500);
+    const offset = (page - 1) * limit;
+
+    /*
+     * =========================================================
+     * VALIDATION
+     * =========================================================
+     */
+
+    if (!["daily", "weekly", "monthly"].includes(period)) {
+      return res.status(400).json({
+        success: false,
+        message: "period must be daily, weekly or monthly",
+      });
+    }
+
+    if (!["all", "late", "early", "single"].includes(type)) {
+      return res.status(400).json({
+        success: false,
+        message: "type must be all, late, early or single",
+      });
+    }
+
+    const isValidYmd = (value) => {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+      const d = new Date(`${value}T00:00:00Z`);
+      return !isNaN(d.getTime()) && d.toISOString().slice(0, 10) === value;
+    };
+
+    if (dateParam && !isValidYmd(dateParam)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid date. Use YYYY-MM-DD.",
+      });
+    }
+
+    /*
+     * =========================================================
+     * RESOLVE RANGE (computed in the database, IST)
      * =========================================================
      */
 
@@ -1302,14 +1650,18 @@ router.get("/late-early-report", auth, isAdmin, async (req, res) => {
       });
     }
 
-        /*
+    /*
      * =========================================================
      * FILTERS
-     * all   -> late arrival OR early go
-     * late  -> late arrival only
-     * early -> early go only
+     * single punch = attendance status "Working"
+     * (the frontend displays this status as "Single Punch")
      * =========================================================
      */
+
+    const SINGLE_PUNCH_SQL = `(
+  ast.status_name = 'Working'
+  AND wa.attendance_date < (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::DATE
+)`;
 
     const params = [rangeStart, rangeEnd];
     let where = `
@@ -1321,8 +1673,14 @@ router.get("/late-early-report", auth, isAdmin, async (req, res) => {
       where += ` AND wa.is_late_arrived = TRUE`;
     } else if (type === "early") {
       where += ` AND wa.is_early_gone = TRUE`;
+    } else if (type === "single") {
+      where += ` AND ${SINGLE_PUNCH_SQL}`;
     } else {
-      where += ` AND (wa.is_late_arrived = TRUE OR wa.is_early_gone = TRUE)`;
+      where += ` AND (
+        wa.is_late_arrived = TRUE
+        OR wa.is_early_gone = TRUE
+        OR ${SINGLE_PUNCH_SQL}
+      )`;
     }
 
     if (search) {
@@ -1351,16 +1709,17 @@ router.get("/late-early-report", auth, isAdmin, async (req, res) => {
 
     /*
      * =========================================================
-     * SUMMARY (same filters as the list)
+     * SUMMARY
      * =========================================================
      */
 
-       const { rows: summaryRows } = await db.query(
+    const { rows: summaryRows } = await db.query(
       `
       SELECT
         COUNT(*) AS total,
         COUNT(*) FILTER (WHERE wa.is_late_arrived = TRUE) AS late_count,
         COUNT(*) FILTER (WHERE wa.is_early_gone = TRUE) AS early_count,
+        COUNT(*) FILTER (WHERE ${SINGLE_PUNCH_SQL}) AS single_count,
         COALESCE(SUM(wa.late_arrival) FILTER (WHERE wa.is_late_arrived = TRUE), 0) AS late_minutes,
         COALESCE(SUM(wa.early_go) FILTER (WHERE wa.is_early_gone = TRUE), 0) AS early_minutes,
         COUNT(DISTINCT TRIM(wa.emp_id)) AS employees
@@ -1398,6 +1757,7 @@ router.get("/late-early-report", auth, isAdmin, async (req, res) => {
         COALESCE(wa.is_late_arrived, FALSE) AS is_late_arrived,
         COALESCE(wa.early_go, 0) AS early_minutes,
         COALESCE(wa.is_early_gone, FALSE) AS is_early_gone,
+        (${SINGLE_PUNCH_SQL}) AS is_single_punch,
         ast.status_name AS status,
         ast.background_color,
         ast.font_color
@@ -1419,11 +1779,11 @@ router.get("/late-early-report", auth, isAdmin, async (req, res) => {
     const formatTime = (value) =>
       value
         ? new Date(value).toLocaleTimeString("en-IN", {
-            hour: "2-digit",
-            minute: "2-digit",
-            hour12: true,
-            timeZone: "Asia/Kolkata",
-          })
+          hour: "2-digit",
+          minute: "2-digit",
+          hour12: true,
+          timeZone: "Asia/Kolkata",
+        })
         : null;
 
     const formatMinutes = (m) => {
@@ -1434,31 +1794,42 @@ router.get("/late-early-report", auth, isAdmin, async (req, res) => {
       return h > 0 ? `${h}h ${String(min).padStart(2, "0")}m` : `${min}m`;
     };
 
-    const data = rows.map((row) => ({
-      date: row.date,
-      emp_id: row.emp_id,
-      name: row.name || "-",
-      punch_in: formatTime(row.punch_in),
-      punch_out: formatTime(row.punch_out),
-      expected_hours: row.expected_hours || "00:00",
-      late: {
-        flagged: row.is_late_arrived,
-        minutes: Number(row.late_minutes) || 0,
-        label: formatMinutes(row.late_minutes),
-      },
-      early_go: {
-        flagged: row.is_early_gone,
-        minutes: Number(row.early_minutes) || 0,
-        label: formatMinutes(row.early_minutes),
-      },
-      status: row.status || "-",
-      background_color: row.background_color || "#94A3B8",
-      font_color: row.font_color || "#FFFFFF",
-    }));
+    const data = rows.map((row) => {
+      const issues = [];
+      if (row.is_late_arrived) issues.push("late");
+      if (row.is_early_gone) issues.push("early_go");
+      if (row.is_single_punch) issues.push("single_punch");
+
+      return {
+        date: row.date,
+        emp_id: row.emp_id,
+        name: row.name || "-",
+        punch_in: formatTime(row.punch_in),
+        punch_out: formatTime(row.punch_out),
+        expected_hours: row.expected_hours || "00:00",
+        issues,
+        late: {
+          flagged: row.is_late_arrived,
+          minutes: Number(row.late_minutes) || 0,
+          label: formatMinutes(row.late_minutes),
+        },
+        early_go: {
+          flagged: row.is_early_gone,
+          minutes: Number(row.early_minutes) || 0,
+          label: formatMinutes(row.early_minutes),
+        },
+        single_punch: {
+          flagged: row.is_single_punch,
+        },
+        status: row.status || "-",
+        background_color: row.background_color || "#94A3B8",
+        font_color: row.font_color || "#FFFFFF",
+      };
+    });
 
     return res.status(200).json({
       success: true,
-      message: "Late and early go report fetched successfully",
+      message: "Incorrect punch report fetched successfully",
 
       period,
       type,
@@ -1469,6 +1840,7 @@ router.get("/late-early-report", auth, isAdmin, async (req, res) => {
         employees: parseInt(s.employees, 10) || 0,
         late_count: parseInt(s.late_count, 10) || 0,
         early_count: parseInt(s.early_count, 10) || 0,
+        single_punch_count: parseInt(s.single_count, 10) || 0,
         late_minutes: lateMinutes,
         late_label: formatMinutes(lateMinutes),
         early_minutes: earlyMinutes,
@@ -1485,12 +1857,737 @@ router.get("/late-early-report", auth, isAdmin, async (req, res) => {
       },
     });
   } catch (error) {
-    console.error("Late/Early report error:", error);
+    console.error("Incorrect punch report error:", error);
     return res.status(500).json({
       success: false,
       error: error.message,
     });
   }
 });
+
+router.get("/half-day-report", auth, isAdmin, async (req, res) => {
+  try {
+    const period = (req.query.period || "monthly").toLowerCase();
+    const search = req.query.search?.trim() || "";
+    const dateParam = req.query.date?.trim() || "";
+    const fromDate = req.query.fromDate?.trim() || "";
+    const toDate = req.query.toDate?.trim() || "";
+
+    /*
+     * =========================================================
+     * VALIDATION
+     * =========================================================
+     */
+
+    if (!["daily", "weekly", "monthly"].includes(period)) {
+      return res.status(400).json({
+        success: false,
+        message: "period must be daily, weekly or monthly",
+      });
+    }
+
+    const isValidYmd = (value) => {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+      const d = new Date(`${value}T00:00:00Z`);
+      return !isNaN(d.getTime()) && d.toISOString().slice(0, 10) === value;
+    };
+
+    if (dateParam && !isValidYmd(dateParam)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid date. Use YYYY-MM-DD.",
+      });
+    }
+
+    if (fromDate || toDate) {
+      if (!fromDate || !toDate) {
+        return res.status(400).json({
+          success: false,
+          message: "Both fromDate and toDate are required.",
+        });
+      }
+      if (!isValidYmd(fromDate) || !isValidYmd(toDate)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid date range. Use YYYY-MM-DD.",
+        });
+      }
+      if (fromDate > toDate) {
+        return res.status(400).json({
+          success: false,
+          message: "fromDate cannot be after toDate.",
+        });
+      }
+    }
+
+    /*
+     * =========================================================
+     * RESOLVE RANGE (computed in the database, IST)
+     * =========================================================
+     */
+
+    const { rows: ctxRows } = await db.query(
+      `
+      WITH today AS (
+        SELECT (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::DATE AS d
+      ),
+      anchor AS (
+        SELECT COALESCE(NULLIF($1, '')::DATE, (SELECT d FROM today)) AS d
+      )
+      SELECT
+        TO_CHAR((SELECT d FROM today), 'YYYY-MM-DD') AS today,
+
+        TO_CHAR(
+          CASE $2
+            WHEN 'daily' THEN anchor.d
+            WHEN 'weekly' THEN anchor.d - (EXTRACT(ISODOW FROM anchor.d)::INT - 1)
+            ELSE DATE_TRUNC('month', anchor.d)::DATE
+          END,
+          'YYYY-MM-DD'
+        ) AS range_start,
+
+        TO_CHAR(
+          CASE $2
+            WHEN 'daily' THEN anchor.d
+            WHEN 'weekly' THEN anchor.d - (EXTRACT(ISODOW FROM anchor.d)::INT - 1) + 6
+            ELSE (DATE_TRUNC('month', anchor.d) + INTERVAL '1 month - 1 day')::DATE
+          END,
+          'YYYY-MM-DD'
+        ) AS range_end
+      FROM anchor
+      `,
+      [dateParam, period],
+    );
+
+    const { today, range_start, range_end } = ctxRows[0];
+
+    if (dateParam && dateParam > today) {
+      return res.status(400).json({
+        success: false,
+        message: "Report cannot be generated for a future date.",
+      });
+    }
+
+    let rangeStart = range_start;
+    let rangeEnd = range_end;
+
+    // Custom range overrides the period range. The end is capped at today.
+    if (fromDate && toDate) {
+      if (fromDate > today) {
+        return res.status(400).json({
+          success: false,
+          message: "Report cannot be generated for a future date.",
+        });
+      }
+      rangeStart = fromDate;
+      rangeEnd = toDate > today ? today : toDate;
+    }
+
+    /*
+     * =========================================================
+     * FILTERS
+     * half day = attendance status "Half Day"
+     * =========================================================
+     */
+
+    const params = [rangeStart, rangeEnd];
+    let where = `
+      wa.attendance_date BETWEEN $1::DATE AND $2::DATE
+      AND COALESCE(o.or_is_active, FALSE) = TRUE
+      AND LOWER(TRIM(ast.status_name)) = 'half day'
+    `;
+
+    if (search) {
+      params.push(`%${search}%`);
+      const n = params.length;
+      where += `
+        AND (
+          TRIM(wa.emp_id) ILIKE $${n}
+          OR TRIM(CONCAT_WS(' ', p.pr_first_name, p.pr_last_name)) ILIKE $${n}
+        )
+      `;
+    }
+
+    const fromClause = `
+      FROM public.weekly_attendance wa
+
+      INNER JOIN public.organizations o
+        ON TRIM(o.or_emp_id) = TRIM(wa.emp_id)
+
+      INNER JOIN public.personal p
+        ON p.pr_id = o.pr_id
+
+      LEFT JOIN public.attendence_status ast
+        ON ast.id = wa.status_id
+
+      LEFT JOIN LATERAL (
+        SELECT
+          ar.ar_created_at,
+          ar.ar_request_id,
+          ar.ar_status,
+          ar.ar_id
+        FROM public.attendance_regularization ar
+        WHERE ar.ar_pr_id = p.pr_id
+          AND ar.ar_attendance_date = wa.attendance_date
+        ORDER BY ar.ar_created_at DESC, ar.ar_id DESC
+        LIMIT 1
+      ) reg ON TRUE
+    `;
+
+    /*
+     * =========================================================
+     * LIST (no pagination)
+     * =========================================================
+     */
+
+    const { rows } = await db.query(
+      `
+      SELECT
+        TO_CHAR(wa.attendance_date, 'YYYY-MM-DD') AS date,
+        TRIM(wa.emp_id) AS emp_id,
+        TRIM(CONCAT_WS(' ', p.pr_first_name, p.pr_last_name)) AS name,
+        wa.punch_in,
+        wa.punch_out,
+        TO_CHAR(wa.expected_hours, 'HH24:MI') AS expected_hours,
+        ast.status_name AS status,
+        ast.background_color,
+        ast.font_color,
+        TO_CHAR(reg.ar_created_at, 'YYYY-MM-DD') AS reg_request_date,
+        reg.ar_request_id AS reg_request_type,
+        reg.ar_status AS reg_status,
+        reg.ar_id AS reg_id
+      ${fromClause}
+      WHERE ${where}
+      ORDER BY wa.attendance_date DESC, TRIM(wa.emp_id) ASC
+      `,
+      params,
+    );
+
+    /*
+     * =========================================================
+     * FORMAT
+     * =========================================================
+     */
+
+    const formatTime = (value) =>
+      value
+        ? new Date(value).toLocaleTimeString("en-IN", {
+          hour: "2-digit",
+          minute: "2-digit",
+          hour12: true,
+          timeZone: "Asia/Kolkata",
+        })
+        : null;
+
+    const data = rows.map((row) => ({
+      date: row.date,
+      emp_id: row.emp_id,
+      name: row.name || "-",
+      punch_in: formatTime(row.punch_in),
+      punch_out: formatTime(row.punch_out),
+      expected_hours: row.expected_hours || "00:00",
+      status: row.status || "Half Day",
+      background_color: row.background_color || "#94A3B8",
+      font_color: row.font_color || "#FFFFFF",
+      regularization: row.reg_status
+        ? {
+          request_date: row.reg_request_date,
+          request_type: row.reg_request_type,
+          status: row.reg_status,
+          reg_id: row.reg_id,
+        }
+        : null,
+    }));
+
+    return res.status(200).json({
+      success: true,
+      message: "Half day report fetched successfully",
+      period,
+      range: { from: rangeStart, to: rangeEnd },
+      total_records: data.length,
+      data,
+    });
+  } catch (error) {
+    console.error("Half day report error:", error);
+    return res.status(500).json({
+      success: false,
+      error: error.message,
+    });
+  }
+});
+
+router.get("/missing-punch-single-report", auth, isAdmin, async (req, res) => {
+  try {
+    const period = (req.query.period || "monthly").toLowerCase();
+    const search = req.query.search?.trim() || "";
+    const dateParam = req.query.date?.trim() || "";
+    const fromParam = req.query.fromDate?.trim() || "";
+    const toParam = req.query.toDate?.trim() || "";
+
+    /*
+     * =========================================================
+     * VALIDATION
+     * =========================================================
+     */
+
+    if (!["daily", "weekly", "monthly"].includes(period)) {
+      return res.status(400).json({
+        success: false,
+        message: "period must be daily, weekly or monthly",
+      });
+    }
+
+    const isValidYmd = (value) => {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+      const d = new Date(`${value}T00:00:00Z`);
+      return !isNaN(d.getTime()) && d.toISOString().slice(0, 10) === value;
+    };
+
+    if (dateParam && !isValidYmd(dateParam)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid date. Use YYYY-MM-DD.",
+      });
+    }
+
+    // Custom range: fromDate and toDate must come together
+    if (Boolean(fromParam) !== Boolean(toParam)) {
+      return res.status(400).json({
+        success: false,
+        message: "fromDate and toDate must be sent together.",
+      });
+    }
+
+    const isCustom = Boolean(fromParam && toParam);
+
+    if (isCustom) {
+      if (!isValidYmd(fromParam) || !isValidYmd(toParam)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid fromDate or toDate. Use YYYY-MM-DD.",
+        });
+      }
+      if (fromParam > toParam) {
+        return res.status(400).json({
+          success: false,
+          message: "fromDate cannot be after toDate.",
+        });
+      }
+    }
+
+    /*
+     * =========================================================
+     * RESOLVE RANGE (computed in the database, IST)
+     * custom  -> fromDate to toDate
+     * daily   -> the selected day
+     * weekly  -> Monday to Sunday containing the selected day
+     * monthly -> first to last day of the month containing the selected day
+     * =========================================================
+     */
+
+    const { rows: ctxRows } = await db.query(
+      `
+      WITH today AS (
+        SELECT (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::DATE AS d
+      ),
+      anchor AS (
+        SELECT COALESCE(NULLIF($1, '')::DATE, (SELECT d FROM today)) AS d
+      )
+      SELECT
+        TO_CHAR((SELECT d FROM today), 'YYYY-MM-DD') AS today,
+
+        TO_CHAR(
+          CASE
+            WHEN $3::DATE IS NOT NULL THEN $3::DATE
+            ELSE CASE $2
+              WHEN 'daily' THEN anchor.d
+              WHEN 'weekly' THEN anchor.d - (EXTRACT(ISODOW FROM anchor.d)::INT - 1)
+              ELSE DATE_TRUNC('month', anchor.d)::DATE
+            END
+          END,
+          'YYYY-MM-DD'
+        ) AS range_start,
+
+        TO_CHAR(
+          CASE
+            WHEN $4::DATE IS NOT NULL THEN $4::DATE
+            ELSE CASE $2
+              WHEN 'daily' THEN anchor.d
+              WHEN 'weekly' THEN anchor.d - (EXTRACT(ISODOW FROM anchor.d)::INT - 1) + 6
+              ELSE (DATE_TRUNC('month', anchor.d) + INTERVAL '1 month - 1 day')::DATE
+            END
+          END,
+          'YYYY-MM-DD'
+        ) AS range_end
+      FROM anchor
+      `,
+      [
+        dateParam,
+        period,
+        isCustom ? fromParam : null,
+        isCustom ? toParam : null,
+      ],
+    );
+
+    const { today, range_start: rangeStart, range_end: rangeEnd } = ctxRows[0];
+
+    const anchorDate = isCustom ? toParam : dateParam;
+    if (anchorDate && anchorDate > today) {
+      return res.status(400).json({
+        success: false,
+        message: "Report cannot be generated for a future date.",
+      });
+    }
+
+    /*
+     * =========================================================
+     * FILTERS
+     * Missing = punch_in or punch_out is NULL (or both).
+     * Today is included. The frontend applies the 11:00 and 21:00
+     * cutoffs, so open shifts are not flagged before they are due.
+     * =========================================================
+     */
+
+    const params = [rangeStart, rangeEnd];
+    let where = `
+      wa.attendance_date BETWEEN $1::DATE AND $2::DATE
+      AND COALESCE(o.or_is_active, FALSE) = TRUE
+      AND ((wa.punch_in IS NULL) <> (wa.punch_out IS NULL))
+      AND EXTRACT(DOW FROM wa.attendance_date) <> 0
+    `;
+
+    if (search) {
+      params.push(`%${search}%`);
+      const n = params.length;
+      where += `
+        AND (
+          TRIM(wa.emp_id) ILIKE $${n}
+          OR TRIM(CONCAT_WS(' ', p.pr_first_name, p.pr_last_name)) ILIKE $${n}
+        )
+      `;
+    }
+
+    const fromClause = `
+      FROM public.weekly_attendance wa
+
+      INNER JOIN public.organizations o
+        ON TRIM(o.or_emp_id) = TRIM(wa.emp_id)
+
+      INNER JOIN public.personal p
+        ON p.pr_id = o.pr_id
+
+      LEFT JOIN LATERAL (
+      SELECT
+        ar.ar_id,
+        ar.ar_created_at,
+        ar.ar_request_id,
+        ar.ar_status
+        FROM public.attendance_regularization ar
+        WHERE ar.ar_pr_id = p.pr_id
+          AND ar.ar_attendance_date = wa.attendance_date
+        ORDER BY ar.ar_created_at DESC, ar.ar_id DESC
+        LIMIT 1
+      ) reg ON TRUE
+    `;
+
+    /*
+     * =========================================================
+     * LIST (no pagination)
+     * Times are formatted in SQL so the wall-clock value is kept as stored.
+     * =========================================================
+     */
+
+    const { rows } = await db.query(
+      `
+      SELECT
+        TO_CHAR(wa.attendance_date, 'YYYY-MM-DD') AS date,
+        TRIM(wa.emp_id) AS emp_id,
+        TRIM(CONCAT_WS(' ', p.pr_first_name, p.pr_last_name)) AS name,
+        TO_CHAR(wa.punch_in, 'HH12:MI AM') AS punch_in,
+        TO_CHAR(wa.punch_out, 'HH12:MI AM') AS punch_out,
+        TO_CHAR(wa.expected_hours, 'HH24:MI') AS expected_hours,
+        TO_CHAR(reg.ar_created_at, 'YYYY-MM-DD') AS reg_request_date,
+        reg.ar_request_id AS reg_request_type,
+        reg.ar_status AS reg_status,
+        reg.ar_id AS reg_id
+      ${fromClause}
+      WHERE ${where}
+      ORDER BY wa.attendance_date DESC, TRIM(wa.emp_id) ASC
+      `,
+      params,
+    );
+
+    const data = rows.map((row) => ({
+      date: row.date,
+      emp_id: row.emp_id,
+      name: row.name || "-",
+      punch_in: row.punch_in || null,
+      punch_out: row.punch_out || null,
+      expected_hours: row.expected_hours || "00:00",
+      regularization: row.reg_status
+        ? {
+          request_date: row.reg_request_date,
+          request_type: row.reg_request_type,
+          status: row.reg_status,
+          reg_id: row.reg_id,
+        }
+        : null,
+    }));
+
+    return res.status(200).json({
+      success: true,
+      message: "Missing punch report fetched successfully",
+      period,
+      range: { from: rangeStart, to: rangeEnd },
+      total_records: data.length,
+      data,
+    });
+  } catch (error) {
+    console.error("Missing punch report error:", error);
+    return res.status(500).json({
+      success: false,
+      error: error.message,
+    });
+  }
+});
+
+
+router.get("/leave-report", auth, isAdmin, async (req, res) => {
+  try {
+    const period = (req.query.period || "monthly").toLowerCase();
+    const search = req.query.search?.trim() || "";
+    const dateParam = req.query.date?.trim() || "";
+    const fromParam = req.query.fromDate?.trim() || "";
+    const toParam = req.query.toDate?.trim() || "";
+    const leaveType = (req.query.leaveType || "all").trim().toLowerCase();
+    const status = (req.query.status || "all").trim().toLowerCase();
+
+    /*
+     * =========================================================
+     * VALIDATION
+     * =========================================================
+     */
+
+    if (!["daily", "weekly", "monthly"].includes(period)) {
+      return res.status(400).json({
+        success: false,
+        message: "period must be daily, weekly or monthly",
+      });
+    }
+
+    const isValidYmd = (value) => {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+      const d = new Date(`${value}T00:00:00Z`);
+      return !isNaN(d.getTime()) && d.toISOString().slice(0, 10) === value;
+    };
+
+    if (dateParam && !isValidYmd(dateParam)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid date. Use YYYY-MM-DD.",
+      });
+    }
+
+    // Custom range: fromDate and toDate must come together
+    if (Boolean(fromParam) !== Boolean(toParam)) {
+      return res.status(400).json({
+        success: false,
+        message: "fromDate and toDate must be sent together.",
+      });
+    }
+
+    const isCustom = Boolean(fromParam && toParam);
+
+    if (isCustom) {
+      if (!isValidYmd(fromParam) || !isValidYmd(toParam)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid fromDate or toDate. Use YYYY-MM-DD.",
+        });
+      }
+      if (fromParam > toParam) {
+        return res.status(400).json({
+          success: false,
+          message: "fromDate cannot be after toDate.",
+        });
+      }
+    }
+
+    /*
+     * =========================================================
+     * RESOLVE RANGE (computed in the database, IST)
+     * custom  -> fromDate to toDate
+     * daily   -> the selected day
+     * weekly  -> Monday to Sunday containing the selected day
+     * monthly -> first to last day of the month containing the selected day
+     * =========================================================
+     */
+
+    const { rows: ctxRows } = await db.query(
+      `
+      WITH today AS (
+        SELECT (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::DATE AS d
+      ),
+      anchor AS (
+        SELECT COALESCE(NULLIF($1, '')::DATE, (SELECT d FROM today)) AS d
+      )
+      SELECT
+        TO_CHAR((SELECT d FROM today), 'YYYY-MM-DD') AS today,
+
+        TO_CHAR(
+          CASE
+            WHEN $3::DATE IS NOT NULL THEN $3::DATE
+            ELSE CASE $2
+              WHEN 'daily' THEN anchor.d
+              WHEN 'weekly' THEN anchor.d - (EXTRACT(ISODOW FROM anchor.d)::INT - 1)
+              ELSE DATE_TRUNC('month', anchor.d)::DATE
+            END
+          END,
+          'YYYY-MM-DD'
+        ) AS range_start,
+
+        TO_CHAR(
+          CASE
+            WHEN $4::DATE IS NOT NULL THEN $4::DATE
+            ELSE CASE $2
+              WHEN 'daily' THEN anchor.d
+              WHEN 'weekly' THEN anchor.d - (EXTRACT(ISODOW FROM anchor.d)::INT - 1) + 6
+              ELSE (DATE_TRUNC('month', anchor.d) + INTERVAL '1 month - 1 day')::DATE
+            END
+          END,
+          'YYYY-MM-DD'
+        ) AS range_end
+      FROM anchor
+      `,
+      [
+        dateParam,
+        period,
+        isCustom ? fromParam : null,
+        isCustom ? toParam : null,
+      ],
+    );
+
+    const { today, range_start: rangeStart, range_end: rangeEnd } = ctxRows[0];
+
+    const anchorDate = isCustom ? toParam : dateParam;
+    if (anchorDate && anchorDate > today) {
+      return res.status(400).json({
+        success: false,
+        message: "Report cannot be generated for a future date.",
+      });
+    }
+
+    /*
+     * =========================================================
+     * FILTERS
+     * A leave is included if any of its days falls inside the range.
+     * =========================================================
+     */
+
+    const params = [rangeStart, rangeEnd];
+    let where = `
+      lr.lr_from_date <= $2::DATE
+      AND lr.lr_to_date >= $1::DATE
+      AND COALESCE(employee.or_is_active, FALSE) = TRUE
+    `;
+
+    if (leaveType !== "all") {
+      params.push(leaveType);
+      where += ` AND LOWER(TRIM(lt.lt_leave_type_name)) = $${params.length}`;
+    }
+
+    if (status !== "all") {
+      params.push(status);
+      where += ` AND LOWER(TRIM(ls.ls_leave_status_name)) = $${params.length}`;
+    }
+
+    if (search) {
+      params.push(`%${search}%`);
+      const n = params.length;
+      where += `
+        AND (
+          TRIM(employee.or_emp_id::TEXT) ILIKE $${n}
+          OR TRIM(CONCAT_WS(' ', pr.pr_first_name, pr.pr_last_name)) ILIKE $${n}
+        )
+      `;
+    }
+
+    const fromClause = `
+      FROM public.leave_requests lr
+
+      INNER JOIN public.organizations employee
+        ON employee.pr_id = lr.lr_pr_id
+
+      INNER JOIN public.personal pr
+        ON pr.pr_id = lr.lr_pr_id
+
+      INNER JOIN public.leave_types lt
+        ON lt.lt_leave_type_id = lr.lr_leave_type_id
+
+      INNER JOIN public.leave_status ls
+        ON ls.ls_leave_status_id = lr.lr_status_id
+
+      LEFT JOIN public.personal ap
+        ON ap.pr_id::TEXT = lr.lr_approver_by::TEXT
+    `;
+
+    /*
+     * =========================================================
+     * LIST (no pagination)
+     * =========================================================
+     */
+
+    const { rows } = await db.query(
+      `
+      SELECT
+        lr.lr_leave_request_id AS id,
+        TRIM(employee.or_emp_id::TEXT) AS emp_id,
+        TRIM(CONCAT_WS(' ', pr.pr_first_name, pr.pr_last_name)) AS name,
+        lt.lt_leave_type_name AS leave_type,
+        TO_CHAR(lr.lr_from_date, 'YYYY-MM-DD') AS from_date,
+        TO_CHAR(lr.lr_to_date, 'YYYY-MM-DD') AS to_date,
+        lr.lr_total_days AS total_days,
+        TO_CHAR(lr.lr_applied_at, 'YYYY-MM-DD') AS applied_on,
+        lr.lr_reason AS reason,
+        ls.ls_leave_status_name AS status,
+        TRIM(CONCAT_WS(' ', ap.pr_first_name, ap.pr_last_name)) AS approved_by
+      ${fromClause}
+      WHERE ${where}
+      ORDER BY lr.lr_from_date DESC, TRIM(employee.or_emp_id::TEXT) ASC
+      `,
+      params,
+    );
+
+    const data = rows.map((row) => ({
+      id: row.id,
+      emp_id: row.emp_id,
+      name: row.name || "-",
+      leave_type: row.leave_type || "-",
+      from_date: row.from_date,
+      to_date: row.to_date,
+      total_days: Number(row.total_days) || 0,
+      applied_on: row.applied_on,
+      reason: row.reason || "-",
+      status: row.status || "-",
+      approved_by: row.approved_by || "--",
+    }));
+
+    return res.status(200).json({
+      success: true,
+      message: "Leave report fetched successfully",
+      period,
+      range: { from: rangeStart, to: rangeEnd },
+      total_records: data.length,
+      data,
+    });
+  } catch (error) {
+    console.error("Leave report error:", error);
+    return res.status(500).json({
+      success: false,
+      error: error.message,
+    });
+  }
+});
+
 
 module.exports = router;

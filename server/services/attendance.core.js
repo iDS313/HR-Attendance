@@ -12,6 +12,26 @@
  *      attendance_settings + attendance_weekly_rules (ISODOW).
  *   Each field falls back individually:
  *      COALESCE(shift_master value, attendance_settings value)
+ *
+ * STATUS RULE (priority order)
+ *   1. Holiday
+ *   2. Weekly Off
+ *   3. Approved paid leave            -> Leave
+ *   4. Approved unpaid leave          -> Unpaid Leave
+ *   5. No punch on the date           -> Absent
+ *   6. Exactly one punch on the date  -> Single Punch
+ *   7. Two or more punches (worked hours):
+ *        worked >= expected - (grace_in + grace_out)  -> Present
+ *        worked >= half_day_hours                     -> Half Day
+ *        otherwise                                    -> Short Attendance
+ *
+ * FLAGS (never change the status)
+ *   is_late_arrived : first punch > expected start + grace_in
+ *   is_early_gone   : last punch  < expected end - EARLY_GO_THRESHOLD_MINUTES
+ *
+ * PUNCH ASSIGNMENT
+ *   Every punch belongs to its own calendar date (IST).
+ *   Overnight shift handling is intentionally not implemented yet.
  */
 
 const BACKFILL_START_DATE =
@@ -21,11 +41,7 @@ if (!/^\d{4}-\d{2}-\d{2}$/.test(BACKFILL_START_DATE)) {
   throw new Error("ATTENDANCE_BACKFILL_START_DATE must be YYYY-MM-DD");
 }
 
-// STATUS RULE (both punches present) - driven only by shift master values:
-//   worked >= expected_hours - (grace_in + grace_out)   -> Present
-//   worked >= half_day_hours                            -> Half Day
-//   worked <  half_day_hours                            -> Absent
-// sm_half_day_after_minutes and sm_early_go_minutes are NOT used anywhere.
+const EARLY_GO_THRESHOLD_MINUTES = 60;
 
 const ALLOWED_TABLES = new Set([
   "daily_attendance",
@@ -105,6 +121,9 @@ const shiftColumns = `
     COALESCE(sm.sm_is_overnight, defaults.end_time <= defaults.start_time, FALSE) AS sm_is_overnight,
     COALESCE(defaults.is_working_day, TRUE) AS default_is_working_day
 `;
+
+// Non-working day (no late / early-go flags, no expected hours for holiday / weekly off).
+const EXCLUDED_DAY = `(dk.is_holiday OR dk.is_weekly_off OR dk.is_paid_leave OR dk.is_unpaid_leave)`;
 
 function buildAttendanceQuery({ table, notify = false }) {
   if (!ALLOWED_TABLES.has(table)) {
@@ -211,6 +230,9 @@ punch_data AS
     al.punch_time AT TIME ZONE 'Asia/Kolkata' AS punch_local,
     MAX(al.created_at) AS created_at
   FROM public.attendance_logs al
+  JOIN public.organizations o
+    ON TRIM(o.or_emp_id) = TRIM(al.emp_id)
+   AND COALESCE(o.or_is_active, TRUE) = TRUE
   WHERE al.emp_id IS NOT NULL
     AND TRIM(al.emp_id) <> ''
     AND al.punch_time IS NOT NULL
@@ -219,62 +241,15 @@ punch_data AS
   GROUP BY TRIM(al.emp_id), al.punch_time AT TIME ZONE 'Asia/Kolkata'
 ),
 
-/* a punch can belong to its own date or (night shifts) the previous date */
-punch_candidate_dates AS
-(
-  SELECT emp_id, punch_local, created_at, punch_local::DATE AS attendance_date
-  FROM punch_data
-  UNION ALL
-  SELECT emp_id, punch_local, created_at, (punch_local::DATE - INTERVAL '1 day')::DATE
-  FROM punch_data
-),
-
-/* resolve the shift for each candidate date: shift_master first, settings second */
-punch_shift_resolution AS
-(
-  SELECT
-    pcd.emp_id,
-    pcd.punch_local,
-    pcd.created_at,
-    pcd.attendance_date,
-    ${shiftColumns}
-  FROM punch_candidate_dates pcd
-  JOIN public.organizations o
-    ON TRIM(o.or_emp_id) = pcd.emp_id
-   AND COALESCE(o.or_is_active, TRUE) = TRUE
-  ${rosterLateral("o.pr_id", "pcd.attendance_date")}
-  ${defaultsLateral("pcd.attendance_date")}
-),
-
-/* NO PUNCH IS SKIPPED.
-   A punch goes to its own calendar date, whatever the shift hours are.
-   The only exception: it goes to the PREVIOUS date when that date's shift is
-   overnight, the punch is still inside that overnight shift (up to end + grace
-   out) and it is earlier than the own date's shift start - grace in. */
+/* every punch belongs to its own calendar date */
 final_assigned_punches AS
 (
   SELECT
-    own.emp_id,
-    own.punch_local,
-    own.created_at,
-    CASE
-      WHEN prev.emp_id IS NOT NULL
-       AND prev.sm_is_overnight = TRUE
-       AND own.punch_local <
-           (own.attendance_date + own.sm_start_time
-             - MAKE_INTERVAL(mins => COALESCE(own.sm_grace_in_minutes, 0)))
-       AND own.punch_local <=
-           (prev.attendance_date + INTERVAL '1 day' + prev.sm_end_time
-             + MAKE_INTERVAL(mins => COALESCE(prev.sm_grace_out_minutes, 0)))
-        THEN prev.attendance_date
-      ELSE own.attendance_date
-    END AS attendance_date
-  FROM punch_shift_resolution own
-  LEFT JOIN punch_shift_resolution prev
-    ON prev.emp_id = own.emp_id
-   AND prev.punch_local = own.punch_local
-   AND prev.attendance_date = own.attendance_date - 1
-  WHERE own.attendance_date = own.punch_local::DATE
+    emp_id,
+    punch_local,
+    created_at,
+    punch_local::DATE AS attendance_date
+  FROM punch_data
 ),
 
 /* ---------- which (employee, date) rows need recalculation ---------- */
@@ -487,13 +462,15 @@ holiday_info AS
 statuses AS
 (
   SELECT
-    MAX(id) FILTER (WHERE LOWER(TRIM(status_name)) = 'present')    AS present_id,
-    MAX(id) FILTER (WHERE LOWER(TRIM(status_name)) = 'working')    AS working_id,
-    MAX(id) FILTER (WHERE LOWER(TRIM(status_name)) = 'half day')   AS half_day_id,
-    MAX(id) FILTER (WHERE LOWER(TRIM(status_name)) = 'holiday')    AS holiday_id,
-    MAX(id) FILTER (WHERE LOWER(TRIM(status_name)) = 'weekly off') AS weekly_off_id,
-    MAX(id) FILTER (WHERE LOWER(TRIM(status_name)) = 'absent')     AS absent_id,
-    MAX(id) FILTER (WHERE LOWER(TRIM(status_name)) = 'leave')      AS leave_id
+    MAX(id) FILTER (WHERE LOWER(TRIM(status_name)) = 'present')        AS present_id,
+    MAX(id) FILTER (WHERE LOWER(TRIM(status_name)) = 'half day')       AS half_day_id,
+    MAX(id) FILTER (WHERE LOWER(TRIM(status_name)) = 'short attendance') AS short_attendance_id,
+    MAX(id) FILTER (WHERE LOWER(TRIM(status_name)) = 'single punch')   AS single_punch_id,
+    MAX(id) FILTER (WHERE LOWER(TRIM(status_name)) = 'holiday')        AS holiday_id,
+    MAX(id) FILTER (WHERE LOWER(TRIM(status_name)) = 'weekly off')     AS weekly_off_id,
+    MAX(id) FILTER (WHERE LOWER(TRIM(status_name)) = 'absent')         AS absent_id,
+    MAX(id) FILTER (WHERE LOWER(TRIM(status_name)) = 'leave')          AS leave_id,
+    MAX(id) FILTER (WHERE LOWER(TRIM(status_name)) = 'unpaid leave')   AS unpaid_leave_id
   FROM public.attendence_status
   WHERE is_active = TRUE
 ),
@@ -561,15 +538,50 @@ work_duration AS
   ) breaks ON TRUE
 ),
 
+/* approved leave split by paid / unpaid (missing leave type counts as paid) */
 leave_info AS
 (
-  SELECT e.emp_id, e.attendance_date, MAX(lr.lr_leave_request_id) AS leave_request_id
+  SELECT
+    e.emp_id,
+    e.attendance_date,
+    MAX(lr.lr_leave_request_id) FILTER (WHERE COALESCE(lt.lt_is_paid, TRUE) = TRUE)  AS paid_leave_request_id,
+    MAX(lr.lr_leave_request_id) FILTER (WHERE COALESCE(lt.lt_is_paid, TRUE) = FALSE) AS unpaid_leave_request_id
   FROM employees e
   JOIN public.leave_requests lr
     ON lr.lr_pr_id = e.pr_id
    AND e.attendance_date BETWEEN lr.lr_from_date AND lr.lr_to_date
    AND lr.lr_status_id = 2
+  LEFT JOIN public.leave_types lt
+    ON lt.lt_leave_type_id = lr.lr_leave_type_id
   GROUP BY e.emp_id, e.attendance_date
+),
+
+/* one row per employee/date describing what kind of day it is */
+day_kind AS
+(
+  SELECT
+    p.emp_id,
+    p.attendance_date,
+    COALESCE(
+      h.holiday_id IS NOT NULL OR sr.smd_attendance_status_id = sid.holiday_id,
+      FALSE
+    ) AS is_holiday,
+    COALESCE(
+      sr.smd_attendance_status_id = sid.weekly_off_id
+      OR (sr.esr_shift_id IS NULL AND sr.default_is_working_day = FALSE),
+      FALSE
+    ) AS is_weekly_off,
+    (li.paid_leave_request_id IS NOT NULL) AS is_paid_leave,
+    (li.unpaid_leave_request_id IS NOT NULL) AS is_unpaid_leave
+  FROM work_duration p
+  LEFT JOIN shift_rule sr
+    ON sr.emp_id = p.emp_id
+   AND sr.attendance_date = p.attendance_date
+  CROSS JOIN statuses sid
+  LEFT JOIN holiday_info h ON h.attendance_date = p.attendance_date
+  LEFT JOIN leave_info li
+    ON li.emp_id = p.emp_id
+   AND li.attendance_date = p.attendance_date
 ),
 
 calculated AS
@@ -586,30 +598,21 @@ calculated AS
     END AS total_hours,
 
     CASE
-      WHEN h.holiday_id IS NOT NULL THEN INTERVAL '0'
-      WHEN sr.smd_attendance_status_id = sid.weekly_off_id
-        OR (sr.esr_shift_id IS NULL AND sr.default_is_working_day = FALSE)
-        THEN INTERVAL '0'
+      WHEN dk.is_holiday OR dk.is_weekly_off THEN INTERVAL '0'
       WHEN sr.sm_expected_hours IS NULL THEN INTERVAL '0'
       ELSE sr.sm_expected_hours * INTERVAL '1 hour'
     END AS expected_hours,
 
     CASE
       WHEN p.punch_in IS NULL THEN 0
-      WHEN h.holiday_id IS NOT NULL THEN 0
-      WHEN li.leave_request_id IS NOT NULL THEN 0
-      WHEN sr.smd_attendance_status_id = sid.weekly_off_id
-        OR (sr.esr_shift_id IS NULL AND sr.default_is_working_day = FALSE) THEN 0
+      WHEN ${EXCLUDED_DAY} THEN 0
       WHEN sr.expected_start IS NULL THEN 0
       ELSE GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (p.punch_in - sr.expected_start)) / 60)::INTEGER)
     END AS late_arrival,
 
     CASE
       WHEN p.punch_in IS NULL THEN FALSE
-      WHEN h.holiday_id IS NOT NULL THEN FALSE
-      WHEN li.leave_request_id IS NOT NULL THEN FALSE
-      WHEN sr.smd_attendance_status_id = sid.weekly_off_id
-        OR (sr.esr_shift_id IS NULL AND sr.default_is_working_day = FALSE) THEN FALSE
+      WHEN ${EXCLUDED_DAY} THEN FALSE
       WHEN sr.expected_start IS NULL THEN FALSE
       WHEN p.punch_in >
            (sr.expected_start + MAKE_INTERVAL(mins => COALESCE(sr.sm_grace_in_minutes, 0)))
@@ -619,10 +622,7 @@ calculated AS
 
     CASE
       WHEN p.punch_out IS NULL THEN 0
-      WHEN h.holiday_id IS NOT NULL THEN 0
-      WHEN li.leave_request_id IS NOT NULL THEN 0
-      WHEN sr.smd_attendance_status_id = sid.weekly_off_id
-        OR (sr.esr_shift_id IS NULL AND sr.default_is_working_day = FALSE) THEN 0
+      WHEN ${EXCLUDED_DAY} THEN 0
       WHEN sr.expected_end IS NULL THEN 0
       WHEN p.punch_out >= sr.expected_end THEN 0
       ELSE GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (sr.expected_end - p.punch_out)) / 60)::INTEGER)
@@ -630,28 +630,22 @@ calculated AS
 
     CASE
       WHEN p.punch_out IS NULL THEN FALSE
-      WHEN h.holiday_id IS NOT NULL THEN FALSE
-      WHEN li.leave_request_id IS NOT NULL THEN FALSE
-      WHEN sr.smd_attendance_status_id = sid.weekly_off_id
-        OR (sr.esr_shift_id IS NULL AND sr.default_is_working_day = FALSE) THEN FALSE
+      WHEN ${EXCLUDED_DAY} THEN FALSE
       WHEN sr.expected_end IS NULL THEN FALSE
       WHEN p.punch_out <
-           (sr.expected_end - MAKE_INTERVAL(mins => COALESCE(sr.sm_grace_out_minutes, 0)))
+           (sr.expected_end - MAKE_INTERVAL(mins => ${EARLY_GO_THRESHOLD_MINUTES}))
         THEN TRUE
       ELSE FALSE
     END AS is_early_gone,
 
     CASE
-      WHEN h.holiday_id IS NOT NULL THEN sid.holiday_id
-      WHEN li.leave_request_id IS NOT NULL THEN sid.leave_id
-      WHEN sr.smd_attendance_status_id = sid.weekly_off_id
-        OR (sr.esr_shift_id IS NULL AND sr.default_is_working_day = FALSE)
-        THEN sid.weekly_off_id
-      WHEN sr.smd_attendance_status_id = sid.holiday_id THEN sid.holiday_id
-      WHEN sr.smd_attendance_status_id = sid.leave_id THEN sid.leave_id
+      WHEN dk.is_holiday THEN sid.holiday_id
+      WHEN dk.is_weekly_off THEN sid.weekly_off_id
+      WHEN dk.is_paid_leave THEN sid.leave_id
+      WHEN dk.is_unpaid_leave THEN sid.unpaid_leave_id
       WHEN p.punch_in IS NULL THEN sid.absent_id
-      WHEN p.punch_out IS NULL THEN sid.working_id
-      /* both punches exist: shift master hours decide */
+      WHEN p.punch_out IS NULL THEN sid.single_punch_id
+      /* two or more punches: worked hours decide */
       WHEN sr.sm_expected_hours IS NULL OR sr.sm_expected_hours <= 0
         THEN sid.present_id
       WHEN (EXTRACT(EPOCH FROM p.work_duration) / 3600) >=
@@ -662,18 +656,17 @@ calculated AS
       WHEN (EXTRACT(EPOCH FROM p.work_duration) / 3600) >=
            COALESCE(sr.sm_half_day_hours, sr.sm_expected_hours / 2.0)
         THEN sid.half_day_id
-      ELSE sid.absent_id
+      ELSE sid.short_attendance_id
     END AS status_id
 
   FROM work_duration p
   LEFT JOIN shift_rule sr
     ON sr.emp_id = p.emp_id
    AND sr.attendance_date = p.attendance_date
+  JOIN day_kind dk
+    ON dk.emp_id = p.emp_id
+   AND dk.attendance_date = p.attendance_date
   CROSS JOIN statuses sid
-  LEFT JOIN holiday_info h ON h.attendance_date = p.attendance_date
-  LEFT JOIN leave_info li
-    ON li.emp_id = p.emp_id
-   AND li.attendance_date = p.attendance_date
 )
 ${tail};
 `;
