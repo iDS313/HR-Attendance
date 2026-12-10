@@ -1113,3 +1113,185 @@ exports.updatePayment = async (req, res) => {
     return sendError(res, error, "Failed to update payment status");
   }
 };
+
+exports.employeeStatus = async (req, res) => {
+  try {
+    const month = parseMonth(req.query.month);
+    const year = parseYear(req.query.year);
+    const departmentId = hasVal(req.query.department_id)
+      ? parseId(req.query.department_id, "department_id")
+      : null;
+
+    const configFilter = hasVal(req.query.config_status) ? up(req.query.config_status) : null;
+    if (configFilter && !["CONFIGURED", "NOT_CONFIGURED"].includes(configFilter)) {
+      throw new ApiError(400, "config_status must be CONFIGURED or NOT_CONFIGURED");
+    }
+
+    const payrollFilter = hasVal(req.query.payroll_status) ? up(req.query.payroll_status) : null;
+    if (payrollFilter && !["NOT_GENERATED", "DRAFT", "RELEASED"].includes(payrollFilter)) {
+      throw new ApiError(400, "payroll_status must be NOT_GENERATED, DRAFT or RELEASED");
+    }
+
+    const search = hasVal(req.query.search)
+      ? String(req.query.search).trim().toLowerCase().replace(/\s+/g, " ")
+      : "";
+
+    const { from, to } = buildPeriod(year, month);
+    const monthEnded = to < todayIst();
+
+    const deptSql = departmentId ? "AND o.or_department_id = :departmentId" : "";
+
+    const rows = await sequelize.query(
+      `
+      WITH emp AS (
+        SELECT DISTINCT ON (o.pr_id)
+               o.pr_id, o.or_emp_id, o.or_department_id, o.or_joining_date, o.or_leaving_date
+          FROM organizations o
+          JOIN personal p ON p.pr_id = o.pr_id
+         WHERE o.or_is_active = TRUE
+           AND COALESCE(p.pr_is_active, TRUE) = TRUE
+           AND (o.or_joining_date IS NULL OR o.or_joining_date <= :to)
+           AND (o.or_leaving_date IS NULL OR o.or_leaving_date >= :from)
+           ${deptSql}
+         ORDER BY o.pr_id, o.or_id DESC
+      )
+      SELECT e.pr_id, e.or_emp_id AS emp_id, e.or_department_id AS department_id,
+             d."DepartmentName" AS department_name,
+             p.pr_first_name, p.pr_last_name,
+             CAST(e.or_joining_date AS TEXT) AS joining_date,
+             CAST(e.or_leaving_date AS TEXT) AS leaving_date,
+
+             cfg.esc_id, cfg.esc_annual_ctc, cfg.esc_monthly_ctc,
+             CAST(cfg.esc_effective_from AS TEXT) AS esc_effective_from,
+             CAST(cfg.esc_effective_to AS TEXT)   AS esc_effective_to,
+             cfg.esc_is_current,
+             cfg.component_count, cfg.earnings_monthly, cfg.deductions_monthly,
+
+             mp.mp_id, mp.ps_code, mp.mp_gross_salary, mp.mp_total_deductions, mp.mp_net_salary,
+             mp.mp_paid_days, mp.mp_lop_days, mp.mp_payment_status,
+             CAST(mp.mp_payment_date AS TEXT) AS mp_payment_date,
+             mp.mp_payroll_run_date, mp.mp_released_at
+        FROM emp e
+        JOIN personal p ON p.pr_id = e.pr_id
+        LEFT JOIN department_master d ON d."DepartmentId" = e.or_department_id
+        LEFT JOIN LATERAL (
+          SELECT c.esc_id, c.esc_annual_ctc, c.esc_monthly_ctc, c.esc_effective_from,
+                 c.esc_effective_to, c.esc_is_current,
+                 (SELECT COUNT(*) FROM employee_salary_component_itd x
+                   WHERE x.escd_esc_id = c.esc_id)::int AS component_count,
+                 (SELECT COALESCE(SUM(x.escd_monthly_amount), 0) FROM employee_salary_component_itd x
+                   WHERE x.escd_esc_id = c.esc_id AND x.escd_component_type = 'EARNING')   AS earnings_monthly,
+                 (SELECT COALESCE(SUM(x.escd_monthly_amount), 0) FROM employee_salary_component_itd x
+                   WHERE x.escd_esc_id = c.esc_id AND x.escd_component_type = 'DEDUCTION') AS deductions_monthly
+            FROM employee_salary_configuration c
+           WHERE c.esc_pr_id = e.pr_id
+             AND c.esc_effective_from <= :to
+             AND (c.esc_effective_to IS NULL OR c.esc_effective_to >= :from)
+           ORDER BY c.esc_effective_from DESC
+           LIMIT 1
+        ) cfg ON TRUE
+        LEFT JOIN LATERAL (
+          SELECT m.*, s.ps_code
+            FROM monthly_payroll m
+            JOIN payroll_status s ON s.ps_id = m.mp_ps_status
+           WHERE m.mp_pr_id = e.pr_id
+             AND m.mp_year = :year AND m.mp_month = :month
+             AND s.ps_code <> 'CANCELLED'
+           ORDER BY m.mp_id DESC
+           LIMIT 1
+        ) mp ON TRUE
+       ORDER BY p.pr_first_name, p.pr_last_name
+      `,
+      { replacements: { from, to, year, month, departmentId }, type: QueryTypes.SELECT }
+    );
+
+    let data = rows.map((r) => {
+      const configured = r.esc_id !== null;
+      const payrollStatus = r.mp_id ? r.ps_code : "NOT_GENERATED";
+      const monthlyCtc = configured ? Number(r.esc_monthly_ctc) : null;
+      const earnings = configured ? round2(r.earnings_monthly) : null;
+
+      return {
+        pr_id: r.pr_id,
+        emp_id: r.emp_id,
+        name: `${r.pr_first_name || ""} ${r.pr_last_name || ""}`.trim(),
+        department_id: r.department_id,
+        department_name: r.department_name,
+        joining_date: r.joining_date,
+        leaving_date: r.leaving_date,
+
+        salary_config_status: configured ? "CONFIGURED" : "NOT_CONFIGURED",
+        salary_config: configured
+          ? {
+              esc_id: r.esc_id,
+              annual_ctc: Number(r.esc_annual_ctc),
+              monthly_ctc: monthlyCtc,
+              effective_from: r.esc_effective_from,
+              effective_to: r.esc_effective_to,
+              is_current: r.esc_is_current,
+              component_count: r.component_count,
+              earnings_monthly: earnings,
+              deductions_monthly: round2(r.deductions_monthly),
+              unallocated_monthly: round2(monthlyCtc - earnings),
+              is_balanced: Math.abs(monthlyCtc - earnings) < 0.01,
+            }
+          : null,
+
+        payroll_status: payrollStatus,
+        payroll: r.mp_id
+          ? {
+              mp_id: r.mp_id,
+              gross_salary: Number(r.mp_gross_salary),
+              total_deductions: Number(r.mp_total_deductions),
+              net_salary: Number(r.mp_net_salary),
+              paid_days: Number(r.mp_paid_days),
+              lop_days: Number(r.mp_lop_days),
+              payment_status: r.mp_payment_status,
+              payment_date: r.mp_payment_date,
+              generated_at: r.mp_payroll_run_date,
+              released_at: r.mp_released_at,
+            }
+          : null,
+
+        ready_to_generate:
+          monthEnded && configured && r.component_count > 0 && payrollStatus === "NOT_GENERATED",
+      };
+    });
+
+    // Summary is counted on the full department list (before search and filters)
+    const count = (test) => data.filter(test).length;
+    const summary = {
+      total_employees: data.length,
+      configured: count((d) => d.salary_config_status === "CONFIGURED"),
+      not_configured: count((d) => d.salary_config_status === "NOT_CONFIGURED"),
+      not_generated: count((d) => d.payroll_status === "NOT_GENERATED"),
+      draft: count((d) => d.payroll_status === "DRAFT"),
+      released: count((d) => d.payroll_status === "RELEASED"),
+      ready_to_generate: count((d) => d.ready_to_generate),
+      payment_paid: count((d) => d.payroll && d.payroll.payment_status === "PAID"),
+      payment_pending: count((d) => d.payroll && d.payroll.payment_status === "PENDING"),
+      payment_failed: count((d) => d.payroll && d.payroll.payment_status === "FAILED"),
+    };
+
+    if (configFilter) data = data.filter((d) => d.salary_config_status === configFilter);
+    if (payrollFilter) data = data.filter((d) => d.payroll_status === payrollFilter);
+    if (search) {
+      data = data.filter(
+        (d) =>
+          String(d.emp_id || "").toLowerCase().includes(search) ||
+          d.name.toLowerCase().replace(/\s+/g, " ").includes(search)
+      );
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Employee payroll status fetched successfully",
+      period: { year, month, from, to, month_ended: monthEnded },
+      summary,
+      total: data.length,
+      data,
+    });
+  } catch (error) {
+    return sendError(res, error, "Failed to fetch employee payroll status");
+  }
+};
