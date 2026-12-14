@@ -99,6 +99,64 @@ async function generateDailyAttendance(
       GROUP BY al.emp_id
     ),
 
+    -- Get approved leaves for the attendance date
+    approved_leave AS (
+      SELECT
+        o.or_emp_id AS emp_id,
+
+        BOOL_OR(
+          COALESCE(lr.lr_is_half_day, FALSE)
+        ) AS has_half_day_leave,
+
+        BOOL_OR(
+          NOT COALESCE(lr.lr_is_half_day, FALSE)
+        ) AS has_full_day_leave
+
+      FROM public.leave_requests lr
+
+      INNER JOIN public.leave_status ls
+        ON ls.ls_leave_status_id = lr.lr_status_id
+
+      INNER JOIN public.organizations o
+        ON o.pr_id = lr.lr_pr_id
+
+      WHERE LOWER(ls.ls_leave_status_name) = 'approved'
+
+        AND :date::date BETWEEN
+          lr.lr_from_date::date
+          AND lr.lr_to_date::date
+
+      GROUP BY o.or_emp_id
+    ),
+
+    -- Include employees who have approved leave
+    -- even if they have no punch records
+    attendance_people AS (
+      SELECT
+        p.emp_id,
+        p.punch_in,
+        p.punch_out,
+        p.punch_count
+
+      FROM punch_data p
+
+      UNION ALL
+
+      SELECT
+        al.emp_id,
+        NULL::timestamp AS punch_in,
+        NULL::timestamp AS punch_out,
+        0::bigint AS punch_count
+
+      FROM approved_leave al
+
+      WHERE NOT EXISTS (
+        SELECT 1
+        FROM punch_data p
+        WHERE p.emp_id = al.emp_id
+      )
+    ),
+
     calculated AS (
       SELECT
         p.emp_id,
@@ -166,19 +224,34 @@ async function generateDailyAttendance(
         END AS is_early_gone,
 
         CASE
+          -- Approved full-day leave
+          WHEN COALESCE(al.has_full_day_leave, FALSE)
+          THEN 6
+
+          -- Approved half-day leave
+          WHEN COALESCE(al.has_half_day_leave, FALSE)
+          THEN 4
+
+          -- Normal attendance: Present
           WHEN p.punch_count > 1
            AND (
              p.punch_out - p.punch_in
            ) >= INTERVAL '09:00:00'
           THEN 1
 
+          -- Normal attendance: Half Day
           WHEN p.punch_count > 1
           THEN 4
 
+          -- Normal attendance: Working
           ELSE 3
+
         END AS status_id
 
-      FROM punch_data p
+      FROM attendance_people p
+
+      LEFT JOIN approved_leave al
+        ON al.emp_id = p.emp_id
     )
 
     INSERT INTO daily_attendance
