@@ -65,7 +65,9 @@ const payrollComponentMasterRoutes = require("./routes/payrollComponentMaster.ro
 const payrollStatusRoutes = require("./routes/payrollStatus.routes");
 const employeeSalaryConfigurationRoutes = require("./routes/employeeSalaryConfiguration.routes");
 const monthlyPayrollRoutes = require("./routes/monthlyPayroll.routes");
+const monthlyPayrollController = require("./controllers/monthlyPayroll.controller");
 const employeeSalaryAdjustmentRoutes = require("./routes/employeeSalaryAdjustment.routes");
+const employeeMonthlyPayrollRoutes = require("./routes/employeeMonthlyPayroll.routes");
 
 
 require("./cron/attendance.cron");
@@ -194,7 +196,9 @@ app.use("/api/payroll/components", payrollComponentMasterRoutes);
 app.use("/api/payroll/statuses", payrollStatusRoutes);   
 app.use("/api/payroll/salary-configurations", employeeSalaryConfigurationRoutes); 
 app.use("/api/payroll/monthly-payroll", monthlyPayrollRoutes);
+app.get("/api/payroll/employee-payroll-summary", monthlyPayrollController.employeePayrollSummary);
 app.use("/api/payroll/salary-adjustments", employeeSalaryAdjustmentRoutes); 
+app.use("/api/employee-monthly-payroll", employeeMonthlyPayrollRoutes);
 
 app.get("/health", async (req, res) => {
   try {

@@ -254,7 +254,16 @@ const loadConfigItems = async (escId, transaction) => {
       {
         model: Master,
         as: "payrollComponent",
-        attributes: ["pcm_code", "pcm_name", "pcm_display_order"],
+        attributes: [
+          "pcm_id",
+          "pcm_code",
+          "pcm_name",
+          "pcm_display_order",
+          "pcm_calculation_type",
+          "pcm_calculation_base",
+          "pcm_value",
+          "pcm_pct_id",
+        ],
         required: true,
       },
     ],
@@ -269,10 +278,17 @@ const loadConfigItems = async (escId, transaction) => {
       name: r.payrollComponent.pcm_name,
       order: r.payrollComponent.pcm_display_order,
       type: r.escd_component_type,
+      // effective values (from config item)
       calcType: r.escd_calculation_type,
       base: r.escd_calculation_base,
       value: Number(r.escd_value),
       monthly: Number(r.escd_monthly_amount),
+      annual: Number(r.escd_annual_amount),
+      // master defaults
+      defaultCalcType: r.payrollComponent.pcm_calculation_type,
+      defaultBase: r.payrollComponent.pcm_calculation_base,
+      defaultValue: Number(r.payrollComponent.pcm_value),
+      pctId: r.payrollComponent.pcm_pct_id,
     }))
     .sort((a, b) => a.order - b.order || a.escdId - b.escdId);
 };
@@ -1504,5 +1520,281 @@ exports.employeeMonth = async (req, res) => {
     });
   } catch (error) {
     return sendError(res, error, "Failed to fetch employee month details");
+  }
+};
+exports.employeePayrollSummary = async (req, res) => {
+  try {
+    const prId = parseId(req.query.pr_id, "pr_id");
+    const month = parseMonth(req.query.month);
+    const year = parseYear(req.query.year);
+    const { from, to, totalDays } = buildPeriod(year, month);
+    const monthEnded = to < todayIst();
+
+    // ---- Employee (personal) ----
+    const employee = await Personal.findByPk(prId, {
+      attributes: ["pr_id", "pr_first_name", "pr_last_name", "pr_email"],
+    });
+    if (!employee) throw new ApiError(404, "Employee not found");
+
+    // ---- Latest org row ----
+    const org = await db.Organizations.findOne({
+      where: { pr_id: prId },
+      order: [["or_id", "DESC"]],
+    });
+
+    const empId = org && org.or_emp_id ? String(org.or_emp_id).trim() : null;
+
+    const officialEmail =
+      (org && org.or_official_email && String(org.or_official_email).trim()) ||
+      (employee.pr_email && String(employee.pr_email).trim()) ||
+      null;
+
+    const officialContact =
+      (org && org.or_official_contact && String(org.or_official_contact).trim()) || null;
+
+    // ---- Department ----
+    let department = {
+      department_id: org ? org.or_department_id : null,
+      department_name: null,
+    };
+    if (org && org.or_department_id) {
+      const dept = await db.DepartmentMaster.findByPk(org.or_department_id, {
+        attributes: ["DepartmentId", "DepartmentName"],
+      });
+      if (dept) {
+        department = {
+          department_id: dept.DepartmentId,
+          department_name: dept.DepartmentName,
+        };
+      }
+    }
+
+    const statuses = await loadStatuses();
+
+    // ---- Salary config ----
+    const config = await findConfig(prId, from, to);
+    let items = [];
+    let salaryStructure = null;
+
+    if (config) {
+      items = await loadConfigItems(config.esc_id);
+
+      const earnings = round2(
+        items.filter((i) => i.type === "EARNING").reduce((sum, i) => sum + i.monthly, 0)
+      );
+      const deductions = round2(
+        items.filter((i) => i.type === "DEDUCTION").reduce((sum, i) => sum + i.monthly, 0)
+      );
+      const monthlyCtc = Number(config.esc_monthly_ctc);
+
+      salaryStructure = {
+        esc_id: config.esc_id,
+        annual_ctc: Number(config.esc_annual_ctc),
+        monthly_ctc: monthlyCtc,
+        effective_from: config.esc_effective_from,
+        effective_to: config.esc_effective_to,
+        is_current: config.esc_is_current,
+        source: "SALARY_CONFIGURATION",
+        components: items.map((i) => {
+          const effType = String(i.calcType || "").toUpperCase();
+          const isPercentage = effType === "PERCENTAGE";
+
+          // Is the config overriding the master default?
+          const isOverridden =
+            String(i.calcType || "").toUpperCase() !==
+              String(i.defaultCalcType || "").toUpperCase() ||
+            String(i.base || "").toUpperCase() !==
+              String(i.defaultBase || "").toUpperCase() ||
+            Number(i.value) !== Number(i.defaultValue);
+
+          return {
+            escd_id: i.escdId,
+            pcm_id: i.pcmId,
+            code: i.code,
+            name: i.name,
+            type: i.type,
+            calculation_type: i.calcType,          // ✅ actual monthly ₹
+            monthly_amount: i.monthly,
+            // ---- master defaults ----
+            default_calculation_type: i.defaultCalcType,
+            default_calculation_base: i.defaultBase,
+            default_value: i.defaultValue,
+
+            // ---- override flag ----
+            is_overridden: isOverridden,
+          };
+        }),
+        totals: {
+          earnings_monthly: earnings,
+          deductions_monthly: deductions,
+          net_monthly: round2(earnings - deductions),
+          unallocated_monthly: round2(monthlyCtc - earnings),
+          is_balanced: Math.abs(monthlyCtc - earnings) < 0.01,
+        },
+      };
+    } else {
+      // ---- Fallback: master catalog ----
+      const masters = await Master.findAll({
+        attributes: [
+          "pcm_id",
+          "pcm_code",
+          "pcm_name",
+          "pcm_calculation_type",
+          "pcm_calculation_base",
+          "pcm_value",
+          "pcm_pct_id",
+          "pcm_display_order",
+          "pcm_is_active",
+        ],
+        where: { pcm_is_active: true },
+        order: [["pcm_display_order", "ASC"]],
+      });
+
+      salaryStructure = {
+        esc_id: null,
+        annual_ctc: null,
+        monthly_ctc: null,
+        effective_from: null,
+        effective_to: null,
+        is_current: false,
+        source: "PAYROLL_COMPONENT_MASTER",
+        note: "No salary configuration found for this period. Showing payroll master components.",
+        components: masters.map((m) => {
+          const isPercentage =
+            String(m.pcm_calculation_type || "").toUpperCase() === "PERCENTAGE";
+          const rawValue = Number(m.pcm_value);
+          return {
+            pcm_id: m.pcm_id,
+            code: m.pcm_code,
+            name: m.pcm_name,
+            type: null,
+            pct_id: m.pcm_pct_id,
+
+            calculation_type: m.pcm_calculation_type,
+            calculation_base: m.pcm_calculation_base,
+            percentage: isPercentage ? rawValue : null,
+            value: rawValue,
+            value_display: isPercentage
+              ? `${rawValue}% of ${m.pcm_calculation_base || "GROSS"}`
+              : `Fixed ₹${rawValue}`,
+            amount: null,
+            monthly_amount: null,
+            annual_amount: null,
+
+            default_calculation_type: m.pcm_calculation_type,
+            default_calculation_base: m.pcm_calculation_base,
+            default_value: rawValue,
+            is_overridden: false,
+          };
+        }),
+        totals: {
+          earnings_monthly: null,
+          deductions_monthly: null,
+          net_monthly: null,
+          unallocated_monthly: null,
+          is_balanced: null,
+        },
+      };
+    }
+
+    // ---- Days info: prefer stored payroll, else live attendance ----
+    const payrollRow = await Payroll.findOne({
+      where: {
+        mp_pr_id: prId,
+        mp_year: year,
+        mp_month: month,
+        mp_ps_status: { [Op.ne]: statuses.CANCELLED },
+      },
+      order: [["mp_id", "DESC"]],
+    });
+
+    let days;
+    let daysSource;
+    let payrollStatus;
+
+    if (payrollRow) {
+      daysSource = "PAYROLL";
+      payrollStatus = Object.keys(statuses).find(
+        (code) => statuses[code] === payrollRow.mp_ps_status
+      );
+      days = {
+        total_days: Number(payrollRow.mp_total_days),
+        paid_days: Number(payrollRow.mp_paid_days),
+        lop_days: Number(payrollRow.mp_lop_days),
+        working_days: Number(payrollRow.mp_working_days),
+        worked_days: Number(payrollRow.mp_actual_worked_days),
+        absent_days: Number(payrollRow.mp_absent_days),
+        paid_leave_days: Number(payrollRow.mp_paid_leave_days),
+        unpaid_leave_days: Number(payrollRow.mp_unpaid_leave_days),
+        weekly_off_days: Number(payrollRow.mp_weekly_off_days),
+        holiday_days: Number(payrollRow.mp_holiday_days),
+        payroll_id: payrollRow.mp_id,
+      };
+    } else {
+      const attendanceEmpId = config ? String(config.esc_emp_id).trim() : empId;
+      if (attendanceEmpId) {
+        const att = await computeAttendance(
+          { prId, empId: attendanceEmpId, from, to, totalDays }
+        );
+        daysSource = "LIVE";
+        payrollStatus = "NOT_GENERATED";
+        days = {
+          total_days: totalDays,
+          paid_days: att.paidDays,
+          lop_days: att.lopDays,
+          working_days: att.workingDays,
+          worked_days: att.workedDays,
+          absent_days: att.absentDays,
+          paid_leave_days: att.paidLeaveDays,
+          unpaid_leave_days: att.unpaidLeaveDays,
+          weekly_off_days: att.weeklyOffDays,
+          holiday_days: att.holidayDays,
+          attendance_records_found: att.recordCount,
+        };
+      } else {
+        daysSource = "NONE";
+        payrollStatus = "NOT_GENERATED";
+        days = {
+          total_days: totalDays,
+          paid_days: null,
+          lop_days: null,
+          working_days: null,
+          worked_days: null,
+          absent_days: null,
+          paid_leave_days: null,
+          unpaid_leave_days: null,
+          weekly_off_days: null,
+          holiday_days: null,
+          note: "No emp_id found to compute attendance",
+        };
+      }
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Employee payroll summary fetched successfully",
+      period: {
+        month,
+        year,
+        from,
+        to,
+        total_days: totalDays,
+        month_ended: monthEnded,
+      },
+      employee: {
+        pr_id: employee.pr_id,
+        emp_id: empId,
+        name: `${employee.pr_first_name || ""} ${employee.pr_last_name || ""}`.trim(),
+        official_email: officialEmail,
+        contact_number: officialContact,
+        department,
+      },
+      payroll_status: payrollStatus,
+      days_source: daysSource,
+      days,
+      salary_structure: salaryStructure,
+    });
+  } catch (error) {
+    return sendError(res, error, "Failed to fetch employee payroll summary");
   }
 };

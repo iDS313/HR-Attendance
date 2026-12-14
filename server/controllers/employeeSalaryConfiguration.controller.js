@@ -9,10 +9,6 @@ const Personal = db.Personal;
 const Organizations = db.Organizations;
 const sequelize = db.sequelize;
 
-/* =========================================================
- * HELPERS
- * ========================================================= */
-
 class ApiError extends Error {
   constructor(status, message) {
     super(message);
@@ -23,8 +19,36 @@ class ApiError extends Error {
 const CALC_TYPES = ["FIXED", "PERCENTAGE"];
 const CALC_BASES = ["BASIC", "GROSS", "CTC"];
 const SUPPORTED_TYPES = ["EARNING", "DEDUCTION"];
-const MAX_CTC = 999999999999.99; // NUMERIC(14,2)
-const MAX_VALUE = 9999999999.99; // NUMERIC(12,2)
+const MAX_CTC = 999999999999.99;
+const MAX_VALUE = 9999999999.99;
+
+const ENTRY_KEYS = [
+  "pcm_id",
+  "escd_pcm_id",
+  "calculation_type",
+  "escd_calculation_type",
+  "calculation_base",
+  "escd_calculation_base",
+  "value",
+  "escd_value",
+  "override_amount",
+  "modified_value",
+];
+
+const HARMLESS_KEYS = [
+  "escd_id",
+  "escd_esc_id",
+  "escd_component_type",
+  "escd_monthly_amount",
+  "escd_annual_amount",
+  "escd_created_at",
+  "payrollComponent",
+  "default_calculation_type",
+  "default_calculation_base",
+  "default_value",
+  "is_overridden",
+  "reset_to_default",
+];
 
 const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 const up = (v) => String(v).trim().toUpperCase();
@@ -113,10 +137,6 @@ const sendError = (res, error, fallbackMessage) => {
   });
 };
 
-/* =========================================================
- * VALIDATION + CALCULATION ENGINE
- * ========================================================= */
-
 const validateAnnualCtc = (value) => {
   if (!hasVal(value) || isNaN(Number(value))) return "esc_annual_ctc must be a number";
   if (Number(value) <= 0) return "esc_annual_ctc must be greater than zero";
@@ -124,13 +144,6 @@ const validateAnnualCtc = (value) => {
   return null;
 };
 
-/*
- * One component's rules (returns an error string or null):
- *  - FIXED       : no base, value is an amount
- *  - PERCENTAGE  : base required (BASIC/GROSS/CTC), value 0 to 100
- *  - an EARNING cannot be a percentage of GROSS (circular)
- *  - BASIC must be FIXED or a percentage of CTC
- */
 const validateComponent = ({ code, type, calcType, base, value }) => {
   if (!CALC_TYPES.includes(calcType)) return "calculation_type must be FIXED or PERCENTAGE";
   if (!hasVal(value) || isNaN(Number(value))) return "value must be a number";
@@ -156,10 +169,61 @@ const validateComponent = ({ code, type, calcType, base, value }) => {
   return null;
 };
 
+const withHint = (error) =>
+  error.includes("between 0 and 100")
+    ? `${error}. To set a fixed amount send override_amount`
+    : error;
+
 /*
- * Pure calculation. items: [{ id, code, type, calcType, base, value }]
- * Order: 1) FIXED  2) % of CTC  3) % of BASIC  4) earnings total (gross)  5) % of GROSS
+ * THE RULE (used by create, update, add components, single update and preview)
+ *
+ * 1. override_amount sent   -> FIXED with that amount (percentage is ignored)
+ * 2. calculation type FIXED -> value taken as-is
+ * 3. calculation type PERCENTAGE -> percentage of the base (CTC / BASIC / GROSS)
+ *    safety net: a percentage can never be above 100, so a value above 100
+ *    on a percentage component is taken as a modified fixed amount
+ *
+ * input    : { calculation_type, calculation_base, value, override_amount }
+ * defaults : { calcType, base, value, masterBase }  (master values, or saved values)
  */
+const decideCalculation = (input, defaults) => {
+  if (hasVal(input.override_amount)) {
+    if (isNaN(Number(input.override_amount))) {
+      throw new ApiError(400, "override_amount must be a number");
+    }
+    return { calcType: "FIXED", base: null, value: input.override_amount, note: null };
+  }
+
+  const calcType = hasVal(input.calculation_type)
+    ? up(input.calculation_type)
+    : defaults.calcType;
+
+  const rawValue = hasVal(input.value) ? input.value : defaults.value;
+
+  if (calcType === "FIXED") {
+    return { calcType: "FIXED", base: null, value: rawValue, note: null };
+  }
+
+  if (calcType === "PERCENTAGE") {
+    if (hasVal(input.value) && !isNaN(Number(input.value)) && Number(input.value) > 100) {
+      return {
+        calcType: "FIXED",
+        base: null,
+        value: input.value,
+        note: `value ${Number(input.value)} is above 100, so it was taken as a fixed monthly amount instead of a percentage`,
+      };
+    }
+
+    const base = hasVal(input.calculation_base)
+      ? up(input.calculation_base)
+      : defaults.base || defaults.masterBase || null;
+
+    return { calcType: "PERCENTAGE", base, value: rawValue, note: null };
+  }
+
+  return { calcType, base: null, value: rawValue, note: null };
+};
+
 const calculate = (items, monthlyCtc) => {
   const monthly = new Map();
   const ctc = Number(monthlyCtc);
@@ -247,11 +311,6 @@ const getSummary = async (escId, transaction) => {
   return buildSummary(config, rows);
 };
 
-/*
- * Recalculates every component's monthly/annual amount and saves them.
- * Throws (so the caller's transaction rolls back) if the structure is invalid,
- * earnings exceed the monthly CTC, or (optional) the salary is not balanced.
- */
 const recalculate = async (escId, transaction, { requireBalanced = false } = {}) => {
   const config = await Config.findByPk(escId, { transaction });
   if (!config) throw new ApiError(404, "Salary configuration not found");
@@ -263,23 +322,24 @@ const recalculate = async (escId, transaction, { requireBalanced = false } = {})
     transaction,
   });
 
-const items = rows.map((r) => {
-  if (!r.payrollComponent) {
-    throw new ApiError(
-      400,
-      `Payroll component master not found for pcm_id: ${r.escd_pcm_id}`
-    );
-  }
+  const items = rows.map((r) => {
+    if (!r.payrollComponent) {
+      throw new ApiError(
+        400,
+        `Payroll component master not found for pcm_id: ${r.escd_pcm_id}`
+      );
+    }
 
-  return {
-    id: r.escd_id,
-    code: r.payrollComponent.pcm_code,
-    type: r.escd_component_type,
-    calcType: r.escd_calculation_type,
-    base: r.escd_calculation_base,
-    value: Number(r.escd_value),
-  };
-});
+    return {
+      id: r.escd_id,
+      code: r.payrollComponent.pcm_code,
+      type: r.escd_component_type,
+      calcType: r.escd_calculation_type,
+      base: r.escd_calculation_base,
+      value: Number(r.escd_value),
+    };
+  });
+
   const { monthly, earningsTotal } = calculate(items, config.esc_monthly_ctc);
 
   if (earningsTotal > Number(config.esc_monthly_ctc) + 0.005) {
@@ -311,9 +371,26 @@ const items = rows.map((r) => {
   return summary;
 };
 
-/* =========================================================
- * COMPONENT HELPERS (overrides happen here)
- * ========================================================= */
+const normalizeEntry = (entry) => {
+  if (!entry || typeof entry !== "object") {
+    throw new ApiError(400, "Each component must be an object");
+  }
+
+  const pick = (...keys) => {
+    for (const key of keys) {
+      if (hasVal(entry[key])) return entry[key];
+    }
+    return undefined;
+  };
+
+  return {
+    pcm_id: pick("pcm_id", "escd_pcm_id"),
+    calculation_type: pick("calculation_type", "escd_calculation_type"),
+    calculation_base: pick("calculation_base", "escd_calculation_base"),
+    value: pick("value", "escd_value"),
+    override_amount: pick("override_amount", "modified_value"),
+  };
+};
 
 const normalizeEntries = (list, allowEmpty = false) => {
   if (!Array.isArray(list)) throw new ApiError(400, "components must be an array");
@@ -322,24 +399,37 @@ const normalizeEntries = (list, allowEmpty = false) => {
   }
   if (list.length > 50) throw new ApiError(400, "At most 50 components per request");
 
+  const entries = list.map(normalizeEntry);
+
   const seen = new Set();
-  list.forEach((entry) => {
-    const id = parseInt(entry && entry.pcm_id, 10);
+  entries.forEach((entry) => {
+    const id = parseInt(entry.pcm_id, 10);
     if (isNaN(id)) throw new ApiError(400, "pcm_id is required for every component");
     if (seen.has(id)) throw new ApiError(400, `pcm_id ${id} is repeated in the request`);
     seen.add(id);
   });
 
-  return list;
+  return entries;
 };
 
-/*
- * Turns one request entry into a validated component.
- * Defaults come from payroll_component_master; anything HR sends overrides it:
- *   calculation_type, calculation_base, value
- * e.g. master BASIC = 40% of CTC (20000)  ->  HR sends
- *      { pcm_id: 1, calculation_type: "FIXED", value: 25000 }  -> BASIC = 25000
- */
+const findIgnoredKeys = (list) => {
+  const warnings = [];
+
+  (Array.isArray(list) ? list : []).forEach((entry, index) => {
+    if (!entry || typeof entry !== "object") return;
+    const ignored = Object.keys(entry).filter(
+      (key) => !ENTRY_KEYS.includes(key) && !HARMLESS_KEYS.includes(key)
+    );
+    if (ignored.length > 0) {
+      warnings.push(
+        `components[${index}]: ignored unknown field(s): ${ignored.join(", ")}. Use value, calculation_type, calculation_base, override_amount`
+      );
+    }
+  });
+
+  return warnings;
+};
+
 const resolveEntry = async (entry, transaction) => {
   const pcmId = parseInt(entry.pcm_id, 10);
 
@@ -358,21 +448,21 @@ const resolveEntry = async (entry, transaction) => {
     );
   }
 
-  const calcType = hasVal(entry.calculation_type)
-    ? up(entry.calculation_type)
-    : master.pcm_calculation_type;
+  const decision = decideCalculation(entry, {
+    calcType: master.pcm_calculation_type,
+    base: master.pcm_calculation_base,
+    value: master.pcm_value,
+    masterBase: master.pcm_calculation_base,
+  });
 
-  let base = null;
-  if (calcType === "PERCENTAGE") {
-    base = hasVal(entry.calculation_base)
-      ? up(entry.calculation_base)
-      : master.pcm_calculation_base;
-  }
-
-  const value = hasVal(entry.value) ? entry.value : master.pcm_value;
-
-  const error = validateComponent({ code: master.pcm_code, type, calcType, base, value });
-  if (error) throw new ApiError(400, `${master.pcm_code}: ${error}`);
+  const error = validateComponent({
+    code: master.pcm_code,
+    type,
+    calcType: decision.calcType,
+    base: decision.base,
+    value: decision.value,
+  });
+  if (error) throw new ApiError(400, `${master.pcm_code}: ${withHint(error)}`);
 
   return {
     pcmId,
@@ -380,14 +470,14 @@ const resolveEntry = async (entry, transaction) => {
     code: master.pcm_code,
     name: master.pcm_name,
     type,
-    calcType,
-    base,
-    value: Number(value),
+    calcType: decision.calcType,
+    base: decision.base,
+    value: Number(decision.value),
+    note: decision.note,
   };
 };
 
-// Saves components (amounts are filled in by recalculate afterwards)
-const insertComponents = async (escId, entries, transaction) => {
+const insertComponents = async (escId, entries, transaction, notes = []) => {
   for (const entry of entries) {
     const r = await resolveEntry(entry, transaction);
 
@@ -397,26 +487,44 @@ const insertComponents = async (escId, entries, transaction) => {
     });
     if (exists) throw new ApiError(409, `${r.code} is already added to this configuration`);
 
-await Item.create(
-  {
-    escd_esc_id: escId,
-    escd_pcm_id: r.pcmId,
-    escd_component_type: r.type,
-    escd_calculation_type: r.calcType,
-    escd_calculation_base: r.base,
-    escd_value: r.value,
-    escd_monthly_amount: 0,
-    escd_annual_amount: 0,
-  },
-  { transaction }
-);
+    await Item.create(
+      {
+        escd_esc_id: escId,
+        escd_pcm_id: r.pcmId,
+        escd_component_type: r.type,
+        escd_calculation_type: r.calcType,
+        escd_calculation_base: r.base,
+        escd_value: r.value,
+        escd_monthly_amount: 0,
+        escd_annual_amount: 0,
+      },
+      { transaction }
+    );
+
+    if (r.note) notes.push(`${r.code}: ${r.note}`);
   }
 };
 
-// Component row for the API, with the master default and an is_overridden flag
+const saveComponents = async (
+  escId,
+  entries,
+  transaction,
+  { replace = false, requireBalanced = false, notes = [] } = {}
+) => {
+  if (replace) {
+    await Item.destroy({ where: { escd_esc_id: escId }, transaction });
+  }
+
+  if (entries.length > 0) {
+    await insertComponents(escId, entries, transaction, notes);
+  }
+
+  return recalculate(escId, transaction, { requireBalanced });
+};
+
 const toApi = (row) => {
   const r = row.toJSON();
-  const m = r.payrollComponent  || {};
+  const m = r.payrollComponent || {};
 
   const defaultBase = m.pcm_calculation_base || null;
   const currentBase = r.escd_calculation_base || null;
@@ -475,16 +583,6 @@ const touchHeader = (config, updatedBy, transaction) =>
     { transaction }
   );
 
-/* =========================================================
- * HEADER APIs
- * ========================================================= */
-
-/*
- * LIST (paginated)
- * GET /api/payroll/salary-configurations
- * ?page=1&limit=10&search=2020&pr_id=25&is_current=true
- *  &effective_on=2026-04-15&sortBy=esc_id&sortOrder=DESC
- */
 exports.getAll = async (req, res) => {
   try {
     const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
@@ -543,9 +641,9 @@ exports.getAll = async (req, res) => {
         include: [
           [
             sequelize.literal(
-               `(SELECT COUNT(*)::int
-    FROM employee_salary_component_itd c
-    WHERE c.escd_esc_id = "EmployeeSalaryConfiguration"."esc_id")`
+              `(SELECT COUNT(*)::int
+                  FROM employee_salary_component_itd c
+                 WHERE c.escd_esc_id = "EmployeeSalaryConfiguration"."esc_id")`
             ),
             "component_count",
           ],
@@ -576,10 +674,6 @@ exports.getAll = async (req, res) => {
   }
 };
 
-/*
- * GET BY ID (header + components + totals)
- * GET /api/payroll/salary-configurations/:id
- */
 exports.getById = async (req, res) => {
   try {
     const data = await loadFull(parseId(req.params.id, "id"));
@@ -596,10 +690,6 @@ exports.getById = async (req, res) => {
   }
 };
 
-/*
- * CURRENT CONFIGURATION OF AN EMPLOYEE (header + components + totals)
- * GET /api/payroll/salary-configurations/employee/:prId/current
- */
 exports.getCurrentByEmployee = async (req, res) => {
   try {
     const prId = parseId(req.params.prId, "employee id");
@@ -623,12 +713,6 @@ exports.getCurrentByEmployee = async (req, res) => {
   }
 };
 
-/*
- * PREVIEW (nothing is saved)
- * POST /api/payroll/salary-configurations/preview
- * Body: { esc_annual_ctc, components: [ { pcm_id, calculation_type?, calculation_base?, value? } ] }
- * Shows the calculated amounts, including HR overrides, before saving.
- */
 exports.preview = async (req, res) => {
   try {
     const ctcError = validateAnnualCtc(req.body.esc_annual_ctc);
@@ -686,7 +770,11 @@ exports.preview = async (req, res) => {
       rows
     );
 
-    const warnings = [];
+    const warnings = [...findIgnoredKeys(req.body.components)];
+    resolved.forEach((r) => {
+      if (r.note) warnings.push(`${r.code}: ${r.note}`);
+    });
+
     if (summary.unallocated_ctc_monthly < 0) {
       warnings.push(
         `Earnings exceed the monthly CTC by ${Math.abs(summary.unallocated_ctc_monthly)}. Saving will be rejected`
@@ -707,29 +795,6 @@ exports.preview = async (req, res) => {
   }
 };
 
-/*
- * CREATE header + components (with manual overrides) in ONE request
- * POST /api/payroll/salary-configurations
- *
- * Body:
- * {
- *   "esc_pr_id": 25,
- *   "esc_annual_ctc": 600000,
- *   "esc_effective_from": "2026-04-01",
- *   "esc_remarks": "Initial salary setup",
- *   "esc_created_by": 101,
- *   "require_balanced": false,            // optional: reject if earnings != monthly CTC
- *   "components": [                       // optional
- *     { "pcm_id": 1 },                                              // master defaults
- *     { "pcm_id": 2, "value": 45 },                                 // override %
- *     { "pcm_id": 3, "calculation_type": "FIXED", "value": 25000 }  // override to fixed amount
- *   ]
- * }
- *
- * - esc_emp_id is taken from organizations.or_emp_id
- * - esc_monthly_ctc = esc_annual_ctc / 12
- * - the employee's previous current configuration is closed automatically
- */
 exports.create = async (req, res) => {
   try {
     const { esc_pr_id, esc_annual_ctc, esc_effective_from, esc_remarks } = req.body;
@@ -749,6 +814,8 @@ exports.create = async (req, res) => {
 
     const entries =
       req.body.components !== undefined ? normalizeEntries(req.body.components, true) : [];
+    const warnings = findIgnoredKeys(req.body.components);
+    const notes = [];
 
     const employee = await Personal.findByPk(prId);
     if (!employee) {
@@ -829,16 +896,20 @@ exports.create = async (req, res) => {
       createdId = header.esc_id;
 
       if (entries.length > 0) {
-        await insertComponents(header.esc_id, entries, t);
-        await recalculate(header.esc_id, t, {
+        await saveComponents(header.esc_id, entries, t, {
+          replace: false,
           requireBalanced: req.body.require_balanced === true,
+          notes,
         });
       }
     });
 
+    warnings.push(...notes);
+
     return res.status(201).json({
       success: true,
       message: "Salary configuration created successfully",
+      ...(warnings.length > 0 ? { warnings } : {}),
       data: await loadFull(createdId),
     });
   } catch (error) {
@@ -846,17 +917,6 @@ exports.create = async (req, res) => {
   }
 };
 
-/*
- * UPDATE header and (optionally) replace ALL components
- * PUT /api/payroll/salary-configurations/:id
- *
- * Body (all optional): esc_annual_ctc, esc_effective_from, esc_remarks, esc_updated_by,
- *                      require_balanced, components
- * - "components" present  -> the full component list is REPLACED by the one sent
- *                            (use this to save an edited salary screen with overrides)
- * - "components" absent   -> components stay; amounts are recalculated if CTC changed
- * - Closed (old) configurations: only esc_remarks can be changed.
- */
 exports.update = async (req, res) => {
   try {
     const id = parseId(req.params.id, "id");
@@ -883,6 +943,8 @@ exports.update = async (req, res) => {
 
     const replacing = req.body.components !== undefined;
     const entries = replacing ? normalizeEntries(req.body.components, true) : null;
+    const warnings = replacing ? findIgnoredKeys(req.body.components) : [];
+    const notes = [];
     const changingCore = esc_annual_ctc !== undefined || esc_effective_from !== undefined;
 
     await sequelize.transaction(async (t) => {
@@ -942,21 +1004,25 @@ exports.update = async (req, res) => {
       record.esc_updated_at = new Date();
       await record.save({ transaction: t });
 
-      if (replacing) {
-        await Item.destroy({ where: { escd_esc_id: record.esc_id }, transaction: t });
-        await insertComponents(record.esc_id, entries, t);
-      }
+      const requireBalanced = req.body.require_balanced === true;
 
-      if (replacing || esc_annual_ctc !== undefined) {
-        await recalculate(record.esc_id, t, {
-          requireBalanced: req.body.require_balanced === true,
+      if (replacing) {
+        await saveComponents(record.esc_id, entries, t, {
+          replace: true,
+          requireBalanced,
+          notes,
         });
+      } else if (esc_annual_ctc !== undefined) {
+        await recalculate(record.esc_id, t, { requireBalanced });
       }
     });
+
+    warnings.push(...notes);
 
     return res.status(200).json({
       success: true,
       message: "Salary configuration updated successfully",
+      ...(warnings.length > 0 ? { warnings } : {}),
       data: await loadFull(id),
     });
   } catch (error) {
@@ -964,11 +1030,6 @@ exports.update = async (req, res) => {
   }
 };
 
-/*
- * CURRENT / ENDED  (esc_is_current)
- * PATCH /api/payroll/salary-configurations/:id/status
- * Body: { "is_current": false, "effective_to": "2026-12-31", "updated_by": 101 }
- */
 exports.updateStatus = async (req, res) => {
   try {
     const id = parseId(req.params.id, "id");
@@ -1055,13 +1116,6 @@ exports.updateStatus = async (req, res) => {
   }
 };
 
-/*
- * RECALCULATE all component amounts
- * POST /api/payroll/salary-configurations/:id/recalculate
- * (use after a component master value was changed and you want it re-applied;
- *  note that components store their own values, so master edits do not
- *  change saved structures by themselves)
- */
 exports.recalculateConfig = async (req, res) => {
   try {
     const id = parseId(req.params.id, "id");
@@ -1083,15 +1137,6 @@ exports.recalculateConfig = async (req, res) => {
   }
 };
 
-/* =========================================================
- * ITEM (COMPONENT) APIs
- * ========================================================= */
-
-/*
- * LIST components (paginated) + totals
- * GET /api/payroll/salary-configurations/:id/components
- * ?page=1&limit=20&type=EARNING&search=basic&sortBy=display_order&sortOrder=ASC
- */
 exports.getComponents = async (req, res) => {
   try {
     const escId = parseId(req.params.id, "id");
@@ -1122,7 +1167,7 @@ exports.getComponents = async (req, res) => {
       ];
     }
 
-    const summary = await getSummary(escId); // 404 if the configuration does not exist
+    const summary = await getSummary(escId);
 
     const { count, rows } = await Item.findAndCountAll({
       where,
@@ -1152,12 +1197,6 @@ exports.getComponents = async (req, res) => {
   }
 };
 
-/*
- * ADD one or many components (with overrides)
- * POST /api/payroll/salary-configurations/:id/components
- * Single: { "pcm_id": 3, "calculation_type": "FIXED", "value": 2500, "updated_by": 101 }
- * Many:   { "components": [ { "pcm_id": 3 }, { "pcm_id": 4, "value": 10 } ], "updated_by": 101 }
- */
 exports.addComponents = async (req, res) => {
   try {
     const escId = parseId(req.params.id, "id");
@@ -1165,17 +1204,25 @@ exports.addComponents = async (req, res) => {
 
     const list = Array.isArray(req.body.components) ? req.body.components : [req.body];
     const entries = normalizeEntries(list);
+    const warnings = findIgnoredKeys(Array.isArray(req.body.components) ? list : []);
+    const notes = [];
 
     await sequelize.transaction(async (t) => {
       const config = await lockCurrentConfig(escId, t);
-      await insertComponents(escId, entries, t);
-      await recalculate(escId, t, { requireBalanced: req.body.require_balanced === true });
+      await saveComponents(escId, entries, t, {
+        replace: false,
+        requireBalanced: req.body.require_balanced === true,
+        notes,
+      });
       await touchHeader(config, updatedBy, t);
     });
+
+    warnings.push(...notes);
 
     return res.status(201).json({
       success: true,
       message: "Salary component(s) added successfully",
+      ...(warnings.length > 0 ? { warnings } : {}),
       data: await loadFull(escId),
     });
   } catch (error) {
@@ -1183,13 +1230,6 @@ exports.addComponents = async (req, res) => {
   }
 };
 
-/*
- * UPDATE / OVERRIDE one component
- * PUT /api/payroll/salary-configurations/:id/components/:escdId
- * Body (any of): calculation_type, calculation_base, value, updated_by
- *                reset_to_default: true  -> back to the master's type, base and value
- * e.g. { "calculation_type": "FIXED", "value": 15000 }
- */
 exports.updateComponent = async (req, res) => {
   try {
     const escId = parseId(req.params.id, "id");
@@ -1197,6 +1237,9 @@ exports.updateComponent = async (req, res) => {
     const updatedBy = parseUserId(req.body.updated_by, "updated_by");
 
     const { calculation_type, calculation_base, value, reset_to_default } = req.body;
+    const overrideInput = hasVal(req.body.override_amount)
+      ? req.body.override_amount
+      : req.body.modified_value;
 
     if (req.body.pcm_id !== undefined) {
       return res.status(400).json({
@@ -1206,15 +1249,19 @@ exports.updateComponent = async (req, res) => {
     }
     if (
       reset_to_default !== true &&
+      !hasVal(overrideInput) &&
       !hasVal(calculation_type) &&
       !hasVal(calculation_base) &&
       !hasVal(value)
     ) {
       return res.status(400).json({
         success: false,
-        message: "Send at least one of calculation_type, calculation_base, value or reset_to_default",
+        message:
+          "Send at least one of override_amount, calculation_type, calculation_base, value or reset_to_default",
       });
     }
+
+    const warnings = [];
 
     await sequelize.transaction(async (t) => {
       const config = await lockCurrentConfig(escId, t);
@@ -1227,42 +1274,51 @@ exports.updateComponent = async (req, res) => {
 
       const master = await Master.findByPk(row.escd_pcm_id, { transaction: t });
 
-      let calcType;
-      let base;
-      let newValue;
+      let decision;
 
       if (reset_to_default === true) {
-        calcType = master.pcm_calculation_type;
-        base = calcType === "PERCENTAGE" ? master.pcm_calculation_base : null;
-        newValue = master.pcm_value;
+        decision = {
+          calcType: master.pcm_calculation_type,
+          base: master.pcm_calculation_type === "PERCENTAGE" ? master.pcm_calculation_base : null,
+          value: master.pcm_value,
+          note: null,
+        };
       } else {
-        calcType = hasVal(calculation_type) ? up(calculation_type) : row.escd_calculation_type;
-        base =
-          calcType === "PERCENTAGE"
-            ? hasVal(calculation_base)
-              ? up(calculation_base)
-              : row.escd_calculation_base
-            : null;
-        newValue = hasVal(value) ? value : row.escd_value;
+        decision = decideCalculation(
+          {
+            calculation_type,
+            calculation_base,
+            value,
+            override_amount: overrideInput,
+          },
+          {
+            calcType: row.escd_calculation_type,
+            base: row.escd_calculation_base,
+            value: row.escd_value,
+            masterBase: master.pcm_calculation_base,
+          }
+        );
       }
 
       const error = validateComponent({
         code: master.pcm_code,
         type: row.escd_component_type,
-        calcType,
-        base,
-        value: newValue,
+        calcType: decision.calcType,
+        base: decision.base,
+        value: decision.value,
       });
-      if (error) throw new ApiError(400, `${master.pcm_code}: ${error}`);
+      if (error) throw new ApiError(400, `${master.pcm_code}: ${withHint(error)}`);
 
       await row.update(
         {
-          escd_calculation_type: calcType,
-          escd_calculation_base: base,
-          escd_value: Number(newValue),
+          escd_calculation_type: decision.calcType,
+          escd_calculation_base: decision.base,
+          escd_value: Number(decision.value),
         },
         { transaction: t }
       );
+
+      if (decision.note) warnings.push(`${master.pcm_code}: ${decision.note}`);
 
       await recalculate(escId, t, { requireBalanced: req.body.require_balanced === true });
       await touchHeader(config, updatedBy, t);
@@ -1271,6 +1327,7 @@ exports.updateComponent = async (req, res) => {
     return res.status(200).json({
       success: true,
       message: "Salary component updated successfully",
+      ...(warnings.length > 0 ? { warnings } : {}),
       data: await loadFull(escId),
     });
   } catch (error) {
@@ -1278,11 +1335,6 @@ exports.updateComponent = async (req, res) => {
   }
 };
 
-/*
- * REMOVE one component (this table has no is_active column)
- * DELETE /api/payroll/salary-configurations/:id/components/:escdId?updated_by=101
- * Fails if other components depend on it (e.g. BASIC while HRA is % of BASIC).
- */
 exports.removeComponent = async (req, res) => {
   try {
     const escId = parseId(req.params.id, "id");
