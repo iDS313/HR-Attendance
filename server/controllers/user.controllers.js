@@ -779,6 +779,250 @@ const updateUserActiveOrInActiveStatus = async (req, res) => {
   }
 };
 
+///   GET /api/roles/employees
+
+const getEmployeesWithRoles = async (req, res) => {
+  try {
+    const employees = await Personal.findAll({
+      attributes: [
+        "pr_id",
+        "pr_first_name",
+        "pr_last_name",
+        "pr_email",
+        "pr_is_active",
+      ],
+
+      include: [
+        {
+          model: Organizations,
+          as: "organizations",
+          required: false,
+          attributes: [
+            "or_emp_id",
+            "or_official_email",
+            "or_department_id",
+            "or_designation_id",
+            "or_is_active",
+          ],
+        },
+        {
+          model: UserRoleRelation,
+          as: "userRoles",
+          required: false,
+          include: [
+            {
+              model: UsrRoleMaster,
+              as: "role",
+              required: true,
+              attributes: [
+                "rm_role_id",
+                "rm_role_name",
+              ],
+              where: {
+                rm_is_active: true,
+              },
+            },
+          ],
+        },
+      ],
+
+      order: [["pr_id", "ASC"]],
+    });
+
+    const result = employees.map((emp) => {
+      const org = Array.isArray(emp.organizations)
+        ? emp.organizations[0]
+        : emp.organizations;
+
+      return {
+        pr_id: emp.pr_id,
+        employee_code: org?.or_emp_id || null,
+        employee_name: `${emp.pr_first_name || ""} ${emp.pr_last_name || ""}`.trim(),
+        email: emp.pr_email,
+        official_email: org?.or_official_email || null,
+        department_id: org?.or_department_id || null,
+        designation_id: org?.or_designation_id || null,
+        is_active: emp.pr_is_active,
+
+        roles: (emp.userRoles || [])
+          .filter((r) => r.role)
+          .map((r) => ({
+            role_id: r.role.rm_role_id,
+            role_name: r.role.rm_role_name,
+          })),
+      };
+    });
+
+    return res.status(200).json({
+      success: true,
+      total_employees: result.length,
+      employees: result,
+    });
+
+  } catch (error) {
+    console.error("Get Employees With Roles:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to fetch employees with roles",
+      error: error.message,
+    });
+  }
+};
+
+///   GET /api/roles
+const getAllActiveRoles = async (req, res) => {
+  try {
+    const roles = await UsrRoleMaster.findAll({
+      where: {
+        rm_is_active: true,
+      },
+      attributes: [
+        "rm_role_id",
+        "rm_role_name",
+      ],
+      order: [["rm_role_name", "ASC"]],
+    });
+
+    return res.status(200).json({
+      success: true,
+      total_roles: roles.length,
+      roles: roles.map((role) => ({
+        role_id: role.rm_role_id,
+        role_name: role.rm_role_name,
+      })),
+    });
+
+  } catch (error) {
+    console.error("Get Active Roles:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to fetch active roles",
+      error: error.message,
+    });
+  }
+};
+
+
+///   API 3: ASSIGN MULTIPLE ROLES TO EMPLOYEE
+///  Existing roles are replaced with submitted roles.
+
+const assignEmployeeRoles = async (req, res) => {
+  const transaction = await db.sequelize.transaction();
+
+  try {
+    const employeeId = Number(req.params.pr_id);
+    const { role_ids } = req.body;
+
+    if (!Number.isInteger(employeeId) || employeeId <= 0) {
+      await transaction.rollback();
+
+      return res.status(400).json({
+        success: false,
+        message: "Valid employee ID is required",
+      });
+    }
+
+    if (
+      !Array.isArray(role_ids) ||
+      role_ids.some(
+        (id) => !Number.isInteger(id) || id <= 0
+      )
+    ) {
+      await transaction.rollback();
+
+      return res.status(400).json({
+        success: false,
+        message: "role_ids must be an array of valid role IDs",
+      });
+    }
+
+    const uniqueRoleIds = [...new Set(role_ids)];
+
+    const employee = await Personal.findByPk(employeeId, {
+      transaction,
+    });
+
+    if (!employee) {
+      await transaction.rollback();
+
+      return res.status(404).json({
+        success: false,
+        message: "Employee not found",
+      });
+    }
+
+    // Validate active roles
+    const roles = uniqueRoleIds.length
+      ? await UsrRoleMaster.findAll({
+          where: {
+            rm_role_id: { [Op.in]: uniqueRoleIds },
+            rm_is_active: true,
+          },
+          transaction,
+        })
+      : [];
+
+    if (roles.length !== uniqueRoleIds.length) {
+      await transaction.rollback();
+
+      return res.status(400).json({
+        success: false,
+        message: "One or more role IDs are invalid or inactive",
+      });
+    }
+
+    // Delete old assignments
+    await UserRoleRelation.destroy({
+      where: { pr_id: employeeId },
+      transaction,
+    });
+
+    // Insert new assignments
+    if (uniqueRoleIds.length > 0) {
+      const now = new Date();
+      const updatedBy = req.user?.id || null;
+
+      await UserRoleRelation.bulkCreate(
+        uniqueRoleIds.map((roleId) => ({
+          pr_id: employeeId,
+          rl_role_id: roleId,
+          rl_created_by: updatedBy,
+          rl_updated_by: updatedBy,
+          rl_created_at: now,
+          rl_updated_at: now,
+        })),
+        { transaction }
+      );
+    }
+
+    await transaction.commit();
+
+    return res.status(200).json({
+      success: true,
+      message: "Employee roles updated successfully",
+      employee_id: employeeId,
+      total_roles: roles.length,
+      roles: roles.map((role) => ({
+        role_id: role.rm_role_id,
+        role_name: role.rm_role_name,
+      })),
+    });
+
+  } catch (error) {
+    await transaction.rollback();
+
+    console.error("Assign Employee Roles:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to assign employee roles",
+      error: error.message,
+    });
+  }
+};
+
 /* ============================================================
    RESET PASSWORD (placeholder)
 ============================================================ */
@@ -792,4 +1036,7 @@ module.exports = {
   getAllEmployeesPaginated,
   getCountOfEmployees,
   resetPassword,
+  getEmployeesWithRoles,
+  getAllActiveRoles,
+  assignEmployeeRoles,
 };

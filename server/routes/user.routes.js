@@ -24,6 +24,12 @@ router.put(
 );
 // Change Password
 
+router.get("/roles/employees", getEmployeesWithRoles);
+
+router.get("/roles", getAllActiveRoles);
+
+router.put("/roles/employee/:pr_id", assignEmployeeRoles);
+
 router.post("/forgot-password", sendPasswordResetOtp);
 router.post("/reset-password", resetPassword);
 
