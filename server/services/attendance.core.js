@@ -13,21 +13,36 @@
  *   Each field falls back individually:
  *      COALESCE(shift_master value, attendance_settings value)
  *
+ * PUNCH PAIRING (several in / out punches per day)
+ *   Devices send punch_type = 'IN' for every scan, so punch_type is ignored.
+ *   1. A punch closer than PUNCH_DEBOUNCE_SECONDS to the previous punch of the
+ *      same day is a double scan and is dropped.
+ *   2. The remaining punches are paired by order: 1st = IN, 2nd = OUT,
+ *      3rd = IN, 4th = OUT, ...
+ *   3. Worked time = sum of the COMPLETED sessions, each reduced by the unpaid
+ *      breaks that overlap that session. Time between an OUT and the next IN
+ *      never counts.
+ *   4. punch_in  = first IN of the day.
+ *      punch_out = last OUT of a completed pair (NULL while there is only one
+ *      punch). A trailing IN with no OUT is an "open session": the employee is
+ *      inside, or the OUT is missing.
+ *
  * STATUS RULE (priority order)
  *   1. Holiday
  *   2. Weekly Off
  *   3. Approved paid leave            -> Leave
  *   4. Approved unpaid leave          -> Unpaid Leave
  *   5. No punch on the date           -> Absent
- *   6. Exactly one punch on the date  -> Single Punch
- *   7. Two or more punches (worked hours):
+ *   6. No completed IN -> OUT session -> Single Punch
+ *   7. At least one completed session (worked = sum of sessions):
  *        worked >= expected - (grace_in + grace_out)  -> Present
  *        worked >= half_day_hours                     -> Half Day
  *        otherwise                                    -> Short Attendance
  *
  * FLAGS (never change the status)
- *   is_late_arrived : first punch > expected start + grace_in
- *   is_early_gone   : last punch  < expected end - EARLY_GO_THRESHOLD_MINUTES
+ *   is_late_arrived : first IN > expected start + grace_in
+ *   is_early_gone   : last OUT < expected end - EARLY_GO_THRESHOLD_MINUTES
+ *                     (never set while there is an open session)
  *
  * PUNCH ASSIGNMENT
  *   Every punch belongs to its own calendar date (IST).
@@ -42,6 +57,9 @@ if (!/^\d{4}-\d{2}-\d{2}$/.test(BACKFILL_START_DATE)) {
 }
 
 const EARLY_GO_THRESHOLD_MINUTES = 60;
+
+// A punch closer than this to the previous punch is treated as a double scan.
+const PUNCH_DEBOUNCE_SECONDS = 60;
 
 const ALLOWED_TABLES = new Set([
   "daily_attendance",
@@ -252,6 +270,59 @@ final_assigned_punches AS
   FROM punch_data
 ),
 
+/* ---------- IN / OUT pairing ----------
+   punch_type is ignored (devices send 'IN' for every scan): the 1st punch of
+   the day is IN, the 2nd OUT, the 3rd IN, and so on. */
+
+/* drop double scans: a punch too close to the previous punch of the day */
+debounced_punches AS
+(
+  SELECT x.emp_id, x.attendance_date, x.punch_local
+  FROM
+  (
+    SELECT
+      fap.emp_id,
+      fap.attendance_date,
+      fap.punch_local,
+      LAG(fap.punch_local) OVER (
+        PARTITION BY fap.emp_id, fap.attendance_date
+        ORDER BY fap.punch_local
+      ) AS prev_punch
+    FROM final_assigned_punches fap
+  ) x
+  WHERE x.prev_punch IS NULL
+     OR x.punch_local - x.prev_punch >= ${PUNCH_DEBOUNCE_SECONDS} * INTERVAL '1 second'
+),
+
+numbered_punches AS
+(
+  SELECT
+    emp_id,
+    attendance_date,
+    punch_local,
+    ROW_NUMBER() OVER (
+      PARTITION BY emp_id, attendance_date
+      ORDER BY punch_local
+    ) AS rn
+  FROM debounced_punches
+),
+
+/* one row per session; session_out is NULL for a trailing (open) IN */
+punch_sessions AS
+(
+  SELECT
+    pin.emp_id,
+    pin.attendance_date,
+    pin.punch_local AS session_in,
+    pout.punch_local AS session_out
+  FROM numbered_punches pin
+  LEFT JOIN numbered_punches pout
+    ON pout.emp_id = pin.emp_id
+   AND pout.attendance_date = pin.attendance_date
+   AND pout.rn = pin.rn + 1
+  WHERE pin.rn % 2 = 1
+),
+
 /* ---------- which (employee, date) rows need recalculation ---------- */
 stale_pairs AS
 (
@@ -266,15 +337,16 @@ stale_pairs AS
   )
 ),
 
-/* punches as they are right now, per employee and date */
+/* punch-in / punch-out as they are right now, per employee and date
+   (must use the same pairing as the "punches" CTE below) */
 punch_summary AS
 (
   SELECT
     emp_id,
     attendance_date,
-    MIN(punch_local) AS p_in,
-    CASE WHEN COUNT(*) <= 1 THEN NULL ELSE MAX(punch_local) END AS p_out
-  FROM final_assigned_punches
+    MIN(session_in) AS p_in,
+    MAX(session_out) AS p_out
+  FROM punch_sessions
   GROUP BY emp_id, attendance_date
 ),
 
@@ -475,44 +547,26 @@ statuses AS
   WHERE is_active = TRUE
 ),
 
-punches AS
+/* worked time of every COMPLETED session
+   = out - in - overlapping UNPAID breaks of the assigned shift */
+session_work AS
 (
   SELECT
-    sr.emp_id,
-    sr.attendance_date,
-    MIN(fap.punch_local) AS punch_in,
-    CASE
-      WHEN COUNT(fap.punch_local) <= 1 THEN NULL
-      ELSE MAX(fap.punch_local)
-    END AS punch_out
-  FROM shift_rule sr
-  LEFT JOIN final_assigned_punches fap
-    ON fap.emp_id = sr.emp_id
-   AND fap.attendance_date = sr.attendance_date
-  GROUP BY sr.emp_id, sr.attendance_date
-),
-
-/* worked time = out - in - overlapping UNPAID breaks of the assigned shift */
-work_duration AS
-(
-  SELECT
-    p.*,
-    CASE
-      WHEN p.punch_in IS NULL OR p.punch_out IS NULL THEN INTERVAL '0'
-      ELSE GREATEST(
-        INTERVAL '0',
-        p.punch_out - p.punch_in - COALESCE(breaks.duration, INTERVAL '0')
-      )
-    END AS work_duration
-  FROM punches p
-  LEFT JOIN shift_rule sr
-    ON sr.emp_id = p.emp_id
-   AND sr.attendance_date = p.attendance_date
+    ps.emp_id,
+    ps.attendance_date,
+    GREATEST(
+      INTERVAL '0',
+      ps.session_out - ps.session_in - COALESCE(breaks.duration, INTERVAL '0')
+    ) AS worked
+  FROM punch_sessions ps
+  JOIN shift_rule sr
+    ON sr.emp_id = ps.emp_id
+   AND sr.attendance_date = ps.attendance_date
   LEFT JOIN LATERAL
   (
     SELECT COALESCE(
       SUM(GREATEST(0, EXTRACT(EPOCH FROM (
-        LEAST(p.punch_out, bt.break_end) - GREATEST(p.punch_in, bt.break_start)
+        LEAST(ps.session_out, bt.break_end) - GREATEST(ps.session_in, bt.break_start)
       )))) * INTERVAL '1 second',
       INTERVAL '0'
     ) AS duration
@@ -531,11 +585,42 @@ work_duration AS
     WHERE b.smb_shift_id = sr.esr_shift_id
       AND COALESCE(b.smb_isactive, TRUE) = TRUE
       AND COALESCE(b.smb_is_paid, TRUE) = FALSE
-      AND p.punch_in IS NOT NULL
-      AND p.punch_out IS NOT NULL
-      AND p.punch_in < bt.break_end
-      AND p.punch_out > bt.break_start
+      AND ps.session_in < bt.break_end
+      AND ps.session_out > bt.break_start
   ) breaks ON TRUE
+  WHERE ps.session_out IS NOT NULL
+),
+
+punches AS
+(
+  SELECT
+    sr.emp_id,
+    sr.attendance_date,
+    MIN(ps.session_in) AS punch_in,
+    MAX(ps.session_out) AS punch_out,
+    BOOL_OR(ps.session_in IS NOT NULL AND ps.session_out IS NULL) AS has_open_session
+  FROM shift_rule sr
+  LEFT JOIN punch_sessions ps
+    ON ps.emp_id = sr.emp_id
+   AND ps.attendance_date = sr.attendance_date
+  GROUP BY sr.emp_id, sr.attendance_date
+),
+
+/* total worked time of the day = sum of its completed sessions */
+work_duration AS
+(
+  SELECT
+    p.*,
+    COALESCE(sw.total_worked, INTERVAL '0') AS work_duration
+  FROM punches p
+  LEFT JOIN
+  (
+    SELECT emp_id, attendance_date, SUM(worked) AS total_worked
+    FROM session_work
+    GROUP BY emp_id, attendance_date
+  ) sw
+    ON sw.emp_id = p.emp_id
+   AND sw.attendance_date = p.attendance_date
 ),
 
 /* approved leave split by paid / unpaid (missing leave type counts as paid) */
@@ -620,8 +705,11 @@ calculated AS
       ELSE FALSE
     END AS is_late_arrived,
 
+    /* early go is judged on the last OUT, so it is not set while the
+       employee is back inside (open session) */
     CASE
       WHEN p.punch_out IS NULL THEN 0
+      WHEN p.has_open_session THEN 0
       WHEN ${EXCLUDED_DAY} THEN 0
       WHEN sr.expected_end IS NULL THEN 0
       WHEN p.punch_out >= sr.expected_end THEN 0
@@ -630,6 +718,7 @@ calculated AS
 
     CASE
       WHEN p.punch_out IS NULL THEN FALSE
+      WHEN p.has_open_session THEN FALSE
       WHEN ${EXCLUDED_DAY} THEN FALSE
       WHEN sr.expected_end IS NULL THEN FALSE
       WHEN p.punch_out <
@@ -644,8 +733,9 @@ calculated AS
       WHEN dk.is_paid_leave THEN sid.leave_id
       WHEN dk.is_unpaid_leave THEN sid.unpaid_leave_id
       WHEN p.punch_in IS NULL THEN sid.absent_id
+      /* no completed IN -> OUT session yet (only one punch) */
       WHEN p.punch_out IS NULL THEN sid.single_punch_id
-      /* two or more punches: worked hours decide */
+      /* at least one completed session: worked hours decide */
       WHEN sr.sm_expected_hours IS NULL OR sr.sm_expected_hours <= 0
         THEN sid.present_id
       WHEN (EXTRACT(EPOCH FROM p.work_duration) / 3600) >=
@@ -671,5 +761,4 @@ calculated AS
 ${tail};
 `;
 }
-
 module.exports = { buildAttendanceQuery, BACKFILL_START_DATE };
