@@ -2,17 +2,27 @@ const express = require('express');
 const bcrypt = require("bcrypt");
 const jwt = require("jsonwebtoken");
 const { db } = require("../db/SequelizeDB");
-const { add, loginController,  getAllEmployees, getAllEmployeesPaginated, getCountOfEmployees, updateUserActiveOrInActiveStatus } = require('../controllers/user.controllers');
+const {
+  add,
+  loginController,
+  getAllEmployees,
+  getAllEmployeesPaginated,
+  getCountOfEmployees,
+  updateUserActiveOrInActiveStatus,
+  getEmployeesWithRoles,
+  getAllActiveRoles,
+  assignEmployeeRoles,
+} = require("../controllers/user.controllers");
 const authMiddleware = require('../middlewares/authMiddleware');
 require("dotenv").config();
-const { sendPasswordResetOtp, resetPassword, changeMyPassword} = require("../controllers/password.controller")
+const { sendPasswordResetOtp, resetPassword, changeMyPassword } = require("../controllers/password.controller")
 const router = express.Router();
 
 
 // Login Routes
 
 router.post("/login", loginController);
-  
+
 
 router.get("/employees", authMiddleware, getAllEmployeesPaginated);
 

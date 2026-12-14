@@ -1,6 +1,7 @@
+
 const jwt = require("jsonwebtoken");
 const bcrypt = require("bcrypt");
-const { Op, literal, fn, col, QueryTypes } = require("sequelize");
+const { Op, literal, fn, col } = require("sequelize");
 
 const db = require("../models");
 const { sequelize } = require("../db/SequelizeDB");
@@ -21,7 +22,6 @@ const {
 } = require("../utils/response");
 
 const sendNotification = require("../services/notification.services");
-const organizations = require("../models/organizations");
 
 /* ============================================================
    LOGIN
@@ -46,15 +46,15 @@ const loginController = async (req, res) => {
           sequelize.where(fn("LOWER", col("personal.pr_email")), identifier),
           sequelize.where(
             fn("LOWER", col("organizations.or_emp_id")),
-            identifier,
+            identifier
           ),
           sequelize.where(
             fn("LOWER", col("organizations.or_official_email")),
-            identifier,
+            identifier
           ),
           sequelize.where(
             fn("LOWER", col("organizations.or_official_contact")),
-            identifier,
+            identifier
           ),
         ],
       },
@@ -95,7 +95,10 @@ const loginController = async (req, res) => {
       });
     }
 
-    const isMatch = await bcrypt.compare(password, user.login.lg_password);
+    const isMatch = await bcrypt.compare(
+      password,
+      user.login.lg_password
+    );
 
     if (!isMatch) {
       return res.status(401).json({
@@ -122,7 +125,9 @@ const loginController = async (req, res) => {
             attributes: ["rm_role_id", "rm_role_name"],
           },
         ],
-        order: [[{ model: UsrRoleMaster, as: "role" }, "rm_role_id", "ASC"]],
+        order: [
+          [{ model: UsrRoleMaster, as: "role" }, "rm_role_id", "ASC"],
+        ],
       })
     ).map((r) => ({
       role_id: r.role.rm_role_id,
@@ -136,7 +141,7 @@ const loginController = async (req, res) => {
         role: roles.map((r) => r.role_name),
       },
       process.env.JWT_SECRET,
-      { expiresIn: "1h" },
+      { expiresIn: "1h" }
     );
 
     const decoded = jwt.decode(token);
@@ -175,6 +180,7 @@ const loginController = async (req, res) => {
 /* ============================================================
    CHANGE MY PASSWORD
 ============================================================ */
+
 const changeMyPassword = async (req, res) => {
   try {
     const employeeId = req.user.id;
@@ -215,8 +221,9 @@ const changeMyPassword = async (req, res) => {
 
     const isMatch = await bcrypt.compare(
       String(currentPassword),
-      loginRow.lg_password,
+      loginRow.lg_password
     );
+
     if (!isMatch) {
       return res.status(401).json({
         success: false,
@@ -224,16 +231,20 @@ const changeMyPassword = async (req, res) => {
       });
     }
 
-    const newHashedPassword = await bcrypt.hash(String(newPassword), 10);
+    const newHashedPassword = await bcrypt.hash(
+      String(newPassword),
+      10
+    );
 
     loginRow.lg_password = newHashedPassword;
     await loginRow.save();
 
     const p = loginRow.personal || {};
+
     await sendNotification(
       p.pr_emp_id,
       "Your password has been changed successfully.",
-      `${p.pr_first_name || ""} ${p.pr_last_name || ""}`.trim(),
+      `${p.pr_first_name || ""} ${p.pr_last_name || ""}`.trim()
     );
 
     return res.status(200).json({
@@ -242,6 +253,7 @@ const changeMyPassword = async (req, res) => {
     });
   } catch (error) {
     console.error("Change Password Error:", error);
+
     return res.status(500).json({
       success: false,
       message: "Internal Server Error",
@@ -250,28 +262,41 @@ const changeMyPassword = async (req, res) => {
 };
 
 /* ============================================================
-   GET ALL EMPLOYEES (legacy - no filters)
+   GET ALL EMPLOYEES
 ============================================================ */
+
 const getAllEmployees = async (req, res) => {
   try {
     const rows = await Personal.findAll();
-    res.status(200).json(rows);
+
+    return res.status(200).json(rows);
   } catch (error) {
     console.error(error);
-    res.status(500).json({ message: "Internal Server Error" });
+
+    return res.status(500).json({
+      message: "Internal Server Error",
+    });
   }
+};
+
+/* ============================================================
+   STATUS PARSER
+============================================================ */
+
+const parseStatus = (value) => {
+  if (value === undefined || value === "") return undefined;
+
+  const v = String(value).trim().toLowerCase();
+
+  if (["true", "1", "active"].includes(v)) return true;
+  if (["false", "0", "inactive"].includes(v)) return false;
+
+  return undefined;
 };
 
 /* ============================================================
    GET ALL EMPLOYEES PAGINATED
 ============================================================ */
-const parseStatus = (value) => {
-  if (value === undefined || value === "") return undefined;
-  const v = String(value).trim().toLowerCase();
-  if (["true", "1", "active"].includes(v)) return true;
-  if (["false", "0", "inactive"].includes(v)) return false;
-  return undefined;
-};
 
 const getAllEmployeesPaginated = async (req, res) => {
   try {
@@ -282,32 +307,22 @@ const getAllEmployeesPaginated = async (req, res) => {
     const { search = "", department, designation, status } = req.query;
 
     const {
-      Personal,
-      Organizations,
-      UserRoleRelation,
-      UsrRoleMaster,
-      Login,
-      UserImage,
       EmployeeShiftRoster,
       ShiftMaster,
     } = db;
 
-    const searchValue = search.trim();
+    const searchValue = String(search).trim();
     const statusFilter = parseStatus(status);
 
-    // =========================================================
-    // HELPERS
-    // =========================================================
     const toDateStr = (v) => (v ? String(v).slice(0, 10) : null);
 
     const getLocalToday = () => {
       const d = new Date();
+
       return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
     };
 
-    // =========================================================
-    // PERSONAL WHERE
-    // =========================================================
+    // PERSONAL FILTER
     const personalWhere = {};
 
     if (searchValue) {
@@ -318,11 +333,7 @@ const getAllEmployeesPaginated = async (req, res) => {
       ];
     }
 
-    // =========================================================
-    // SUMMARY PERSONAL WHERE
-    // Search only. Status filter is NOT applied here so the
-    // active/inactive summary counts show both groups.
-    // =========================================================
+    // SUMMARY SEARCH FILTER
     const summaryPersonalWhere = {};
 
     if (searchValue) {
@@ -333,9 +344,7 @@ const getAllEmployeesPaginated = async (req, res) => {
       ];
     }
 
-    // =========================================================
-    // ORGANIZATION WHERE
-    // =========================================================
+    // ORGANIZATION FILTER
     const orgWhere = {};
 
     if (department !== undefined && department !== "") {
@@ -346,7 +355,6 @@ const getAllEmployeesPaginated = async (req, res) => {
       orgWhere.or_designation_id = designation;
     }
 
-    // Status filter uses organization.or_is_active
     if (statusFilter !== undefined) {
       orgWhere.or_is_active = statusFilter;
     }
@@ -360,9 +368,7 @@ const getAllEmployeesPaginated = async (req, res) => {
 
     const hasOrgFilter = Object.keys(orgWhere).length > 0;
 
-    // =========================================================
-    // TOTAL EMPLOYEES (matches the list filters)
-    // =========================================================
+    // TOTAL EMPLOYEES
     const total = await Personal.count({
       where: personalWhere,
       include: [
@@ -377,9 +383,7 @@ const getAllEmployeesPaginated = async (req, res) => {
       col: "pr_id",
     });
 
-    // =========================================================
-    // ACTIVE / INACTIVE SUMMARY (organization.or_is_active)
-    // =========================================================
+    // ACTIVE / INACTIVE SUMMARY
     const allActive = await Organizations.count({
       where: {
         ...summaryPersonalWhere,
@@ -398,9 +402,7 @@ const getAllEmployeesPaginated = async (req, res) => {
       col: "pr_id",
     });
 
-    // =========================================================
-    // NEW JOINERS - LAST 6 MONTHS
-    // =========================================================
+    // NEW JOINERS
     const sixMonthsAgo = new Date();
     sixMonthsAgo.setMonth(sixMonthsAgo.getMonth() - 6);
 
@@ -426,11 +428,7 @@ const getAllEmployeesPaginated = async (req, res) => {
       col: "pr_id",
     });
 
-    // =========================================================
     // FETCH EMPLOYEES
-    // required: hasOrgFilter excludes non-matching employees
-    // when department, designation, or status is set
-    // =========================================================
     const employees = await Personal.findAll({
       where: personalWhere,
 
@@ -441,7 +439,6 @@ const getAllEmployeesPaginated = async (req, res) => {
           required: hasOrgFilter,
           where: hasOrgFilter ? orgWhere : undefined,
         },
-
         {
           model: UserRoleRelation,
           as: "userRoles",
@@ -455,14 +452,12 @@ const getAllEmployeesPaginated = async (req, res) => {
             },
           ],
         },
-
         {
           model: Login,
           as: "login",
           required: false,
           attributes: ["lg_id", "pr_id", "lg_password"],
         },
-
         {
           model: UserImage,
           as: "userImages",
@@ -497,13 +492,10 @@ const getAllEmployeesPaginated = async (req, res) => {
       subQuery: false,
     });
 
-    // =========================================================
-    // FETCH CURRENT SHIFT FOR THE EMPLOYEES ON THIS PAGE
-    // Current = active roster whose date range covers today.
-    // Rosters are ordered newest first, so the first match wins.
-    // =========================================================
+    // FETCH CURRENT SHIFT
     const employeeIds = employees.map((p) => p.pr_id);
     const today = getLocalToday();
+
     const currentRosterByPr = {};
     const shiftById = {};
 
@@ -517,11 +509,15 @@ const getAllEmployeesPaginated = async (req, res) => {
         raw: true,
       });
 
-      const shiftIds = [...new Set(rosters.map((r) => r.Esr_shift_id))];
+      const shiftIds = [
+        ...new Set(rosters.map((r) => r.Esr_shift_id)),
+      ];
 
       if (shiftIds.length > 0) {
         const shifts = await ShiftMaster.findAll({
-          where: { Sm_shift_id: { [Op.in]: shiftIds } },
+          where: {
+            Sm_shift_id: { [Op.in]: shiftIds },
+          },
           raw: true,
         });
 
@@ -534,7 +530,8 @@ const getAllEmployeesPaginated = async (req, res) => {
         const from = toDateStr(r.Esr_from_date);
         const to = toDateStr(r.Esr_to_date);
 
-        const coversToday = from && from <= today && (!to || to >= today);
+        const coversToday =
+          from && from <= today && (!to || to >= today);
 
         if (coversToday && !currentRosterByPr[r.Esr_pr_id]) {
           currentRosterByPr[r.Esr_pr_id] = r;
@@ -542,9 +539,7 @@ const getAllEmployeesPaginated = async (req, res) => {
       });
     }
 
-    // =========================================================
-    // FORMAT EMPLOYEE RESPONSE
-    // =========================================================
+    // FORMAT EMPLOYEES
     const rows = employees.map((p) => {
       const org = p.organizations
         ? Array.isArray(p.organizations)
@@ -555,10 +550,15 @@ const getAllEmployeesPaginated = async (req, res) => {
       const loginRow = p.login;
 
       const img =
-        p.userImages && p.userImages.length > 0 ? p.userImages[0] : null;
+        p.userImages && p.userImages.length > 0
+          ? p.userImages[0]
+          : null;
 
       const roster = currentRosterByPr[p.pr_id] || null;
-      const shift = roster ? shiftById[roster.Esr_shift_id] || null : null;
+
+      const shift = roster
+        ? shiftById[roster.Esr_shift_id] || null
+        : null;
 
       return {
         id: p.pr_id,
@@ -598,12 +598,8 @@ const getAllEmployeesPaginated = async (req, res) => {
               reporting_to_id: org.or_reporting_to_id,
               department_id: org.or_department_id,
               designation_id: org.or_designation_id,
-              joining_date: org.or_joining_date
-                ? String(org.or_joining_date).slice(0, 10)
-                : null,
-              leaving_date: org.or_leaving_date
-                ? String(org.or_leaving_date).slice(0, 10)
-                : null,
+              joining_date: toDateStr(org.or_joining_date),
+              leaving_date: toDateStr(org.or_leaving_date),
               created_at: org.or_created_at,
               updated_at: org.or_updated_at,
               created_by: org.or_created_by,
@@ -611,9 +607,6 @@ const getAllEmployeesPaginated = async (req, res) => {
             }
           : null,
 
-        // =====================================================
-        // SHIFT (current active roster)
-        // =====================================================
         shift: roster
           ? {
               roster_id: roster.Esr_roster_id,
@@ -632,7 +625,7 @@ const getAllEmployeesPaginated = async (req, res) => {
                   role_id: r.role.rm_role_id,
                   role_name: r.role.rm_role_name,
                 }
-              : null,
+              : null
           )
           .filter(Boolean),
 
@@ -640,7 +633,8 @@ const getAllEmployeesPaginated = async (req, res) => {
           ? {
               login_id: loginRow.lg_id,
               has_password:
-                loginRow.lg_password !== null && loginRow.lg_password !== "",
+                loginRow.lg_password !== null &&
+                loginRow.lg_password !== "",
             }
           : null,
 
@@ -653,14 +647,8 @@ const getAllEmployeesPaginated = async (req, res) => {
       };
     });
 
-    // =========================================================
-    // PAGINATION
-    // =========================================================
     const totalPages = Math.ceil(total / limit);
 
-    // =========================================================
-    // RESPONSE
-    // =========================================================
     return res.status(200).json({
       success: true,
 
@@ -668,14 +656,14 @@ const getAllEmployeesPaginated = async (req, res) => {
         totalEmployees: total,
         activeEmployees: allActive,
         inactiveEmployees: allInactive,
-        newJoiners: newJoiners,
+        newJoiners,
       },
 
       pagination: {
         currentPage: page,
-        limit: limit,
+        limit,
         totalRecords: total,
-        totalPages: totalPages,
+        totalPages,
         hasNextPage: page < totalPages,
         hasPreviousPage: page > 1,
       },
@@ -683,9 +671,13 @@ const getAllEmployeesPaginated = async (req, res) => {
       filters: {
         search: searchValue || null,
         department:
-          department !== undefined && department !== "" ? department : null,
+          department !== undefined && department !== ""
+            ? department
+            : null,
         designation:
-          designation !== undefined && designation !== "" ? designation : null,
+          designation !== undefined && designation !== ""
+            ? designation
+            : null,
         status: statusFilter === undefined ? null : statusFilter,
       },
 
@@ -705,6 +697,7 @@ const getAllEmployeesPaginated = async (req, res) => {
 /* ============================================================
    GET COUNTS
 ============================================================ */
+
 const getCountOfEmployees = async (req, res) => {
   try {
     const totalEmployees = await Personal.count();
@@ -718,13 +711,14 @@ const getCountOfEmployees = async (req, res) => {
     });
 
     const currentYear = new Date().getFullYear();
+
     const totalNewJoiners = await Organizations.count({
       where: literal(
-        `EXTRACT(YEAR FROM "organizations"."or_joining_date") = ${currentYear}`,
+        `EXTRACT(YEAR FROM "organizations"."or_joining_date") = ${currentYear}`
       ),
     });
 
-    res.status(200).json({
+    return res.status(200).json({
       totalEmployees,
       totalActiveEmployees,
       totalInactiveEmployees,
@@ -732,13 +726,17 @@ const getCountOfEmployees = async (req, res) => {
     });
   } catch (error) {
     console.error(error);
-    res.status(500).json({ message: "Internal Server Error" });
+
+    return res.status(500).json({
+      message: "Internal Server Error",
+    });
   }
 };
 
 /* ============================================================
    UPDATE USER ACTIVE / INACTIVE
 ============================================================ */
+
 const updateUserActiveOrInActiveStatus = async (req, res) => {
   try {
     const { id } = req.params;
@@ -766,20 +764,24 @@ const updateUserActiveOrInActiveStatus = async (req, res) => {
     existing.or_is_active = IsActive;
     existing.or_updated_by = updatedBy;
     existing.or_updated_at = new Date();
+
     await existing.save();
 
     return successResponse(
       res,
       200,
       `User ${IsActive ? "activated" : "deactivated"} successfully`,
-      existing.toJSON(),
+      existing.toJSON()
     );
   } catch (error) {
     return handleDbError(res, error, "Failed to update user status");
   }
 };
 
-///   GET /api/roles/employees
+/* ============================================================
+   GET EMPLOYEES WITH ROLES
+   ONLY ACTIVE ORGANIZATIONS
+============================================================ */
 
 const getEmployeesWithRoles = async (req, res) => {
   try {
@@ -796,7 +798,13 @@ const getEmployeesWithRoles = async (req, res) => {
         {
           model: Organizations,
           as: "organizations",
-          required: false,
+          required: true,
+
+          // Only active organization employees
+          where: {
+            or_is_active: true,
+          },
+
           attributes: [
             "or_emp_id",
             "or_official_email",
@@ -805,22 +813,24 @@ const getEmployeesWithRoles = async (req, res) => {
             "or_is_active",
           ],
         },
+
         {
           model: UserRoleRelation,
           as: "userRoles",
           required: false,
+
           include: [
             {
               model: UsrRoleMaster,
               as: "role",
-              required: true,
+              required: false,
+
+              // rm_is_active removed because it does not
+              // exist in the current database table.
               attributes: [
                 "rm_role_id",
                 "rm_role_name",
               ],
-              where: {
-                rm_is_active: true,
-              },
             },
           ],
         },
@@ -836,13 +846,22 @@ const getEmployeesWithRoles = async (req, res) => {
 
       return {
         pr_id: emp.pr_id,
+
         employee_code: org?.or_emp_id || null,
-        employee_name: `${emp.pr_first_name || ""} ${emp.pr_last_name || ""}`.trim(),
+
+        employee_name: `${emp.pr_first_name || ""} ${
+          emp.pr_last_name || ""
+        }`.trim(),
+
         email: emp.pr_email,
+
         official_email: org?.or_official_email || null,
+
         department_id: org?.or_department_id || null,
+
         designation_id: org?.or_designation_id || null,
-        is_active: emp.pr_is_active,
+
+        is_active: org?.or_is_active ?? false,
 
         roles: (emp.userRoles || [])
           .filter((r) => r.role)
@@ -858,7 +877,6 @@ const getEmployeesWithRoles = async (req, res) => {
       total_employees: result.length,
       employees: result,
     });
-
   } catch (error) {
     console.error("Get Employees With Roles:", error);
 
@@ -870,43 +888,49 @@ const getEmployeesWithRoles = async (req, res) => {
   }
 };
 
-///   GET /api/roles
+/* ============================================================
+   GET ALL ROLES
+============================================================ */
+
 const getAllActiveRoles = async (req, res) => {
   try {
     const roles = await UsrRoleMaster.findAll({
-      where: {
-        rm_is_active: true,
-      },
       attributes: [
         "rm_role_id",
         "rm_role_name",
       ],
+
       order: [["rm_role_name", "ASC"]],
     });
 
     return res.status(200).json({
       success: true,
       total_roles: roles.length,
+
       roles: roles.map((role) => ({
         role_id: role.rm_role_id,
         role_name: role.rm_role_name,
       })),
     });
-
   } catch (error) {
-    console.error("Get Active Roles:", error);
+    console.error("Get Roles:", error);
 
     return res.status(500).json({
       success: false,
-      message: "Failed to fetch active roles",
+      message: "Failed to fetch roles",
       error: error.message,
     });
   }
 };
 
+/* ============================================================
+   API 3: ASSIGN MULTIPLE ROLES TO EMPLOYEE
 
-///   API 3: ASSIGN MULTIPLE ROLES TO EMPLOYEE
-///  Existing roles are replaced with submitted roles.
+   - Only active organization employees allowed.
+   - Existing roles are replaced.
+   - Duplicate role IDs are removed.
+   - Empty role_ids removes all assigned roles.
+============================================================ */
 
 const assignEmployeeRoles = async (req, res) => {
   const transaction = await db.sequelize.transaction();
@@ -915,6 +939,7 @@ const assignEmployeeRoles = async (req, res) => {
     const employeeId = Number(req.params.pr_id);
     const { role_ids } = req.body;
 
+    // VALIDATE EMPLOYEE ID
     if (!Number.isInteger(employeeId) || employeeId <= 0) {
       await transaction.rollback();
 
@@ -924,6 +949,7 @@ const assignEmployeeRoles = async (req, res) => {
       });
     }
 
+    // VALIDATE ROLE IDS
     if (
       !Array.isArray(role_ids) ||
       role_ids.some(
@@ -938,9 +964,29 @@ const assignEmployeeRoles = async (req, res) => {
       });
     }
 
+    // REMOVE DUPLICATES
     const uniqueRoleIds = [...new Set(role_ids)];
 
-    const employee = await Personal.findByPk(employeeId, {
+    // CHECK EMPLOYEE AND ACTIVE ORGANIZATION
+    const employee = await Personal.findOne({
+      where: {
+        pr_id: employeeId,
+      },
+
+      include: [
+        {
+          model: Organizations,
+          as: "organizations",
+          required: true,
+
+          where: {
+            or_is_active: true,
+          },
+
+          attributes: ["pr_id", "or_is_active"],
+        },
+      ],
+
       transaction,
     });
 
@@ -949,17 +995,24 @@ const assignEmployeeRoles = async (req, res) => {
 
       return res.status(404).json({
         success: false,
-        message: "Employee not found",
+        message: "Employee not found or organization is inactive",
       });
     }
 
-    // Validate active roles
+    // VALIDATE ROLE IDS
     const roles = uniqueRoleIds.length
       ? await UsrRoleMaster.findAll({
           where: {
-            rm_role_id: { [Op.in]: uniqueRoleIds },
-            rm_is_active: true,
+            rm_role_id: {
+              [Op.in]: uniqueRoleIds,
+            },
           },
+
+          attributes: [
+            "rm_role_id",
+            "rm_role_name",
+          ],
+
           transaction,
         })
       : [];
@@ -969,17 +1022,20 @@ const assignEmployeeRoles = async (req, res) => {
 
       return res.status(400).json({
         success: false,
-        message: "One or more role IDs are invalid or inactive",
+        message: "One or more role IDs are invalid",
       });
     }
 
-    // Delete old assignments
+    // DELETE OLD ROLE ASSIGNMENTS
     await UserRoleRelation.destroy({
-      where: { pr_id: employeeId },
+      where: {
+        pr_id: employeeId,
+      },
+
       transaction,
     });
 
-    // Insert new assignments
+    // INSERT NEW ROLE ASSIGNMENTS
     if (uniqueRoleIds.length > 0) {
       const now = new Date();
       const updatedBy = req.user?.id || null;
@@ -993,6 +1049,7 @@ const assignEmployeeRoles = async (req, res) => {
           rl_created_at: now,
           rl_updated_at: now,
         })),
+
         { transaction }
       );
     }
@@ -1002,16 +1059,20 @@ const assignEmployeeRoles = async (req, res) => {
     return res.status(200).json({
       success: true,
       message: "Employee roles updated successfully",
+
       employee_id: employeeId,
+
       total_roles: roles.length,
+
       roles: roles.map((role) => ({
         role_id: role.rm_role_id,
         role_name: role.rm_role_name,
       })),
     });
-
   } catch (error) {
-    await transaction.rollback();
+    if (!transaction.finished) {
+      await transaction.rollback();
+    }
 
     console.error("Assign Employee Roles:", error);
 
@@ -1024,9 +1085,14 @@ const assignEmployeeRoles = async (req, res) => {
 };
 
 /* ============================================================
-   RESET PASSWORD (placeholder)
+   RESET PASSWORD
 ============================================================ */
+
 const resetPassword = async (req, res) => {};
+
+/* ============================================================
+   EXPORTS
+============================================================ */
 
 module.exports = {
   updateUserActiveOrInActiveStatus,
