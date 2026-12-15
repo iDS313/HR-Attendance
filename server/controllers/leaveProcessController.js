@@ -350,10 +350,19 @@ exports.getMyLeaveBalance = async (req, res) => {
   }
 };
 
-const calculateTotalDays = (fromDate, toDate, leaveTypeCode) => {
+const TIME_REGEX = /^([01]\d|2[0-3]):([0-5]\d)(:[0-5]\d)?$/;
+
+const calculateTotalDays = (fromDate, toDate, leaveTypeCode, isHalfDay = false) => {
+  const code = String(leaveTypeCode || "").trim().toUpperCase();
+
+  if (isHalfDay) {
+    const day = new Date(`${fromDate}T00:00:00`);
+    if (code === "PL" && day.getDay() === 0) return 0; // Sunday not counted
+    return 0.5;
+  }
+
   const start = new Date(`${fromDate}T00:00:00`);
   const end = new Date(`${toDate}T00:00:00`);
-  const code = String(leaveTypeCode || "").trim().toUpperCase();
   let totalDays = 0;
   for (let current = new Date(start); current <= end; current.setDate(current.getDate() + 1)) {
     if (code === "PL" && current.getDay() === 0) continue;
@@ -361,6 +370,37 @@ const calculateTotalDays = (fromDate, toDate, leaveTypeCode) => {
   }
   return totalDays;
 };
+
+function parseHalfDayInput(body, fromDate, toDate) {
+  const isHalfDay = body.is_half_day === true || body.is_half_day === "true";
+
+  if (!isHalfDay) {
+    return { isHalfDay: false, halfDay: null, fromTime: null, toTime: null };
+  }
+
+  const fail = (msg) => {
+    const error = new Error(msg);
+    error.statusCode = 400;
+    throw error;
+  };
+
+  if (fromDate !== toDate) fail("Half day leave must have the same from_date and to_date.");
+  if (!TIME_REGEX.test(body.from_time || "")) fail("Valid from_time (HH:mm) is required for half day leave.");
+  if (!TIME_REGEX.test(body.to_time || "")) fail("Valid to_time (HH:mm) is required for half day leave.");
+
+  const fromTime = body.from_time.slice(0, 5);
+  const toTime = body.to_time.slice(0, 5);
+
+  if (fromTime >= toTime) fail("to_time must be greater than from_time.");
+
+  let halfDay = body.half_day ? String(body.half_day).trim().toUpperCase() : null;
+  if (halfDay && !["FIRST_HALF", "SECOND_HALF"].includes(halfDay)) {
+    fail("half_day must be FIRST_HALF or SECOND_HALF.");
+  }
+  if (!halfDay) halfDay = fromTime < "13:00" ? "FIRST_HALF" : "SECOND_HALF";
+
+  return { isHalfDay: true, halfDay, fromTime, toTime };
+}
 
 function formatDDMMYYYY(dateStr) {
   if (!dateStr) return "";
@@ -373,6 +413,13 @@ exports.applyLeave = async (req, res) => {
     const prId = getLoggedInPrId(req);
     const { leave_type_id, from_date, to_date, reason } = req.body;
     const leaveTypeId = Number(leave_type_id);
+
+    let half;
+    try {
+      half = parseHalfDayInput(req.body, from_date, to_date);
+    } catch (e) {
+      return errorResponse(res, e.message, e.statusCode || 400);
+                }
 
     if (!Number.isInteger(leaveTypeId) || leaveTypeId <= 0) {
       return errorResponse(res, "Valid leave_type_id is required.", 400);
@@ -447,7 +494,7 @@ exports.applyLeave = async (req, res) => {
       }
 
    const leaveTypeCode = String(leaveType.lt_leave_type_code || "").trim().toUpperCase();
-      const totalDays = calculateTotalDays(from_date, to_date, leaveTypeCode);
+      const totalDays = calculateTotalDays(from_date, to_date, leaveTypeCode, half.isHalfDay);
 
       if (totalDays <= 0) {
         const error = new Error(
@@ -463,10 +510,26 @@ exports.applyLeave = async (req, res) => {
 
       const pendingStatusId = await getLeaveStatusId(client, "Pending");
 
-      const overlapResult = await client.query(
-        `SELECT lr.lr_leave_request_id, TO_CHAR(lr.lr_from_date, 'YYYY-MM-DD') AS lr_from_date, TO_CHAR(lr.lr_to_date, 'YYYY-MM-DD') AS lr_to_date, lr.lr_total_days, ls.ls_leave_status_name FROM public.leave_requests lr INNER JOIN public.leave_status ls ON ls.ls_leave_status_id = lr.lr_status_id WHERE lr.lr_pr_id = $1 AND lr.lr_leave_type_id = $2 AND LOWER(ls.ls_leave_status_name) IN ('pending', 'approved') AND lr.lr_from_date <= $4 AND lr.lr_to_date >= $3 LIMIT 1`,
-        [prId, leaveTypeId, from_date, to_date]
-      );
+    const overlapResult = await client.query(
+  `SELECT lr.lr_leave_request_id,
+          TO_CHAR(lr.lr_from_date, 'YYYY-MM-DD') AS lr_from_date,
+          TO_CHAR(lr.lr_to_date, 'YYYY-MM-DD') AS lr_to_date,
+          lr.lr_total_days, ls.ls_leave_status_name
+   FROM public.leave_requests lr
+   INNER JOIN public.leave_status ls ON ls.ls_leave_status_id = lr.lr_status_id
+   WHERE lr.lr_pr_id = $1
+     AND lr.lr_leave_type_id = $2
+     AND LOWER(ls.ls_leave_status_name) IN ('pending', 'approved')
+     AND lr.lr_from_date <= $4::date
+     AND lr.lr_to_date >= $3::date
+     AND NOT (
+           $5::boolean = TRUE
+           AND lr.lr_is_half_day = TRUE
+           AND lr.lr_half_day <> $6
+         )
+   LIMIT 1`,
+  [prId, leaveTypeId, from_date, to_date, half.isHalfDay, half.halfDay]
+);
 
       if (overlapResult.rows.length > 0) {
         const existing = overlapResult.rows[0];
@@ -535,9 +598,17 @@ const quotaResult = await client.query(
       const requestId = `IHR-${day}${month}${currentYear}-${String(nextRequestId).padStart(3, "0")}`;
 
       const insertResult = await client.query(
-        `INSERT INTO public.leave_requests (lr_pr_id, lr_leave_type_id, lr_from_date, lr_to_date, lr_total_days, lr_reason, lr_status_id, lr_reporting_to, lr_ismailfromrequester, lr_ismailfromapprover, lr_applied_at, lr_created_at, lr_created_by, request_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, FALSE, FALSE, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, $1, $9) RETURNING *`,
-        [prId, leaveTypeId, from_date, to_date, totalDays, reason || null, pendingStatusId, reportingTo, requestId]
-      );
+  `INSERT INTO public.leave_requests
+   (lr_pr_id, lr_leave_type_id, lr_from_date, lr_to_date, lr_total_days, lr_reason,
+    lr_status_id, lr_reporting_to, lr_ismailfromrequester, lr_ismailfromapprover,
+    lr_applied_at, lr_created_at, lr_created_by, request_id,
+    lr_is_half_day, lr_half_day, lr_from_time, lr_to_time)
+   VALUES ($1,$2,$3,$4,$5,$6,$7,$8,FALSE,FALSE,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,$1,$9,
+           $10,$11,$12,$13)
+   RETURNING *`,
+  [prId, leaveTypeId, from_date, to_date, totalDays, reason || null, pendingStatusId,
+   reportingTo, requestId, half.isHalfDay, half.halfDay, half.fromTime, half.toTime]
+);
 
       await client.query(
         `UPDATE public.leave_quota SET lq_pending_days = COALESCE(lq_pending_days, 0) + $1, lq_updated_at = CURRENT_TIMESTAMP, lq_updated_by = $2 WHERE lq_id = $3`,
@@ -733,6 +804,8 @@ exports.getMyLeaveRequests = async (req, res) => {
         lt_leave_type_name:
           j.leaveType?.lt_leave_type_name ?? null,
 
+          lr_is_half_day: j.lr_is_half_day, lr_half_day: j.lr_half_day,
+        lr_from_time: j.lr_from_time, lr_to_time: j.lr_to_time,
         lt_total_days_per_year:
           j.leaveType?.lt_total_days_per_year ?? null,
 
@@ -850,6 +923,10 @@ exports.getLeaveRequestById = async (req, res) => {
       lr_from_date: lr.lr_from_date ? String(lr.lr_from_date).slice(0, 10) : null,
       lr_to_date: lr.lr_to_date ? String(lr.lr_to_date).slice(0, 10) : null,
       lr_total_days: lr.lr_total_days,
+      lr_is_half_day: lr.lr_is_half_day,
+      lr_half_day: lr.lr_half_day,
+      lr_from_time: lr.lr_from_time,
+      lr_to_time: lr.lr_to_time,
       lr_reason: lr.lr_reason,
       lr_status_id: lr.lr_status_id,
       ls_leave_status_name: lr.status?.ls_leave_status_name ?? null,
@@ -1472,6 +1549,8 @@ exports.getPendingApprovals = async (req, res) => {
         lr_from_date: j.lr_from_date ? String(j.lr_from_date).slice(0, 10) : null,
         lr_to_date: j.lr_to_date ? String(j.lr_to_date).slice(0, 10) : null,
         lr_total_days: j.lr_total_days,
+        lr_is_half_day: j.lr_is_half_day, lr_half_day: j.lr_half_day,
+        lr_from_time: j.lr_from_time, lr_to_time: j.lr_to_time,
         lr_reason: j.lr_reason,
         lr_applied_at: j.lr_applied_at,
         ls_leave_status_id: r.status?.ls_leave_status_id,
@@ -1479,12 +1558,7 @@ exports.getPendingApprovals = async (req, res) => {
       };
     });
 
-   return res.status(200).json({
-  success: true,
-  message: data,
-  data: total,
-  pagination: limit,
-});
+return res.status(200).json({ success: true, message: mapped, data: total, pagination: limit });
   } catch (error) {
     return handleDbError(res, error);
   }
@@ -1735,6 +1809,13 @@ exports.editLeave = async (req, res) => {
     const requestId = Number(req.params.id);
     const { leave_type_id, from_date, to_date, reason } = req.body;
 
+let half;
+try {
+  half = parseHalfDayInput(req.body, from_date, to_date);
+} catch (e) {
+  return errorResponse(res, e.message, e.statusCode || 400);
+}
+
     if (!Number.isInteger(prId) || prId <= 0) {
       return errorResponse(res, "Valid employee ID is required.", 400);
     }
@@ -1903,7 +1984,7 @@ exports.editLeave = async (req, res) => {
       }
 
       const newLeaveTypeCode = String(newLeaveType.lt_leave_type_code || "").trim().toUpperCase();
-      const requestedDays = Number(calculateTotalDays(from_date, to_date, newLeaveTypeCode));
+      const requestedDays = Number(calculateTotalDays(from_date, to_date, newLeaveTypeCode, half.isHalfDay));
 
       if (!Number.isFinite(requestedDays) || requestedDays <= 0) {
         const error = new Error(
@@ -1925,10 +2006,26 @@ exports.editLeave = async (req, res) => {
       const sameLeaveType = oldLeaveTypeId === newLeaveTypeId;
       const sameLeaveYear = oldYear === newYear;
 
-      const overlapResult = await client.query(
-        `SELECT lr.lr_leave_request_id, TO_CHAR(lr.lr_from_date, 'YYYY-MM-DD') AS lr_from_date, lr.lr_to_date, lr.lr_total_days, ls.ls_leave_status_name FROM public.leave_requests lr INNER JOIN public.leave_status ls ON ls.ls_leave_status_id = lr.lr_status_id WHERE lr.lr_pr_id = $1 AND lr.lr_leave_request_id <> $2 AND lr.lr_leave_type_id = $3 AND LOWER(ls.ls_leave_status_name) IN ('pending', 'approved') AND lr.lr_from_date <= $4::date AND lr.lr_to_date >= $5::date LIMIT 1`,
-        [prId, requestId, newLeaveTypeId, to_date, from_date]
-      );
+     const overlapResult = await client.query(
+  `SELECT lr.lr_leave_request_id, TO_CHAR(lr.lr_from_date, 'YYYY-MM-DD') AS lr_from_date,
+          lr.lr_to_date, lr.lr_total_days, ls.ls_leave_status_name
+   FROM public.leave_requests lr
+   INNER JOIN public.leave_status ls ON ls.ls_leave_status_id = lr.lr_status_id
+   WHERE lr.lr_pr_id = $1
+     AND lr.lr_leave_request_id <> $2
+     AND lr.lr_leave_type_id = $3
+     AND LOWER(ls.ls_leave_status_name) IN ('pending', 'approved')
+     AND lr.lr_from_date <= $4::date
+     AND lr.lr_to_date >= $5::date
+     AND NOT (
+           $6::boolean = TRUE
+           AND lr.lr_is_half_day = TRUE
+           AND lr.lr_half_day <> $7
+         )
+   LIMIT 1`,
+  [prId, requestId, newLeaveTypeId, to_date, from_date, half.isHalfDay, half.halfDay]
+);
+
 
       if (overlapResult.rows.length > 0) {
         const error = new Error(`Leave dates overlap with another ${newLeaveType.lt_leave_type_name} request.`);
@@ -2073,9 +2170,17 @@ exports.editLeave = async (req, res) => {
       );
 
       const updateResult = await client.query(
-        `UPDATE public.leave_requests SET lr_leave_type_id = $1, lr_from_date = $2, lr_to_date = $3, lr_total_days = $4, lr_reason = $5, lr_status_id = $6, lr_reporting_to = $7, lr_approver_by = NULL, lr_approver_at = NULL, lr_approver_remark = NULL, lr_ismailfromapprover = FALSE, lr_ismailfromrequester = FALSE, lr_updated_at = CURRENT_TIMESTAMP, lr_updated_by = $8 WHERE lr_leave_request_id = $9 RETURNING *`,
-        [newLeaveTypeId, from_date, to_date, requestedDays, reason || null, Number(pendingStatusId), reportingToId, prId, requestId]
-      );
+  `UPDATE public.leave_requests SET
+     lr_leave_type_id = $1, lr_from_date = $2, lr_to_date = $3, lr_total_days = $4,
+     lr_reason = $5, lr_status_id = $6, lr_reporting_to = $7,
+     lr_is_half_day = $8, lr_half_day = $9, lr_from_time = $10, lr_to_time = $11,
+     lr_approver_by = NULL, lr_approver_at = NULL, lr_approver_remark = NULL,
+     lr_ismailfromapprover = FALSE, lr_ismailfromrequester = FALSE,
+     lr_updated_at = CURRENT_TIMESTAMP, lr_updated_by = $12
+   WHERE lr_leave_request_id = $13 RETURNING *`,
+  [newLeaveTypeId, from_date, to_date, requestedDays, reason || null, Number(pendingStatusId),
+   reportingToId, half.isHalfDay, half.halfDay, half.fromTime, half.toTime, prId, requestId]
+);
 
       if (updateResult.rows.length === 0) {
         const error = new Error("Leave request could not be updated.");
@@ -2470,16 +2575,11 @@ exports.getAllLeaveRequests = async (req, res) => {
     const total = Number(countResult.rows[0].total || 0);
 
     const result = await db.query(
-      `SELECT lr.lr_leave_request_id, lr.lr_pr_id, employee.or_emp_id AS employee_id, employee.or_organization_name AS employee_name, employee.or_department_id AS department_id, employee.or_designation_id AS designation_id, lr.lr_leave_type_id, lt.lt_leave_type_code, lt.lt_leave_type_name, lt.lt_is_paid, TO_CHAR(lr.lr_from_date, 'YYYY-MM-DD') AS lr_from_date, TO_CHAR(lr.lr_to_date, 'YYYY-MM-DD') AS lr_to_date, lr.lr_total_days, lr.lr_reason, ls.ls_leave_status_id, ls.ls_leave_status_name, lr.lr_applied_at, lr.lr_approver_by, lr.lr_approver_at, lr.lr_approver_remark, lr.lr_cancelled_at, lr.lr_cancellation_reason, lr.lr_created_at, lr.lr_updated_at FROM public.leave_requests lr INNER JOIN public.organizations employee ON employee.pr_id = lr.lr_pr_id INNER JOIN public.leave_types lt ON lt.lt_leave_type_id = lr.lr_leave_type_id INNER JOIN public.leave_status ls ON ls.ls_leave_status_id = lr.lr_status_id ${whereClause} ORDER BY lr.lr_applied_at DESC LIMIT $${paramIndex} OFFSET $${paramIndex + 1}`,
+      `SELECT lr.lr_total_days, lr.lr_is_half_day, lr.lr_half_day, lr.lr_from_time, lr.lr_to_time, lr.lr_reason,lr.lr_leave_request_id, lr.lr_pr_id, employee.or_emp_id AS employee_id, employee.or_organization_name AS employee_name, employee.or_department_id AS department_id, employee.or_designation_id AS designation_id, lr.lr_leave_type_id, lt.lt_leave_type_code, lt.lt_leave_type_name, lt.lt_is_paid, TO_CHAR(lr.lr_from_date, 'YYYY-MM-DD') AS lr_from_date, TO_CHAR(lr.lr_to_date, 'YYYY-MM-DD') AS lr_to_date, lr.lr_total_days, lr.lr_reason, ls.ls_leave_status_id, ls.ls_leave_status_name, lr.lr_applied_at, lr.lr_approver_by, lr.lr_approver_at, lr.lr_approver_remark, lr.lr_cancelled_at, lr.lr_cancellation_reason, lr.lr_created_at, lr.lr_updated_at FROM public.leave_requests lr INNER JOIN public.organizations employee ON employee.pr_id = lr.lr_pr_id INNER JOIN public.leave_types lt ON lt.lt_leave_type_id = lr.lr_leave_type_id INNER JOIN public.leave_status ls ON ls.ls_leave_status_id = lr.lr_status_id ${whereClause} ORDER BY lr.lr_applied_at DESC LIMIT $${paramIndex} OFFSET $${paramIndex + 1}`,
       [...values, limit, offset]
     );
 
-   return res.status(200).json({
-  success: true,
-  message: data,
-  data: total,
-  pagination: limit,
-});
+  return res.status(200).json({ success: true, message: result.rows, data: total, pagination: limit });
   } catch (error) {
     return handleDbError(res, error);
   }
@@ -2554,6 +2654,8 @@ exports.getEmployeeLeaveRequests = async (req, res) => {
         lr_from_date: j.lr_from_date ? String(j.lr_from_date).slice(0, 10) : null,
         lr_to_date: j.lr_to_date ? String(j.lr_to_date).slice(0, 10) : null,
         lr_total_days: j.lr_total_days,
+        lr_is_half_day: j.lr_is_half_day, lr_half_day: j.lr_half_day,
+        lr_from_time: j.lr_from_time, lr_to_time: j.lr_to_time,
         lr_reason: j.lr_reason,
         ls_leave_status_id: ls.ls_leave_status_id ?? null,
         ls_leave_status_name: ls.ls_leave_status_name ?? null,
@@ -2566,12 +2668,7 @@ exports.getEmployeeLeaveRequests = async (req, res) => {
       };
     });
 
- return res.status(200).json({
-  success: true,
-  message: data,
-  data: total,
-  pagination: limit,
-});
+return res.status(200).json({ success: true, message: data, data: count, pagination: limit });
   } catch (error) {
     return handleDbError(res, error);
   }
@@ -2618,12 +2715,12 @@ exports.getManagerLeaveRequests = async (req, res) => {
     const offset = (page - 1) * limit;
     const { employee_id, request_status, leave_type_code } = req.query;
 
-    const roleResult = await db.query(
-      `SELECT rm.rm_role_name FROM public.user_role_relation urr INNER JOIN public.usr_role_master rm ON rm.rm_role_id = urr.rl_role_id WHERE urr.pr_id = $1 AND UPPER(rm.rm_role_name) IN ('SUPER-ADMIN', 'HR-ADMIN')`,
-      [managerPrId]
-    );
+  const roleResult = await db.query(
+  `SELECT rm.rm_role_name FROM public.user_role_relation urr INNER JOIN public.usr_role_master rm ON rm.rm_role_id = urr.rl_role_id WHERE urr.pr_id = $1 AND UPPER(rm.rm_role_name) IN ('SUPER-ADMIN', 'HR-ADMIN')`,
+  [managerPrId]
+);
 
-    const isAdmin = roleResult.rows.length > 0;
+const isAdmin = roleResult.rows.length > 0;
     const params = [];
     let paramIndex = 1;
     let whereConditions = `employee.or_is_active = TRUE`;
@@ -2659,7 +2756,7 @@ exports.getManagerLeaveRequests = async (req, res) => {
     const dataParams = [...params, limit, offset];
 
     const result = await db.query(
-      `SELECT lr.lr_leave_request_id, lr.lr_pr_id, lr.request_id, lr.lr_reporting_to, employee.or_id AS employee_or_id, employee.or_emp_id AS employee_id, employee.or_official_email, employee.or_official_contact, pr.pr_first_name, pr.pr_last_name, lr.lr_leave_type_id, lt.lt_leave_type_code, lt.lt_leave_type_name, lt.lt_total_days_per_year, lt.lt_is_paid, TO_CHAR(lr.lr_from_date, 'YYYY-MM-DD') AS lr_from_date, TO_CHAR(lr.lr_to_date, 'YYYY-MM-DD') AS lr_to_date, lr.lr_total_days, lr.lr_reason, lr.lr_status_id, ls.ls_leave_status_name AS request_status, lr.lr_ismailfromrequester, lr.lr_applied_at, lr.lr_approver_by, lr.lr_approver_at, lr.lr_approver_remark, lr.lr_ismailfromapprover, lr.lr_cancelled_at, lr.lr_cancellation_reason, lr.lr_created_at, lr.lr_created_by, lr.lr_updated_at, lr.lr_updated_by
+      `SELECT lr.lr_leave_request_id, lr.lr_pr_id, lr.request_id, lr.lr_reporting_to, employee.or_id AS employee_or_id, employee.or_emp_id AS employee_id, employee.or_official_email, employee.or_official_contact, pr.pr_first_name, pr.pr_last_name, lr.lr_leave_type_id, lt.lt_leave_type_code, lt.lt_leave_type_name, lt.lt_total_days_per_year, lt.lt_is_paid, TO_CHAR(lr.lr_from_date, 'YYYY-MM-DD') AS lr_from_date, TO_CHAR(lr.lr_to_date, 'YYYY-MM-DD') AS lr_to_date, lr.lr_total_days,lr.lr_total_days, lr.lr_is_half_day, lr.lr_half_day, lr.lr_from_time, lr.lr_to_time, lr.lr_reason, lr.lr_reason, lr.lr_status_id, ls.ls_leave_status_name AS request_status, lr.lr_ismailfromrequester, lr.lr_applied_at, lr.lr_approver_by, lr.lr_approver_at, lr.lr_approver_remark, lr.lr_ismailfromapprover, lr.lr_cancelled_at, lr.lr_cancellation_reason, lr.lr_created_at, lr.lr_created_by, lr.lr_updated_at, lr.lr_updated_by
       FROM public.leave_requests lr
       INNER JOIN public.organizations employee ON employee.pr_id = lr.lr_pr_id
       INNER JOIN public.Personal pr ON pr.pr_id = lr.lr_pr_id
@@ -2697,90 +2794,90 @@ exports.getManagerLeaveRequests = async (req, res) => {
   }
 };
 
-exports.getLeaveRequestsByReportingToId = async (req, res) => {
-  try {
-    const managerPrId = getLoggedInPrId(req);
+// exports.getLeaveRequestsByReportingToId = async (req, res) => {
+//   try {
+//     const managerPrId = getLoggedInPrId(req);
 
-    let page = parseInt(req.query.page, 10);
-    let limit = parseInt(req.query.limit, 10);
+//     let page = parseInt(req.query.page, 10);
+//     let limit = parseInt(req.query.limit, 10);
 
-    if (!Number.isInteger(page) || page < 1) page = 1;
-    if (!Number.isInteger(limit) || limit < 1) limit = 10;
-    if (limit > 1000) limit = 1000;
+//     if (!Number.isInteger(page) || page < 1) page = 1;
+//     if (!Number.isInteger(limit) || limit < 1) limit = 10;
+//     if (limit > 1000) limit = 1000;
 
-    const offset = (page - 1) * limit;
-    const { employee_id, request_status, leave_type_code } = req.query;
+//     const offset = (page - 1) * limit;
+//     const { employee_id, request_status, leave_type_code } = req.query;
 
-    const params = [];
-    let paramIndex = 1;
-    let whereConditions = `employee.or_is_active = TRUE`;
+//     const params = [];
+//     let paramIndex = 1;
+//     let whereConditions = `employee.or_is_active = TRUE`;
 
-    whereConditions += ` AND lr.lr_reporting_to = $${paramIndex}`;
-    params.push(managerPrId);
-    paramIndex++;
+//     whereConditions += ` AND lr.lr_reporting_to = $${paramIndex}`;
+//     params.push(managerPrId);
+//     paramIndex++;
 
-    if (employee_id) {
-      whereConditions += ` AND (employee.or_emp_id::TEXT ILIKE $${paramIndex} OR employee.or_organization_name ILIKE $${paramIndex} OR employee.or_official_email ILIKE $${paramIndex} OR employee.or_official_contact ILIKE $${paramIndex} OR lr.request_id::TEXT ILIKE $${paramIndex})`;
-      params.push(`%${employee_id}%`);
-      paramIndex++;
-    }
-    if (request_status) {
-      whereConditions += ` AND LOWER(ls.ls_leave_status_name) = LOWER($${paramIndex})`;
-      params.push(request_status);
-      paramIndex++;
-    }
-    if (leave_type_code) {
-      whereConditions += ` AND LOWER(lt.lt_leave_type_code) = LOWER($${paramIndex})`;
-      params.push(leave_type_code);
-      paramIndex++;
-    }
+//     if (employee_id) {
+//       whereConditions += ` AND (employee.or_emp_id::TEXT ILIKE $${paramIndex} OR employee.or_organization_name ILIKE $${paramIndex} OR employee.or_official_email ILIKE $${paramIndex} OR employee.or_official_contact ILIKE $${paramIndex} OR lr.request_id::TEXT ILIKE $${paramIndex})`;
+//       params.push(`%${employee_id}%`);
+//       paramIndex++;
+//     }
+//     if (request_status) {
+//       whereConditions += ` AND LOWER(ls.ls_leave_status_name) = LOWER($${paramIndex})`;
+//       params.push(request_status);
+//       paramIndex++;
+//     }
+//     if (leave_type_code) {
+//       whereConditions += ` AND LOWER(lt.lt_leave_type_code) = LOWER($${paramIndex})`;
+//       params.push(leave_type_code);
+//       paramIndex++;
+//     }
 
-    const countResult = await db.query(
-      `SELECT COUNT(*) AS total FROM public.leave_requests lr INNER JOIN public.organizations employee ON employee.pr_id = lr.lr_pr_id INNER JOIN public.organizations manager ON manager.or_id = employee.or_reporting_to_id INNER JOIN public.leave_types lt ON lt.lt_leave_type_id = lr.lr_leave_type_id INNER JOIN public.leave_status ls ON ls.ls_leave_status_id = lr.lr_status_id WHERE ${whereConditions}`,
-      params
-    );
+//     const countResult = await db.query(
+//       `SELECT COUNT(*) AS total FROM public.leave_requests lr INNER JOIN public.organizations employee ON employee.pr_id = lr.lr_pr_id INNER JOIN public.organizations manager ON manager.or_id = employee.or_reporting_to_id INNER JOIN public.leave_types lt ON lt.lt_leave_type_id = lr.lr_leave_type_id INNER JOIN public.leave_status ls ON ls.ls_leave_status_id = lr.lr_status_id WHERE ${whereConditions}`,
+//       params
+//     );
 
-    const total = Number(countResult.rows[0].total);
-    const dataParams = [...params, limit, offset];
+//     const total = Number(countResult.rows[0].total);
+//     const dataParams = [...params, limit, offset];
 
-    const result = await db.query(
-      `SELECT lr.lr_leave_request_id, lr.lr_pr_id, lr.request_id, lr.lr_reporting_to, employee.or_id AS employee_or_id, employee.or_emp_id AS employee_id, employee.or_official_email, employee.or_official_contact, pr.pr_first_name, pr.pr_last_name, lr.lr_leave_type_id, lt.lt_leave_type_code, lt.lt_leave_type_name, lt.lt_total_days_per_year, lt.lt_is_paid, TO_CHAR(lr.lr_from_date, 'YYYY-MM-DD') AS lr_from_date, TO_CHAR(lr.lr_to_date, 'YYYY-MM-DD') AS lr_to_date, lr.lr_total_days, lr.lr_reason, lr.lr_status_id, ls.ls_leave_status_name AS request_status, lr.lr_ismailfromrequester, lr.lr_applied_at, lr.lr_approver_by, lr.lr_approver_at, lr.lr_approver_remark, lr.lr_ismailfromapprover, lr.lr_cancelled_at, lr.lr_cancellation_reason, lr.lr_created_at, lr.lr_created_by, lr.lr_updated_at, lr.lr_updated_by
-      FROM public.leave_requests lr
-      INNER JOIN public.organizations employee ON employee.pr_id = lr.lr_pr_id
-      INNER JOIN public.Personal pr ON pr.pr_id = lr.lr_pr_id
-      INNER JOIN public.organizations manager ON manager.or_id = employee.or_reporting_to_id
-      INNER JOIN public.leave_types lt ON lt.lt_leave_type_id = lr.lr_leave_type_id
-      INNER JOIN public.leave_status ls ON ls.ls_leave_status_id = lr.lr_status_id
-      WHERE ${whereConditions}
-      ORDER BY CASE WHEN LOWER(ls.ls_leave_status_name) = 'pending' THEN 0 WHEN LOWER(ls.ls_leave_status_name) = 'approved' THEN 1 WHEN LOWER(ls.ls_leave_status_name) = 'rejected' THEN 2 WHEN LOWER(ls.ls_leave_status_name) = 'cancelled' THEN 3 ELSE 4 END, lr.lr_created_at DESC
-      LIMIT $${paramIndex} OFFSET $${paramIndex + 1}`,
-      dataParams
-    );
+//     const result = await db.query(
+//       `SELECT lr.lr_total_days, lr.lr_is_half_day, lr.lr_half_day, lr.lr_from_time, lr.lr_to_time,lr.lr_leave_request_id, lr.lr_pr_id, lr.request_id, lr.lr_reporting_to, employee.or_id AS employee_or_id, employee.or_emp_id AS employee_id, employee.or_official_email, employee.or_official_contact, pr.pr_first_name, pr.pr_last_name, lr.lr_leave_type_id, lt.lt_leave_type_code, lt.lt_leave_type_name, lt.lt_total_days_per_year, lt.lt_is_paid, TO_CHAR(lr.lr_from_date, 'YYYY-MM-DD') AS lr_from_date, TO_CHAR(lr.lr_to_date, 'YYYY-MM-DD') AS lr_to_date, lr.lr_total_days, lr.lr_reason, lr.lr_status_id, ls.ls_leave_status_name AS request_status, lr.lr_ismailfromrequester, lr.lr_applied_at, lr.lr_approver_by, lr.lr_approver_at, lr.lr_approver_remark, lr.lr_ismailfromapprover, lr.lr_cancelled_at, lr.lr_cancellation_reason, lr.lr_created_at, lr.lr_created_by, lr.lr_updated_at, lr.lr_updated_by
+//       FROM public.leave_requests lr
+//       INNER JOIN public.organizations employee ON employee.pr_id = lr.lr_pr_id
+//       INNER JOIN public.Personal pr ON pr.pr_id = lr.lr_pr_id
+//       INNER JOIN public.organizations manager ON manager.or_id = employee.or_reporting_to_id
+//       INNER JOIN public.leave_types lt ON lt.lt_leave_type_id = lr.lr_leave_type_id
+//       INNER JOIN public.leave_status ls ON ls.ls_leave_status_id = lr.lr_status_id
+//       WHERE ${whereConditions}
+//       ORDER BY CASE WHEN LOWER(ls.ls_leave_status_name) = 'pending' THEN 0 WHEN LOWER(ls.ls_leave_status_name) = 'approved' THEN 1 WHEN LOWER(ls.ls_leave_status_name) = 'rejected' THEN 2 WHEN LOWER(ls.ls_leave_status_name) = 'cancelled' THEN 3 ELSE 4 END, lr.lr_created_at DESC
+//       LIMIT $${paramIndex} OFFSET $${paramIndex + 1}`,
+//       dataParams
+//     );
 
-    const totalPages = limit > 0 ? Math.ceil(total / limit) : 0;
-    const hasNextPage = page < totalPages;
-    const hasPreviousPage = page > 1;
+//     const totalPages = limit > 0 ? Math.ceil(total / limit) : 0;
+//     const hasNextPage = page < totalPages;
+//     const hasPreviousPage = page > 1;
 
-    return res.status(200).json({
-      success: true,
-      data: result.rows,
-      pagination: {
-        page,
-        limit,
-        offset,
-        totalRecords: total,
-        totalPages,
-        hasNextPage,
-        hasPreviousPage,
-        nextPage: hasNextPage ? page + 1 : null,
-        previousPage: hasPreviousPage ? page - 1 : null,
-      },
-    });
-  } catch (error) {
-    console.error("getManagerLeaveRequests Error:", error);
-    return handleDbError(res, error);
-  }
-};
+//     return res.status(200).json({
+//       success: true,
+//       data: result.rows,
+//       pagination: {
+//         page,
+//         limit,
+//         offset,
+//         totalRecords: total,
+//         totalPages,
+//         hasNextPage,
+//         hasPreviousPage,
+//         nextPage: hasNextPage ? page + 1 : null,
+//         previousPage: hasPreviousPage ? page - 1 : null,
+//       },
+//     });
+//   } catch (error) {
+//     console.error("getManagerLeaveRequests Error:", error);
+//     return handleDbError(res, error);
+//   }
+// };
 
 exports.getLeaveRequestsByReportingToId = async (req, res) => {
     try {
@@ -2946,6 +3043,10 @@ exports.getLeaveRequestsByReportingToId = async (req, res) => {
                 ) AS lr_to_date,
 
                 lr.lr_total_days,
+                      lr.lr_is_half_day,
+                lr.lr_half_day,
+                lr.lr_from_time,
+                lr.lr_to_time,
                 lr.lr_reason,
 
                 lr.lr_status_id,

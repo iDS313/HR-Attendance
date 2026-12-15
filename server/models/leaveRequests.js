@@ -8,7 +8,11 @@ module.exports = (sequelize, DataTypes) => {
       lr_leave_type_id: { type: DataTypes.INTEGER, allowNull: false },
       lr_from_date: { type: DataTypes.DATEONLY, allowNull: false },
       lr_to_date: { type: DataTypes.DATEONLY, allowNull: false },
-      lr_total_days: { type: DataTypes.INTEGER, allowNull: false },
+      lr_total_days: { type: DataTypes.DECIMAL(4, 1), allowNull: false },
+      lr_is_half_day: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
+      lr_half_day: { type: DataTypes.STRING(12), allowNull: true },   // FIRST_HALF / SECOND_HALF
+      lr_from_time: { type: DataTypes.TIME, allowNull: true },
+      lr_to_time: { type: DataTypes.TIME, allowNull: true },
       lr_reason: { type: DataTypes.TEXT, allowNull: true },
       lr_status_id: { type: DataTypes.INTEGER, allowNull: false },
       lr_ismailfromrequester: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: false },
