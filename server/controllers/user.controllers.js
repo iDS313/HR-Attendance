@@ -924,12 +924,13 @@ const getAllActiveRoles = async (req, res) => {
 };
 
 /* ============================================================
-   API 3: ASSIGN MULTIPLE ROLES TO EMPLOYEE
+   ASSIGN MULTIPLE ROLES TO EMPLOYEE
 
    - Only active organization employees allowed.
    - Existing roles are replaced.
    - Duplicate role IDs are removed.
    - Empty role_ids removes all assigned roles.
+   - Automatically fixes PostgreSQL auto-increment sequence.
 ============================================================ */
 
 const assignEmployeeRoles = async (req, res) => {
@@ -964,7 +965,7 @@ const assignEmployeeRoles = async (req, res) => {
       });
     }
 
-    // REMOVE DUPLICATES
+    // REMOVE DUPLICATE ROLE IDS
     const uniqueRoleIds = [...new Set(role_ids)];
 
     // CHECK EMPLOYEE AND ACTIVE ORGANIZATION
@@ -972,21 +973,20 @@ const assignEmployeeRoles = async (req, res) => {
       where: {
         pr_id: employeeId,
       },
-
       include: [
         {
           model: Organizations,
           as: "organizations",
           required: true,
-
           where: {
             or_is_active: true,
           },
-
-          attributes: ["pr_id", "or_is_active"],
+          attributes: [
+            "pr_id",
+            "or_is_active",
+          ],
         },
       ],
-
       transaction,
     });
 
@@ -1007,12 +1007,10 @@ const assignEmployeeRoles = async (req, res) => {
               [Op.in]: uniqueRoleIds,
             },
           },
-
           attributes: [
             "rm_role_id",
             "rm_role_name",
           ],
-
           transaction,
         })
       : [];
@@ -1031,7 +1029,6 @@ const assignEmployeeRoles = async (req, res) => {
       where: {
         pr_id: employeeId,
       },
-
       transaction,
     });
 
@@ -1040,6 +1037,24 @@ const assignEmployeeRoles = async (req, res) => {
       const now = new Date();
       const updatedBy = req.user?.id || null;
 
+      // FIX POSTGRESQL AUTO-INCREMENT SEQUENCE
+      await db.sequelize.query(
+        `
+        SELECT setval(
+          pg_get_serial_sequence('"user_role_relation"', 'rl_id'),
+          COALESCE(
+            (SELECT MAX(rl_id) FROM "user_role_relation"),
+            0
+          ) + 1,
+          false
+        );
+        `,
+        {
+          transaction,
+        }
+      );
+
+      // INSERT NEW ROLES
       await UserRoleRelation.bulkCreate(
         uniqueRoleIds.map((roleId) => ({
           pr_id: employeeId,
@@ -1049,26 +1064,26 @@ const assignEmployeeRoles = async (req, res) => {
           rl_created_at: now,
           rl_updated_at: now,
         })),
-
-        { transaction }
+        {
+          transaction,
+        }
       );
     }
 
+    // COMMIT TRANSACTION
     await transaction.commit();
 
     return res.status(200).json({
       success: true,
       message: "Employee roles updated successfully",
-
       employee_id: employeeId,
-
       total_roles: roles.length,
-
       roles: roles.map((role) => ({
         role_id: role.rm_role_id,
         role_name: role.rm_role_name,
       })),
     });
+
   } catch (error) {
     if (!transaction.finished) {
       await transaction.rollback();
