@@ -78,7 +78,6 @@ module.exports = (sequelize, DataTypes) => {
         allowNull: true,
       },
 
-      // Regularization protection
       is_regularized: {
         type: DataTypes.BOOLEAN,
         allowNull: false,
@@ -99,10 +98,36 @@ module.exports = (sequelize, DataTypes) => {
         type: DataTypes.INTEGER,
         allowNull: true,
       },
+
+      // ---- Versioned rows --------------------------------------------------
+      // Every regularization inserts a NEW row. Exactly one row per
+      // (emp_id, attendance_date) is current (partial unique index in the DB).
+      // See services/attendanceVersioning.js
+      is_current: {
+        type: DataTypes.BOOLEAN,
+        allowNull: false,
+        defaultValue: true,
+      },
+
+      superseded_at: {
+        type: DataTypes.DATE,
+        allowNull: true,
+      },
+
+      superseded_by_regularization_id: {
+        type: DataTypes.INTEGER,
+        allowNull: true,
+      },
     },
     {
       tableName: "daily_attendance",
       timestamps: false,
+
+      // Normal finds, counts and includes only see the CURRENT version of a day.
+      // Use DailyAttendance.unscoped() to read history (superseded or reverted rows).
+      defaultScope: {
+        where: { is_current: true },
+      },
     }
   );
 

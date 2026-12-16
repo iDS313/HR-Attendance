@@ -44,6 +44,15 @@
  *   is_early_gone   : last OUT < expected end - EARLY_GO_THRESHOLD_MINUTES
  *                     (never set while there is an open session)
  *
+ * VERSIONED ROWS (attendance regularization)
+ *   The target tables keep one row per VERSION of a day. Exactly one row per
+ *   employee and date has is_current = TRUE, and this cron only reads and
+ *   writes current rows. HR regularization marks the old row is_current = FALSE
+ *   and inserts a new current row (is_regularized = TRUE) that the cron never
+ *   overwrites. Reverting flips the flags back.
+ *   Requires the partial unique index:
+ *     UNIQUE (emp_id, attendance_date) WHERE is_current
+ *
  * PUNCH ASSIGNMENT
  *   Every punch belongs to its own calendar date (IST).
  *   Overnight shift handling is intentionally not implemented yet.
@@ -166,7 +175,7 @@ function buildAttendanceQuery({ table, notify = false }) {
     late_arrival, is_late_arrived, early_go, is_early_gone, status_id,
     FALSE, NULL, NULL, NULL
   FROM calculated
-  ON CONFLICT (emp_id, attendance_date)
+  ON CONFLICT (emp_id, attendance_date) WHERE is_current = TRUE
   DO UPDATE SET
     punch_in = EXCLUDED.punch_in,
     punch_out = EXCLUDED.punch_out,
@@ -195,6 +204,7 @@ prior_state AS
   JOIN target_pairs tp
     ON tp.emp_id = t.emp_id
    AND tp.attendance_date = t.attendance_date
+  WHERE t.is_current = TRUE
 ),
 `
     : "";
@@ -331,7 +341,8 @@ stale_pairs AS
   WHERE NOT EXISTS
   (
     SELECT 1 FROM ${T} t
-    WHERE t.emp_id = fap.emp_id
+    WHERE t.is_current = TRUE
+      AND t.emp_id = fap.emp_id
       AND t.attendance_date = fap.attendance_date
       AND t.updated_at >= fap.created_at + INTERVAL '5 minutes'
   )
@@ -360,6 +371,7 @@ mismatch_pairs AS
     ON ps.emp_id = t.emp_id
    AND ps.attendance_date = t.attendance_date
   WHERE t.is_regularized = FALSE
+    AND t.is_current = TRUE
     AND t.attendance_date >= '${BACKFILL_START_DATE}'::DATE
     AND (
       t.punch_in IS DISTINCT FROM ps.p_in
@@ -382,7 +394,8 @@ changed_roster_pairs AS
   LEFT JOIN public.shift_master_days smd
     ON smd.smd_shift_id = sm.sm_shift_id
    AND smd.smd_day_of_week = EXTRACT(DOW FROM t.attendance_date)::INTEGER
-  WHERE COALESCE(o.or_is_active, TRUE) = TRUE
+  WHERE t.is_current = TRUE
+    AND COALESCE(o.or_is_active, TRUE) = TRUE
     AND (
       r.esr_updatedat > t.updated_at
       OR sm.sm_updatedat > t.updated_at
@@ -416,6 +429,7 @@ changed_leave_pairs AS
     ON lr.lr_pr_id = o.pr_id
    AND t.attendance_date BETWEEN lr.lr_from_date AND lr.lr_to_date
   WHERE t.is_regularized = FALSE
+    AND t.is_current = TRUE
     AND lr.lr_updated_at::timestamptz AT TIME ZONE 'Asia/Kolkata' > t.updated_at
 ),
 backfill_pairs AS
@@ -438,7 +452,8 @@ backfill_pairs AS
     AND NOT EXISTS
     (
       SELECT 1 FROM ${T} t
-      WHERE t.emp_id = TRIM(o.or_emp_id)
+      WHERE t.is_current = TRUE
+        AND t.emp_id = TRIM(o.or_emp_id)
         AND t.attendance_date = d.attendance_date
     )
 ),
@@ -675,7 +690,7 @@ day_kind AS
       OR (sr.esr_shift_id IS NULL AND sr.default_is_working_day = FALSE),
       FALSE
     ) AS is_weekly_off,
-     (li.paid_leave_request_id IS NOT NULL) AS is_paid_leave,
+    (li.paid_leave_request_id IS NOT NULL) AS is_paid_leave,
     (li.unpaid_leave_request_id IS NOT NULL) AS is_unpaid_leave,
     COALESCE(li.is_half_day_leave, FALSE) AS is_half_day_leave,
     li.half_day_part
@@ -703,7 +718,7 @@ calculated AS
       ELSE p.work_duration
     END AS total_hours,
 
-        CASE
+    CASE
       WHEN dk.is_holiday OR dk.is_weekly_off THEN INTERVAL '0'
       WHEN sr.sm_expected_hours IS NULL THEN INTERVAL '0'
       WHEN dk.is_half_day_leave THEN sr.sm_expected_hours * INTERVAL '30 minutes'
@@ -788,4 +803,5 @@ calculated AS
 ${tail};
 `;
 }
+
 module.exports = { buildAttendanceQuery, BACKFILL_START_DATE };

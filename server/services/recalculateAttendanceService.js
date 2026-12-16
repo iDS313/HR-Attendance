@@ -1,4 +1,5 @@
 const db = require("../models");
+const { supersedeAndInsert } = require("./attendanceVersioning");
 
 const STATUS_NAME = {
   PRESENT: "present",
@@ -112,24 +113,32 @@ function serializeAttendance(row) {
   return row.toJSON ? row.toJSON() : { ...row };
 }
 
+/**
+ * Loads (and locks) the CURRENT daily / weekly / monthly row of the day.
+ * The models' defaultScope ({ where: { is_current: true } }) makes findOne
+ * return the current version only, never a superseded one.
+ */
 async function getBaseAttendance(empId, attendanceDate, transaction) {
-  const [daily, weekly, monthly] = await Promise.all([
-    db.DailyAttendance.findOne({
-      where: { emp_id: empId, attendance_date: attendanceDate },
-      transaction,
-      lock: transaction.LOCK.UPDATE,
-    }),
-    db.WeeklyAttendance.findOne({
-      where: { emp_id: empId, attendance_date: attendanceDate },
-      transaction,
-      lock: transaction.LOCK.UPDATE,
-    }),
-    db.MonthlyAttendance.findOne({
-      where: { emp_id: empId, attendance_date: attendanceDate },
-      transaction,
-      lock: transaction.LOCK.UPDATE,
-    }),
-  ]);
+  // sequential on purpose: one transaction = one connection, and pg does not
+  // allow several queries in flight on the same connection (Promise.all here
+  // triggers a deprecation warning)
+  const daily = await db.DailyAttendance.findOne({
+    where: { emp_id: empId, attendance_date: attendanceDate },
+    transaction,
+    lock: transaction.LOCK.UPDATE,
+  });
+
+  const weekly = await db.WeeklyAttendance.findOne({
+    where: { emp_id: empId, attendance_date: attendanceDate },
+    transaction,
+    lock: transaction.LOCK.UPDATE,
+  });
+
+  const monthly = await db.MonthlyAttendance.findOne({
+    where: { emp_id: empId, attendance_date: attendanceDate },
+    transaction,
+    lock: transaction.LOCK.UPDATE,
+  });
 
   const base =
     serializeAttendance(daily) ||
@@ -374,6 +383,13 @@ function computeAttendance({
   };
 }
 
+/**
+ * IN-PLACE upsert. Only used by applyPunchOnRaise() below.
+ *
+ * Approving a regularization does NOT use this any more: it inserts a new
+ * version of the row instead (see recalculateAttendanceForRegularization and
+ * services/attendanceVersioning.js).
+ */
 async function upsertAttendanceRow(Model, empId, attendanceDate, values, transaction) {
   const now = new Date();
 
@@ -416,12 +432,21 @@ async function upsertAttendanceRow(Model, empId, attendanceDate, values, transac
   );
 }
 
+/**
+ * HR approved a regularization: for the daily, weekly and monthly tables the
+ * current row is marked superseded (kept as history) and a NEW current row is
+ * inserted with is_regularized = TRUE. The attendance cron never overwrites it.
+ *
+ * Reverting is done by revertVersionedRow() in attendanceVersioning.js plus
+ * deactivateRegularizationLogs() below.
+ */
 async function recalculateAttendanceForRegularization({
   transaction,
   prId,
   empId,
   attendanceDate,
   requestId,
+  hrPrId,
   items,
 }) {
   if (!empId) {
@@ -432,13 +457,24 @@ async function recalculateAttendanceForRegularization({
     throw createError("attendanceDate is required");
   }
 
+  if (!requestId) {
+    throw createError("requestId is required");
+  }
+
   const setting = await getActiveSetting(transaction);
   const dayRule = await getDayRule(attendanceDate, setting, transaction);
   const holiday = await getHoliday(attendanceDate, transaction);
   const leave = await getLeave(prId, attendanceDate, transaction);
   const statusIds = await getStatusIds(transaction);
 
-  const { base } = await getBaseAttendance(empId, attendanceDate, transaction);
+  // the CURRENT rows (locked): they are the base for the new punches and the
+  // rows that get superseded
+  const {
+    base,
+    daily: currentDaily,
+    weekly: currentWeekly,
+    monthly: currentMonthly,
+  } = await getBaseAttendance(empId, attendanceDate, transaction);
 
   const { punchIn, punchOut, onDuty } = applyItemsToPunches(items || [], base);
 
@@ -478,47 +514,53 @@ async function recalculateAttendanceForRegularization({
     statusIds,
   });
 
-  values.regularization_id = requestId;
-  values.regularized_at = new Date();
-  values.regularized_by = null;
+  const newRowValues = {
+    emp_id: empId,
+    attendance_date: attendanceDate,
+    punch_in: values.punch_in || null,
+    punch_out: values.punch_out || null,
+    total_hours: values.total_hours,
+    expected_hours: values.expected_hours,
+    late_arrival: values.late_arrival,
+    is_late_arrived: values.is_late_arrived,
+    early_go: values.early_go,
+    is_early_gone: values.is_early_gone,
+    status_id: values.status_id,
+  };
 
-  const daily = await upsertAttendanceRow(
-    db.DailyAttendance,
-    empId,
-    attendanceDate,
-    values,
-    transaction
-  );
+  const daily = await supersedeAndInsert({
+    Model: db.DailyAttendance,
+    current: currentDaily,
+    values: newRowValues,
+    requestId,
+    hrPrId,
+    transaction,
+  });
 
-  const weekly = await upsertAttendanceRow(
-    db.WeeklyAttendance,
-    empId,
-    attendanceDate,
-    values,
-    transaction
-  );
+  const weekly = await supersedeAndInsert({
+    Model: db.WeeklyAttendance,
+    current: currentWeekly,
+    values: newRowValues,
+    requestId,
+    hrPrId,
+    transaction,
+  });
 
-  const monthly = await upsertAttendanceRow(
-    db.MonthlyAttendance,
-    empId,
-    attendanceDate,
-    values,
-    transaction
-  );
-
-  await daily.update(
-    {
-      regularization_id: requestId,
-      regularized_at: new Date(),
-    },
-    { transaction }
-  );
+  const monthly = await supersedeAndInsert({
+    Model: db.MonthlyAttendance,
+    current: currentMonthly,
+    values: newRowValues,
+    requestId,
+    hrPrId,
+    transaction,
+  });
 
   await insertAttendanceLogs({
     transaction,
     empId,
     attendanceDate,
     items,
+    requestId,
   });
 
   return {
@@ -609,11 +651,13 @@ async function applyPunchOnRaise({ transaction, prId, empId, attendanceDate, ite
     monthly: monthly.toJSON ? monthly.toJSON() : monthly,
   };
 }
+
 async function insertAttendanceLogs({
   transaction,
   empId,
   attendanceDate,
   items,
+  requestId = null,
 }) {
   if (!empId || !attendanceDate || !items || !items.length) {
     return;
@@ -642,16 +686,18 @@ async function insertAttendanceLogs({
 
     logs.push({
       emp_id: empId,
+      regularization_id: requestId,
       punch_time: new Date(
         `${normalizedPunchTime.replace(" ", "T")}+05:30`
       ),
       device_ip: "ATTENDANCE_REGULARIZATION",
       device_sn: "ATTENDANCE_REGULARIZATION",
-      created_at: new Date(),
+      created_at: db.Sequelize.literal("CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata'"),
       raw_log: {
         source: "ATTENDANCE_REGULARIZATION",
         type: typeCode,
         attendance_date: attendanceDate,
+        request_id: requestId,
         regularized: true,
         punch_time: normalizedPunchTime,
       },
@@ -667,8 +713,46 @@ async function insertAttendanceLogs({
   });
 }
 
+/**
+ * Call this when a regularization is REVERTED.
+ *
+ * Approving a request inserts its PUNCH_IN / PUNCH_OUT times into
+ * attendance_logs. If they stayed active after a revert, the attendance cron
+ * would see that the restored original row no longer matches the punches,
+ * recalculate it from them, and quietly re-apply the regularization.
+ *
+ * At most one regularization per employee and date can be active at a time, so
+ * matching on employee + date is enough; this also covers requests approved
+ * before request_id was stored in raw_log.
+ */
+async function deactivateRegularizationLogs({
+  transaction,
+  empId,
+  attendanceDate,
+}) {
+  if (!empId || !attendanceDate) {
+    return;
+  }
+
+  await db.sequelize.query(
+    `UPDATE public.attendance_logs
+        SET is_active = FALSE
+      WHERE TRIM(emp_id) = :empId
+        AND device_sn = 'ATTENDANCE_REGULARIZATION'
+        AND (raw_log::jsonb ->> 'attendance_date') = :attendanceDate
+        AND COALESCE(is_active, TRUE) = TRUE`,
+    {
+      replacements: {
+        empId: String(empId).trim(),
+        attendanceDate: String(attendanceDate),
+      },
+      transaction,
+    }
+  );
+}
 
 module.exports = {
   recalculateAttendanceForRegularization,
   applyPunchOnRaise,
+  deactivateRegularizationLogs,
 };

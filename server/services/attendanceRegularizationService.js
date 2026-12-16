@@ -1,9 +1,11 @@
 const db = require("../models");
-const { Op,Sequelize } = require("sequelize");
+const { Op, Sequelize } = require("sequelize");
 const sendEmail = require("../utils/mailer");
 const {
   recalculateAttendanceForRegularization,
+  deactivateRegularizationLogs,
 } = require("../services/recalculateAttendanceService");
+const { revertVersionedRow } = require("../services/attendanceVersioning");
 
 const NOW_IST = Sequelize.literal(
   "CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata'"
@@ -56,14 +58,6 @@ function getExpectedHours(attendanceDate) {
   return WEEKDAY_EXPECTED_HOURS;
 }
 
-function serializeAttendance(row) {
-  if (!row) {
-    return null;
-  }
-
-  return row.toJSON ? row.toJSON() : { ...row };
-}
-
 function normalizePunchTime(value) {
   if (!value) {
     return null;
@@ -106,80 +100,15 @@ function normalizePunchTime(value) {
   return `${year}-${month}-${day} ${hour}:${minute}:${second}`;
 }
 
-async function findAttendanceRows(empId, attendanceDate, transaction) {
-  const [daily, weekly, monthly] = await Promise.all([
-    db.DailyAttendance.findOne({
-      where: { emp_id: String(empId), attendance_date: attendanceDate },
-      transaction,
-      lock: transaction.LOCK.UPDATE,
-    }),
-    db.WeeklyAttendance.findOne({
-      where: { emp_id: String(empId), attendance_date: attendanceDate },
-      transaction,
-      lock: transaction.LOCK.UPDATE,
-    }),
-    db.MonthlyAttendance.findOne({
-      where: { emp_id: String(empId), attendance_date: attendanceDate },
-      transaction,
-      lock: transaction.LOCK.UPDATE,
-    }),
-  ]);
-
-  return { daily, weekly, monthly };
-}
-
-async function createOrReplaceBackup(
-  arId,
-  empId,
-  attendanceDate,
-  rows,
-  hrPrId,
-  transaction
-) {
-  const snapshot = {
-    daily: serializeAttendance(rows.daily),
-    weekly: serializeAttendance(rows.weekly),
-    monthly: serializeAttendance(rows.monthly),
-  };
-
-  const existing = await db.AttendanceRegularizationBackup.findOne({
-    where: { ar_id: arId },
-    transaction,
-    lock: transaction.LOCK.UPDATE,
-  });
-
-  if (existing) {
-    await existing.update(
-      {
-        emp_id: String(empId),
-        attendance_date: attendanceDate,
-        snapshot_json: snapshot,
-        created_by: hrPrId,
-        created_at: NOW_IST,
-        restored_at: null,
-        restored_by: null,
-      },
-      { transaction }
-    );
-
-    return existing;
-  }
-
-  return db.AttendanceRegularizationBackup.create(
-    {
-      ar_id: arId,
-      emp_id: String(empId),
-      attendance_date: attendanceDate,
-      snapshot_json: snapshot,
-      created_by: hrPrId,
-      created_at: NOW_IST,
-      restored_at: null,
-      restored_by: null,
-    },
-    { transaction }
-  );
-}
-
+/**
+ * LEGACY ONLY.
+ *
+ * Regularizations approved BEFORE attendance rows were versioned updated the
+ * existing row in place and saved a JSON snapshot in
+ * AttendanceRegularizationBackup. Reverting those still restores from that
+ * snapshot. New approvals never create a backup: the superseded original row
+ * (is_current = false) is the backup, see services/attendanceVersioning.js.
+ */
 async function restoreAttendanceRow(
   Model,
   snapshot,
@@ -187,6 +116,7 @@ async function restoreAttendanceRow(
   attendanceDate,
   transaction
 ) {
+  // default scope = current row only
   const current = await Model.findOne({
     where: { emp_id: String(empId), attendance_date: attendanceDate },
     transaction,
@@ -580,18 +510,6 @@ async function sendRegularizationEmails(
 
     const hrEmails = await getHrAdminEmails();
 
-    const recipients = [
-      ...new Set(
-        [
-          employeeEmail,
-          managerEmail,
-          ...hrEmails,
-        ]
-          .filter(Boolean)
-          .map((email) => String(email).trim())
-      ),
-    ];
-
     const employeeData = {
       ...data,
       recipient_name: employeeName,
@@ -766,24 +684,24 @@ async function raiseRequest(payload) {
     });
 
     const employee = await db.Personal.findByPk(Number(prId), {
-        transaction: t,
-      });
+      transaction: t,
+    });
 
     if (!employee) {
       throw createError("Employee not found", 404);
     }
 
     const existing = await db.AttendanceRegularization.findOne({
-        where: {
-          ar_pr_id: Number(prId),
-          ar_attendance_date: normalizedDate,
-          ar_status: {
-            [Op.in]: ["PENDING_MANAGER", "PENDING_HR", "APPROVED"],
-          },
+      where: {
+        ar_pr_id: Number(prId),
+        ar_attendance_date: normalizedDate,
+        ar_status: {
+          [Op.in]: ["PENDING_MANAGER", "PENDING_HR", "APPROVED"],
         },
-        transaction: t,
-        lock: t.LOCK.UPDATE,
-      });
+      },
+      transaction: t,
+      lock: t.LOCK.UPDATE,
+    });
 
     if (existing) {
       throw createError(
@@ -794,9 +712,9 @@ async function raiseRequest(payload) {
     let managerId = null;
 
     const organization = await db.Organizations.findOne({
-        where: { pr_id: employee.pr_id },
-        transaction: t,
-      });
+      where: { pr_id: employee.pr_id },
+      transaction: t,
+    });
 
     if (organization && organization.or_reporting_to_id) {
       managerId = organization.or_reporting_to_id;
@@ -807,8 +725,7 @@ async function raiseRequest(payload) {
       { transaction: t }
     );
 
-
- const istNow = new Date(
+    const istNow = new Date(
       Date.now() + 5.5 * 60 * 60 * 1000 // UTC + 5:30
     );
     const day = String(istNow.getUTCDate()).padStart(2, "0");
@@ -817,10 +734,8 @@ async function raiseRequest(payload) {
 
     const datePrefix = `HR-${day}${month}${currentYear}-`;
 
-
-  
     const maxReIdResult = await db.sequelize.query(
-        `
+      `
         SELECT 
           COALESCE(
             MAX(CAST(RIGHT(ar_request_id, 3) AS INTEGER)),
@@ -829,36 +744,35 @@ async function raiseRequest(payload) {
         FROM attendance_regularization
         WHERE ar_request_id LIKE :datePrefix || '%'
         `,
-        {
-          replacements: { datePrefix },
-          transaction: t,
-          type: db.Sequelize.QueryTypes.SELECT,
-        }
-      );
+      {
+        replacements: { datePrefix },
+        transaction: t,
+        type: db.Sequelize.QueryTypes.SELECT,
+      }
+    );
 
     const nextRequestId = Number(
       maxReIdResult[0]?.next_request_id || 1
     );
 
-
     const ar_request_id = `${datePrefix}${String(nextRequestId).padStart(
-        3,
-        "0"
-      )}`;
+      3,
+      "0"
+    )}`;
 
     const request = await db.AttendanceRegularization.create(
-        {
-          ar_pr_id: Number(prId),
-          ar_request_id ,
-          ar_attendance_date: normalizedDate,
-          ar_reason: reason || null,
-          ar_status: "PENDING_MANAGER",
-          ar_manager_id: managerId,
-          ar_created_by: Number(prId),
-          ar_created_at: NOW_IST,
-        },
-        { transaction: t }
-      );
+      {
+        ar_pr_id: Number(prId),
+        ar_request_id,
+        ar_attendance_date: normalizedDate,
+        ar_reason: reason || null,
+        ar_status: "PENDING_MANAGER",
+        ar_manager_id: managerId,
+        ar_created_by: Number(prId),
+        ar_created_at: NOW_IST,
+      },
+      { transaction: t }
+    );
 
     for (const item of normalizedItems) {
       await db.AttendanceRegularizationItem.create(
@@ -1070,7 +984,6 @@ async function getRequestWithItems(arId) {
     ],
 
     include: [
-
       {
         model: db.Personal,
         as: "employee",
@@ -1112,7 +1025,6 @@ async function getRequestWithItems(arId) {
         ],
       },
 
-
       {
         model: db.Personal,
         as: "manager",
@@ -1145,7 +1057,6 @@ async function getRequestWithItems(arId) {
           },
         ],
       },
-
 
       {
         model: db.Personal,
@@ -1180,7 +1091,6 @@ async function getRequestWithItems(arId) {
         ],
       },
 
-
       {
         model: db.AttendanceRegularizationItem,
         as: "items",
@@ -1188,20 +1098,16 @@ async function getRequestWithItems(arId) {
         required: false,
       },
 
-
       {
         model: db.AttendanceRegularizationLog,
         as: "logs",
 
         separate: true,
 
-        order: [
-          ["action_at", "DESC"],
-        ],
+        order: [["action_at", "DESC"]],
 
         required: false,
       },
-
 
       {
         model: db.AttendanceRegularizationBackup,
@@ -1223,7 +1129,7 @@ async function cancelRequest(arId, empPrId) {
       lock: t.LOCK.UPDATE,
     });
 
- if (!request) {
+    if (!request) {
       throw createError("Regularization request not found", 404);
     }
 
@@ -1242,7 +1148,7 @@ async function cancelRequest(arId, empPrId) {
       { transaction: t }
     );
 
-   await db.AttendanceRegularizationLog.create(
+    await db.AttendanceRegularizationLog.create(
       {
         ar_id: arId,
         action_by: empPrId,
@@ -1417,7 +1323,7 @@ async function managerAction(arId, managerPrId, action, remarks) {
 
     const now = NOW_IST;
 
-   await request.update(
+    await request.update(
       {
         ar_status: normalizedAction === "APPROVED" ? "PENDING_HR" : "REJECTED",
         ar_manager_action_at: now,
@@ -1476,7 +1382,7 @@ async function getPendingForHR(options = {}) {
   if (fromDate || toDate) {
     where.ar_attendance_date = {};
 
-if (fromDate) {
+    if (fromDate) {
       where.ar_attendance_date[Op.gte] = fromDate;
     }
 
@@ -1563,7 +1469,7 @@ if (fromDate) {
         ],
         required: false,
       },
-   {
+      {
         model: db.AttendanceRegularizationItem,
         as: "items",
         required: false,
@@ -1596,7 +1502,7 @@ async function hrAction(arId, hrPrId, action, remarks) {
       lock: t.LOCK.UPDATE,
     });
 
-  if (!request) {
+    if (!request) {
       throw createError("Regularization request not found", 404);
     }
 
@@ -1606,7 +1512,7 @@ async function hrAction(arId, hrPrId, action, remarks) {
 
     const now = NOW_IST;
 
-   const items = await db.AttendanceRegularizationItem.findAll({
+    const items = await db.AttendanceRegularizationItem.findAll({
       where: { ar_id: arId },
       order: [["ari_id", "ASC"]],
       transaction: t,
@@ -1614,7 +1520,7 @@ async function hrAction(arId, hrPrId, action, remarks) {
 
     request.setDataValue("items", items);
 
-   if (normalizedAction === "REJECTED") {
+    if (normalizedAction === "REJECTED") {
       await request.update(
         {
           ar_status: "REJECTED",
@@ -1636,7 +1542,7 @@ async function hrAction(arId, hrPrId, action, remarks) {
           remarks: remarks || null,
           action_at: now,
         },
-      { transaction: t }
+        { transaction: t }
       );
 
       await t.commit();
@@ -1651,7 +1557,7 @@ async function hrAction(arId, hrPrId, action, remarks) {
         }
       );
 
-    return { ar_id: arId, status: "REJECTED" };
+      return { ar_id: arId, status: "REJECTED" };
     }
 
     const employee = await db.Personal.findByPk(Number(request.ar_pr_id), {
@@ -1659,17 +1565,17 @@ async function hrAction(arId, hrPrId, action, remarks) {
       lock: t.LOCK.UPDATE,
     });
 
-   if (!employee) {
+    if (!employee) {
       throw createError("Employee not found", 404);
     }
 
- const organization = await db.Organizations.findOne({
+    const organization = await db.Organizations.findOne({
       where: { pr_id: Number(request.ar_pr_id) },
       transaction: t,
       lock: t.LOCK.UPDATE,
     });
 
-   if (!organization) {
+    if (!organization) {
       throw createError("Employee organization record not found", 404);
     }
 
@@ -1685,20 +1591,33 @@ async function hrAction(arId, hrPrId, action, remarks) {
       request.ar_attendance_date
     );
 
-  const rows = await findAttendanceRows(empId, attendanceDate, t);
+    /*
+     * Attendance rows are versioned: instead of updating the existing row,
+     * recalculateAttendanceForRegularization() marks the current daily /
+     * weekly / monthly row as superseded and inserts a NEW current row
+     * (see services/attendanceVersioning.js). The superseded original row is
+     * the backup, so no JSON snapshot is created any more.
+     *
+     * A leftover snapshot from an earlier approval of this same request (which
+     * was reverted) must go, otherwise reverting this approval would wrongly
+     * take the legacy restore path.
+     */
+    await db.AttendanceRegularizationBackup.destroy({
+      where: { ar_id: arId },
+      transaction: t,
+    });
 
-    await createOrReplaceBackup(arId, empId, attendanceDate, rows, hrPrId, t);
-
- const attendance = await recalculateAttendanceForRegularization({
+    const attendance = await recalculateAttendanceForRegularization({
       transaction: t,
       prId: Number(request.ar_pr_id),
       empId,
       attendanceDate,
       requestId: arId,
+      hrPrId, // needed for regularized_by on the new row
       items,
     });
 
-  await request.update(
+    await request.update(
       {
         ar_status: "APPROVED",
         ar_hr_id: hrPrId,
@@ -1719,7 +1638,7 @@ async function hrAction(arId, hrPrId, action, remarks) {
         remarks: remarks || null,
         action_at: now,
       },
-     { transaction: t }
+      { transaction: t }
     );
 
     await t.commit();
@@ -1769,52 +1688,99 @@ async function cancelHrAction(arId, hrPrId, remarks) {
       throw createError("Only approved regularization requests can be reverted");
     }
 
+    const now = NOW_IST;
+
+    // A backup exists only for requests approved BEFORE attendance rows were
+    // versioned (those were updated in place).
     const backup = await db.AttendanceRegularizationBackup.findOne({
       where: { ar_id: arId },
       transaction: t,
       lock: t.LOCK.UPDATE,
     });
 
-    if (!backup) {
-      throw createError("Attendance backup not found");
+    let empId;
+    let attendanceDate;
+
+    if (backup) {
+      /* ---------- LEGACY approval: restore the in-place snapshot ---------- */
+      empId = backup.emp_id;
+      attendanceDate = normalizeAttendanceDate(backup.attendance_date);
+      const snapshot = backup.snapshot_json || {};
+
+      await restoreAttendanceRow(
+        db.DailyAttendance,
+        snapshot.daily,
+        empId,
+        attendanceDate,
+        t
+      );
+
+      await restoreAttendanceRow(
+        db.WeeklyAttendance,
+        snapshot.weekly,
+        empId,
+        attendanceDate,
+        t
+      );
+
+      await restoreAttendanceRow(
+        db.MonthlyAttendance,
+        snapshot.monthly,
+        empId,
+        attendanceDate,
+        t
+      );
+
+      await backup.update(
+        { restored_at: now, restored_by: hrPrId },
+        { transaction: t }
+      );
+    } else {
+      /* ---------- VERSIONED approval: bring the original rows back ---------- */
+      const organization = await db.Organizations.findOne({
+        where: { pr_id: Number(request.ar_pr_id) },
+        transaction: t,
+      });
+
+      empId = String(organization?.or_emp_id || "").trim();
+
+      if (!empId) {
+        throw createError(
+          "Attendance employee ID is not configured for this employee"
+        );
+      }
+
+      attendanceDate = normalizeAttendanceDate(request.ar_attendance_date);
+
+      const results = [];
+
+      for (const Model of [
+        db.DailyAttendance,
+        db.WeeklyAttendance,
+        db.MonthlyAttendance,
+      ]) {
+        results.push(
+          await revertVersionedRow(Model, empId, attendanceDate, arId, t)
+        );
+      }
+
+      if (!results.some((r) => r.regularized || r.restored)) {
+        throw createError(
+          "No regularized attendance row was found to revert for this request"
+        );
+      }
     }
 
-    const empId = backup.emp_id;
-    const attendanceDate = normalizeAttendanceDate(backup.attendance_date);
-    const snapshot = backup.snapshot_json || {};
-
-    await restoreAttendanceRow(
-      db.DailyAttendance,
-      snapshot.daily,
+    // The punches inserted into attendance_logs when this request was approved
+    // must be deactivated. Otherwise the attendance cron recalculates the
+    // restored original row from them and silently re-applies the regularization.
+    await deactivateRegularizationLogs({
+      transaction: t,
       empId,
       attendanceDate,
-      t
-    );
+    });
 
-    await restoreAttendanceRow(
-      db.WeeklyAttendance,
-      snapshot.weekly,
-      empId,
-      attendanceDate,
-      t
-    );
-
-    await restoreAttendanceRow(
-      db.MonthlyAttendance,
-      snapshot.monthly,
-      empId,
-      attendanceDate,
-      t
-    );
-
-    const now = NOW_IST;
-
-  await backup.update(
-      { restored_at: now, restored_by: hrPrId },
-      { transaction: t }
-    );
-
- await request.update(
+    await request.update(
       {
         ar_status: "PENDING_HR",
         ar_hr_id: hrPrId,
@@ -1837,7 +1803,7 @@ async function cancelHrAction(arId, hrPrId, remarks) {
           "Regularization reverted and original attendance restored",
         action_at: now,
       },
-       { transaction: t }
+      { transaction: t }
     );
 
     await t.commit();
