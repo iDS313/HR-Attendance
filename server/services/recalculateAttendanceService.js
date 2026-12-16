@@ -652,6 +652,21 @@ async function applyPunchOnRaise({ transaction, prId, empId, attendanceDate, ite
   };
 }
 
+/**
+ * Writes the PUNCH_IN / PUNCH_OUT times of an approved regularization into
+ * attendance_logs.
+ *
+ * attendance_logs has a UNIQUE index on (emp_id, punch_time), so a plain insert
+ * fails ("Validation error") in two situations:
+ *   1. the request is approved again after a revert: its earlier punch is still
+ *      there (deactivated by the revert);
+ *   2. a real device punch already exists at exactly that time.
+ *
+ * So per punch:
+ *   - our own earlier regularization punch  -> reactivate it (is_active = TRUE)
+ *   - otherwise insert it, and silently skip when a punch with the same
+ *     (emp_id, punch_time) already exists (a real punch is never touched).
+ */
 async function insertAttendanceLogs({
   transaction,
   empId,
@@ -662,8 +677,6 @@ async function insertAttendanceLogs({
   if (!empId || !attendanceDate || !items || !items.length) {
     return;
   }
-
-  const logs = [];
 
   for (const item of items) {
     const typeCode = String(
@@ -684,33 +697,44 @@ async function insertAttendanceLogs({
 
     const normalizedPunchTime = normalizeTimestampString(punchTime);
 
-    logs.push({
-      emp_id: empId,
-      regularization_id: requestId,
-      punch_time: new Date(
+    const replacements = {
+      empId: String(empId).trim(),
+      punchTime: new Date(
         `${normalizedPunchTime.replace(" ", "T")}+05:30`
-      ),
-      device_ip: "ATTENDANCE_REGULARIZATION",
-      device_sn: "ATTENDANCE_REGULARIZATION",
-      created_at: db.Sequelize.literal("CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata'"),
-      raw_log: {
+      ).toISOString(),
+      createdAt: new Date().toISOString(),
+      rawLog: JSON.stringify({
         source: "ATTENDANCE_REGULARIZATION",
         type: typeCode,
         attendance_date: attendanceDate,
         request_id: requestId,
         regularized: true,
         punch_time: normalizedPunchTime,
-      },
-    });
-  }
+      }),
+    };
 
-  if (!logs.length) {
-    return;
-  }
+    // 1) our own earlier punch (deactivated by a revert): bring it back
+    await db.sequelize.query(
+      `UPDATE public.attendance_logs
+          SET is_active = TRUE,
+              raw_log = :rawLog
+        WHERE emp_id = :empId
+          AND punch_time = :punchTime
+          AND device_sn = 'ATTENDANCE_REGULARIZATION'`,
+      { replacements, transaction }
+    );
 
-  await db.AttendanceLog.bulkCreate(logs, {
-    transaction,
-  });
+    // 2) insert it; skip if a punch at this exact time already exists
+    await db.sequelize.query(
+      `INSERT INTO public.attendance_logs
+         (emp_id, punch_time, device_ip, device_sn, created_at, raw_log)
+       VALUES
+         (:empId, :punchTime, 'ATTENDANCE_REGULARIZATION',
+          'ATTENDANCE_REGULARIZATION', :createdAt, :rawLog)
+       ON CONFLICT DO NOTHING`,
+      { replacements, transaction }
+    );
+  }
 }
 
 /**
