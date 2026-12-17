@@ -93,6 +93,8 @@ db.EmployeeShiftRoster = require("./employee_shift_roster")( sequelize,  DataTyp
 db.AbsentAttendance = require("./AbsentAttendance")(sequelize, DataTypes);
 db.ActionStatus = require("./AbsentActionStatus")(sequelize, DataTypes);
 db.HalfDayAttendance = require("./HalfDayAttendance")(sequelize, DataTypes);
+db.MissingPunchAttendance = require("./MissingPunchAttendance")(sequelize, DataTypes);
+db.LateEarlyAttendance = require("./LateEarlyAttendance")(sequelize, DataTypes);
 /* ---------- Associations ---------- */
 
 // Personal <-> Organizations
@@ -986,6 +988,54 @@ db.HalfDayAttendance.belongsTo(db.ActionStatus, {
   targetKey: "action_status_record_id",
   as: "actionStatus",
   constraints: false,
+});
+
+
+/* ---------- MISSING PUNCH ATTENDANCE ASSOCIATIONS ---------- */
+db.MissingPunchAttendance.belongsTo(db.Personal, {
+  foreignKey: "missing_punch_attendance_pr_id", targetKey: "pr_id",
+  as: "employee", constraints: false,
+});
+db.MissingPunchAttendance.belongsTo(db.Organizations, {
+  foreignKey: "missing_punch_attendance_pr_id", targetKey: "pr_id",
+  as: "organization", constraints: false,
+});
+db.MissingPunchAttendance.belongsTo(db.LeaveRequests, {
+  foreignKey: "missing_punch_attendance_leave_request_id", targetKey: "lr_leave_request_id",
+  as: "leaveRequest", constraints: false,
+});
+db.MissingPunchAttendance.belongsTo(db.AttendanceRegularization, {
+  foreignKey: "missing_punch_attendance_regularization_id", targetKey: "ar_id",
+  as: "regularization", constraints: false,
+});
+
+db.MissingPunchAttendance.belongsTo(db.ActionStatus, {
+  foreignKey: "missing_punch_attendance_action_status",
+  targetKey: "action_status_record_id",
+  as: "actionStatus",
+  constraints: false,
+});
+
+/* ---------- LATE / EARLY ATTENDANCE ASSOCIATIONS ---------- */
+db.LateEarlyAttendance.belongsTo(db.Personal, {
+  foreignKey: "late_early_attendance_pr_id", targetKey: "pr_id",
+  as: "employee", constraints: false,
+});
+db.LateEarlyAttendance.belongsTo(db.Organizations, {
+  foreignKey: "late_early_attendance_pr_id", targetKey: "pr_id",
+  as: "organization", constraints: false,
+});
+db.LateEarlyAttendance.belongsTo(db.LeaveRequests, {
+  foreignKey: "late_early_attendance_leave_request_id", targetKey: "lr_leave_request_id",
+  as: "leaveRequest", constraints: false,
+});
+db.LateEarlyAttendance.belongsTo(db.AttendanceRegularization, {
+  foreignKey: "late_early_attendance_regularization_id", targetKey: "ar_id",
+  as: "regularization", constraints: false,
+});
+db.LateEarlyAttendance.belongsTo(db.ActionStatus, {
+  foreignKey: "late_early_attendance_action_status", targetKey: "action_status_record_id",
+  as: "actionStatus", constraints: false,
 });
 
 module.exports = db;

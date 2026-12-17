@@ -62,11 +62,16 @@ const missingPunchRoutes = require("./routes/missingPunch.routes");
 const absentAttendanceRoutes = require("./routes/absentAttendanceRoutes");
 const relinkAbsent = require("./middlewares/relinkAbsent");
 const halfDayAttendanceRoutes = require("./routes/halfDayAttendanceRoutes");
+const missingPunchAttendanceRoutes = require("./routes/missingPunchAttendanceRoutes");
+const lateEarlyAttendanceRoutes = require("./routes/lateEarlyAttendanceRoutes");
+
 
 
 require("./cron/attendance.cron");
 require("./cron/absentAttendance.cron");
 require("./cron/halfDayAttendanceCron");
+require("./cron/missingPunchAttendance.cron");
+require("./cron/lateEarlyAttendance.cron");
 
 console.log("CLIENT_URL =", process.env.CLIENT_URL);
 
@@ -188,6 +193,8 @@ app.use("/api/shift-roster", shiftRosterRoutes);
 app.use("/api/attendance", missingPunchRoutes);
 app.use("/api/absent-attendance", absentAttendanceRoutes);
 app.use("/api/half-day-attendance", halfDayAttendanceRoutes);
+app.use("/api/missing-punch-attendance", missingPunchAttendanceRoutes);
+app.use("/api/late-early-attendance", lateEarlyAttendanceRoutes);
 
 app.get("/health", async (req, res) => {
   try {
