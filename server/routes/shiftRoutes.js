@@ -40,6 +40,15 @@ router.put(
   "/:shift_id/days",
   shiftController.updateShiftDays
 );
+router.put(
+  "/employee-shift/update-date",
+  shiftController.updateEmployeeShiftForDate
+);
+
+router.delete(
+  "/:shiftId/days/:dayId",
+  shiftController.deleteShiftDay
+);
 
 router.post(
   "/:shift_id/breaks",

@@ -1,9 +1,10 @@
 const db = require("../models");
-
+const { Op } = require("sequelize");
 const {
   ShiftMaster,
   ShiftMasterDays,
   ShiftMasterBreaks,
+  EmployeeShiftRoster,
   Personal,
   AttendanceStatus,
 } = db;
@@ -712,10 +713,13 @@ exports.deleteShift = async (req, res) => {
   }
 };
 
+
 exports.getShiftDays = async (req, res) => {
   try {
     const { shift_id } = req.params;
+    const { pr_id, fromDate, toDate } = req.query;
 
+    // Validate shift ID
     if (!shift_id) {
       return res.status(400).json({
         success: false,
@@ -723,36 +727,280 @@ exports.getShiftDays = async (req, res) => {
       });
     }
 
-    const pagination = getPagination(req);
-
-    const where = {
-      Smd_shift_id: shift_id,
-    };
-
-    const options = {
-      where,
-      order: [["Smd_shift_day_id", "DESC"]],
-    };
-
-    if (pagination.isPaginated) {
-      options.limit = pagination.limit;
-      options.offset = pagination.offset;
+    // Validate employee ID
+    if (!pr_id) {
+      return res.status(400).json({
+        success: false,
+        message: "Employee ID (pr_id) is required.",
+      });
     }
 
-    const result = await ShiftMasterDays.findAndCountAll(options);
+    // Validate date format
+    const isValidDate = (value) => {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+        return false;
+      }
 
-    const records = await attachAuditDetails(result.rows);
+      const date = new Date(`${value}T00:00:00.000Z`);
+
+      return (
+        !Number.isNaN(date.getTime()) &&
+        date.toISOString().slice(0, 10) === value
+      );
+    };
+
+    if (
+      (fromDate && !isValidDate(fromDate)) ||
+      (toDate && !isValidDate(toDate))
+    ) {
+      return res.status(400).json({
+        success: false,
+        message: "Date format must be YYYY-MM-DD.",
+      });
+    }
+
+    if (fromDate && toDate && fromDate > toDate) {
+      return res.status(400).json({
+        success: false,
+        message: "fromDate cannot be greater than toDate.",
+      });
+    }
+
+    // Get shift details
+    const shift = await ShiftMaster.findByPk(shift_id);
+
+    if (!shift) {
+      return res.status(404).json({
+        success: false,
+        message: "Shift not found.",
+      });
+    }
+
+    // Get employee's active shift assignments
+    const assignments = await EmployeeShiftRoster.findAll({
+      where: {
+        Esr_pr_id: pr_id,
+        Esr_shift_id: shift_id,
+        Esr_IsActive: true,
+      },
+      order: [["Esr_from_date", "ASC"]],
+    });
+
+    if (!assignments.length) {
+      return res.status(200).json({
+        success: true,
+        message: "No active shift assignment found for this employee.",
+        records: [],
+        totalRecords: 0,
+        page: 1,
+        perPage: 0,
+        totalPages: 1,
+      });
+    }
+
+    // Get configured shift weekdays
+    const shiftDays = await ShiftMasterDays.findAll({
+      where: {
+        Smd_shift_id: shift_id,
+        Smd_IsActive: true,
+      },
+      order: [["Smd_shift_day_id", "ASC"]],
+    });
+
+    const configuredDays = await attachAuditDetails(shiftDays);
+
+    // Monday = 1, Tuesday = 2 ... Sunday = 7
+    const weekdayMap = {
+      1: "Monday",
+      2: "Tuesday",
+      3: "Wednesday",
+      4: "Thursday",
+      5: "Friday",
+      6: "Saturday",
+      7: "Sunday",
+    };
+
+    // Group configured shift days
+    const dayMap = new Map();
+
+    configuredDays.forEach((day) => {
+      const dayNumber = Number(day.Smd_day_of_week);
+
+      if (dayNumber < 1 || dayNumber > 7) {
+        return;
+      }
+
+      if (!dayMap.has(dayNumber)) {
+        dayMap.set(dayNumber, []);
+      }
+
+      dayMap.get(dayNumber).push(day);
+    });
+
+    // Format date as dd-mm-yyyy
+    const formatDate = (date) => {
+      const day = String(date.getUTCDate()).padStart(2, "0");
+      const month = String(date.getUTCMonth() + 1).padStart(2, "0");
+      const year = date.getUTCFullYear();
+
+      return `${day}-${month}-${year}`;
+    };
+
+    // Convert database date into UTC date
+    const toUTCDate = (value) => {
+      const dateString = String(value).slice(0, 10);
+
+      return new Date(`${dateString}T00:00:00.000Z`);
+    };
+
+    const records = [];
+
+    // Generate dates based on employee assignment period
+    assignments.forEach((assignment) => {
+      const roster = assignment.toJSON();
+
+      let startDate = toUTCDate(roster.Esr_from_date);
+      let endDate = toUTCDate(roster.Esr_to_date);
+
+      // Apply optional fromDate filter
+      if (fromDate) {
+        const filterStart = toUTCDate(fromDate);
+
+        if (filterStart > startDate) {
+          startDate = filterStart;
+        }
+      }
+
+      // Apply optional toDate filter
+      if (toDate) {
+        const filterEnd = toUTCDate(toDate);
+
+        if (filterEnd < endDate) {
+          endDate = filterEnd;
+        }
+      }
+
+      // Validate assignment date range
+      if (
+        Number.isNaN(startDate.getTime()) ||
+        Number.isNaN(endDate.getTime()) ||
+        startDate > endDate
+      ) {
+        return;
+      }
+
+      // Check whether this assignment covers only one date
+      const isSingleDateAssignment =
+        String(roster.Esr_from_date).slice(0, 10) ===
+        String(roster.Esr_to_date).slice(0, 10);
+
+      const currentDate = new Date(startDate);
+
+      while (currentDate <= endDate) {
+        const jsDay = currentDate.getUTCDay();
+
+        // Convert Sunday=0 to Sunday=7
+        // Monday=1 ... Sunday=7
+        const dayNumber = jsDay === 0 ? 7 : jsDay;
+
+        const matchingDays = dayMap.get(dayNumber) || [];
+
+        /*
+         * IMPORTANT:
+         * If the assignment is for a single date,
+         * include that date even if its weekday
+         * is not configured in ShiftMasterDays.
+         */
+        const daysToReturn =
+          matchingDays.length > 0
+            ? matchingDays
+            : isSingleDateAssignment
+              ? [null]
+              : [];
+
+        daysToReturn.forEach((day) => {
+          const formattedDate = formatDate(currentDate);
+
+          // Actual calendar day name
+          const actualDayName = weekdayMap[dayNumber];
+
+          // Week number within the month
+          const weekNumber = Math.ceil(
+            currentDate.getUTCDate() / 7
+          );
+
+          records.push({
+            ...(day
+              ? day.toJSON
+                ? day.toJSON()
+                : day
+              : {}),
+
+            // Generated date and day name
+            date: formattedDate,
+            dayName: actualDayName,
+
+            // Employee assignment details
+            Esr_pr_id: roster.Esr_pr_id,
+            Esr_from_date: roster.Esr_from_date,
+            Esr_to_date: roster.Esr_to_date,
+
+            // Shift details
+            Sm_shift_id: shift.Sm_shift_id,
+            Sm_shift_code: shift.Sm_shift_code,
+            Sm_shift_name: shift.Sm_shift_name,
+            Sm_start_time: shift.Sm_start_time,
+            Sm_end_time: shift.Sm_end_time,
+
+            week: `${weekNumber} Week`,
+          });
+        });
+
+        // Move to next date
+        currentDate.setUTCDate(
+          currentDate.getUTCDate() + 1
+        );
+      }
+    });
+
+    // Sort records by actual date
+    records.sort((a, b) => {
+      const dateA = a.date.split("-").reverse().join("-");
+      const dateB = b.date.split("-").reverse().join("-");
+
+      return dateA.localeCompare(dateB);
+    });
+
+    // Pagination
+    const pagination = getPagination(req);
+
+    const totalRecords = records.length;
+
+    const paginatedRecords = pagination.isPaginated
+      ? records.slice(
+          pagination.offset,
+          pagination.offset + pagination.limit
+        )
+      : records;
 
     return res.status(200).json({
       success: true,
-      ...buildPaginationResponse(records, result.count, pagination),
+      message: "Assigned shift days fetched successfully.",
+      records: paginatedRecords,
+      totalRecords,
+      page: pagination.page,
+      perPage: pagination.perPage,
+      totalPages: pagination.isPaginated
+        ? Math.ceil(totalRecords / pagination.perPage)
+        : 1,
     });
+
   } catch (error) {
     console.error("getShiftDays error:", error);
 
     return res.status(500).json({
       success: false,
-      message: "Failed to fetch shift days.",
+      message: "Failed to fetch assigned shift days.",
       error: error.message,
     });
   }
@@ -846,6 +1094,343 @@ exports.updateShiftDays = async (req, res) => {
     });
   }
 };
+
+exports.deleteShiftDay = async (req, res) => {
+  try {
+    console.log("DELETE URL:", req.originalUrl);
+    console.log("DELETE PARAMS:", req.params);
+
+    const userId = getUserId(req);
+
+    // Support both parameter naming conventions
+    const shift_id = req.params.shift_id || req.params.shiftId;
+    const dayId = req.params.dayId;
+
+    if (!shift_id || !dayId) {
+      return res.status(400).json({
+        success: false,
+        message: "Shift ID and Shift Day ID are required.",
+        receivedParams: req.params,
+      });
+    }
+
+    const shift = await ShiftMaster.findByPk(shift_id);
+
+    if (!shift) {
+      return res.status(404).json({
+        success: false,
+        message: "Shift not found.",
+      });
+    }
+
+    const shiftDay = await ShiftMasterDays.findOne({
+      where: {
+        Smd_shift_day_id: dayId,
+        Smd_shift_id: shift_id,
+      },
+    });
+
+    if (!shiftDay) {
+      return res.status(404).json({
+        success: false,
+        message: "Shift day record not found.",
+      });
+    }
+
+    if (!shiftDay.Smd_IsActive) {
+      return res.status(400).json({
+        success: false,
+        message: "Shift day is already inactive.",
+      });
+    }
+
+    await shiftDay.update({
+      Smd_IsActive: false,
+      Smd_UpdatedBy: userId,
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: "Shift day deleted successfully.",
+      data: {
+        Smd_shift_day_id: shiftDay.Smd_shift_day_id,
+        Smd_shift_id: shiftDay.Smd_shift_id,
+        Smd_IsActive: false,
+      },
+    });
+  } catch (error) {
+    console.error("deleteShiftDay error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to delete shift day.",
+      error: error.message,
+    });
+  }
+};
+
+exports.updateEmployeeShiftForDate = async (req, res) => {
+  let transaction;
+
+  try {
+    const userId = getUserId(req);
+    const { pr_id, date, shift_id } = req.body;
+
+    // 1. Validate employee ID
+    if (!pr_id) {
+      return res.status(400).json({
+        success: false,
+        message: "Employee ID (pr_id) is required.",
+      });
+    }
+
+    // 2. Validate shift ID
+    if (!shift_id) {
+      return res.status(400).json({
+        success: false,
+        message: "Shift ID is required.",
+      });
+    }
+
+    // 3. Validate date
+    if (!date) {
+      return res.status(400).json({
+        success: false,
+        message: "Date is required.",
+      });
+    }
+
+    // 4. Validate date format (YYYY-MM-DD)
+    const isValidDate = (value) => {
+      if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
+        return false;
+      }
+
+      const parsedDate = new Date(`${value}T00:00:00.000Z`);
+
+      return (
+        !Number.isNaN(parsedDate.getTime()) &&
+        parsedDate.toISOString().slice(0, 10) === value
+      );
+    };
+
+    if (!isValidDate(date)) {
+      return res.status(400).json({
+        success: false,
+        message: "Date format must be YYYY-MM-DD.",
+      });
+    }
+
+    // 5. Check whether selected shift exists
+    const shift = await ShiftMaster.findByPk(shift_id);
+
+    if (!shift) {
+      return res.status(404).json({
+        success: false,
+        message: "Shift not found.",
+      });
+    }
+
+    // 6. Start transaction
+    transaction = await ShiftMaster.sequelize.transaction();
+
+    // 7. Find active employee assignment covering selected date
+    const assignments = await EmployeeShiftRoster.findAll({
+      where: {
+        Esr_pr_id: pr_id,
+        Esr_IsActive: true,
+        Esr_from_date: {
+          [Op.lte]: date,
+        },
+        Esr_to_date: {
+          [Op.gte]: date,
+        },
+      },
+      order: [["Esr_from_date", "ASC"]],
+      transaction,
+      lock: transaction.LOCK.UPDATE,
+    });
+
+    // 8. Check assignment availability
+    if (!assignments.length) {
+      await transaction.rollback();
+
+      return res.status(404).json({
+        success: false,
+        message:
+          "No active shift assignment found for this employee on this date.",
+      });
+    }
+
+    if (assignments.length > 1) {
+      await transaction.rollback();
+
+      return res.status(409).json({
+        success: false,
+        message:
+          "Multiple active shift assignments found for this date.",
+      });
+    }
+
+    const assignment = assignments[0];
+
+    // 9. Get original assignment details
+    const originalFrom = String(assignment.Esr_from_date).slice(0, 10);
+    const originalTo = String(assignment.Esr_to_date).slice(0, 10);
+
+    // FIX: Correct variable name
+    const originalShiftId = assignment.Esr_shift_id;
+
+    // 10. Check whether the selected shift is already assigned
+    if (Number(originalShiftId) === Number(shift_id)) {
+      await transaction.rollback();
+
+      return res.status(200).json({
+        success: true,
+        message: "Selected shift is already assigned for this date.",
+      });
+    }
+
+    // 11. Date helper
+    const addDays = (value, days) => {
+      const d = new Date(`${value}T00:00:00.000Z`);
+      d.setUTCDate(d.getUTCDate() + days);
+
+      return d.toISOString().slice(0, 10);
+    };
+
+    const previousDate = addDays(date, -1);
+    const nextDate = addDays(date, 1);
+
+    // 12. Create new employee shift assignment
+    const createAssignment = async (fromDate, toDate, newShiftId) => {
+      return EmployeeShiftRoster.create(
+        {
+          Esr_pr_id: pr_id,
+          Esr_shift_id: newShiftId,
+          Esr_from_date: fromDate,
+          Esr_to_date: toDate,
+          Esr_IsActive: true,
+          Esr_CreatedBy: userId,
+        },
+        { transaction }
+      );
+    };
+
+    // 13. Determine whether selected date is in the middle,
+    // first date, last date, or the only date.
+    const hasPrevious = originalFrom < date;
+    const hasNext = originalTo > date;
+
+    // CASE 1: Selected date is in the middle
+    if (hasPrevious && hasNext) {
+      // Original shift before selected date
+      await assignment.update(
+        {
+          Esr_to_date: previousDate,
+          Esr_UpdatedBy: userId,
+        },
+        { transaction }
+      );
+
+      // Original shift after selected date
+      await createAssignment(
+        nextDate,
+        originalTo,
+        originalShiftId
+      );
+
+      // New shift only on selected date
+      await createAssignment(
+        date,
+        date,
+        shift_id
+      );
+    }
+
+    // CASE 2: Selected date is the last date
+    else if (hasPrevious) {
+      await assignment.update(
+        {
+          Esr_to_date: previousDate,
+          Esr_UpdatedBy: userId,
+        },
+        { transaction }
+      );
+
+      await createAssignment(
+        date,
+        date,
+        shift_id
+      );
+    }
+
+    // CASE 3: Selected date is the first date
+    else if (hasNext) {
+      await assignment.update(
+        {
+          Esr_from_date: nextDate,
+          Esr_UpdatedBy: userId,
+        },
+        { transaction }
+      );
+
+      await createAssignment(
+        date,
+        date,
+        shift_id
+      );
+    }
+
+    // CASE 4: Assignment contains only selected date
+    else {
+      await assignment.update(
+        {
+          Esr_shift_id: shift_id,
+          Esr_UpdatedBy: userId,
+        },
+        { transaction }
+      );
+    }
+
+    // 14. Commit transaction
+    await transaction.commit();
+
+    // 15. Fetch updated employee assignments
+    const updatedAssignments = await EmployeeShiftRoster.findAll({
+      where: {
+        Esr_pr_id: pr_id,
+        Esr_IsActive: true,
+      },
+      order: [["Esr_from_date", "ASC"]],
+    });
+
+    // 16. Attach audit details
+    const records = await attachAuditDetails(updatedAssignments);
+
+    // 17. Success response
+    return res.status(200).json({
+      success: true,
+      message: "Employee shift updated successfully.",
+      records,
+      totalRecords: records.length,
+    });
+  } catch (error) {
+    // Rollback if transaction is still active
+    if (transaction && !transaction.finished) {
+      await transaction.rollback();
+    }
+
+    console.error("updateEmployeeShiftForDate error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to update employee shift.",
+      error: error.message,
+    });
+  }
+};
+
 
 exports.createBreak = async (req, res) => {
   try {

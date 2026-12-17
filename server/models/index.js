@@ -90,6 +90,14 @@ db.ShiftMaster = require("./shift_master")(sequelize, DataTypes);
 db.ShiftMasterDays = require("./shift_master_days")(sequelize, DataTypes);
 db.ShiftMasterBreaks = require("./shift_master_breaks")(sequelize, DataTypes);
 db.EmployeeShiftRoster = require("./employee_shift_roster")( sequelize,  DataTypes);
+db.EmployeeShiftRosterWeek = require("./employeeShiftRosterWeek")(
+  sequelize,
+  DataTypes
+);
+db.EmployeeShiftRosterDays = require("./employeeShiftRosterDays")(
+  sequelize,
+  DataTypes
+);
 /* ---------- Associations ---------- */
 
 // Personal <-> Organizations
