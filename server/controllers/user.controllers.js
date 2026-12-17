@@ -609,7 +609,7 @@ const getAllEmployeesPaginated = async (req, res) => {
         });
       }
 
-      rosters.forEach((r) => {
+  rosters.forEach((r) => {
         const from = toDateStr(r.Esr_from_date);
         const to = toDateStr(r.Esr_to_date);
 
@@ -619,6 +619,7 @@ const getAllEmployeesPaginated = async (req, res) => {
           currentRosterByPr[r.Esr_pr_id] = r;
         }
       });
+    
     }
 
     // ============================================================
@@ -696,6 +697,7 @@ const getAllEmployeesPaginated = async (req, res) => {
               roster_id: roster.Esr_roster_id,
               shift_id: roster.Esr_shift_id,
               shift_name: shift ? shift.Sm_shift_name : null,
+              expected_hrs: shift ? shift. Sm_expected_hours : null,
               assignment_type: roster.Esr_assignment_type,
               from_date: toDateStr(roster.Esr_from_date),
               to_date: toDateStr(roster.Esr_to_date),

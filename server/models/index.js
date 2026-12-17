@@ -2,6 +2,7 @@ require("./pgTypeParsers");
 
 const { DataTypes } = require("sequelize");
 const { sequelize, connectDB } = require("../db/SequelizeDB");
+const personal = require("./personal");
 
 const db = {};
 
@@ -24,6 +25,7 @@ db.Login = require("./login")(sequelize, DataTypes);
 db.UserImage = require("./userImage")(sequelize, DataTypes);
 db.Address = require("./address")(sequelize, DataTypes);
 db.BankAccount = require("./bankAccount")(sequelize, DataTypes);
+db.EmpTaxDetails = require("./EmpTaxDetails")(sequelize, DataTypes);
 db.Contact = require("./contact")(sequelize, DataTypes);
 db.DepartmentMaster = require("./departmentMaster")(sequelize, DataTypes);
 db.DesignationMaster = require("./designationMaster")(sequelize, DataTypes);
@@ -95,6 +97,14 @@ db.ActionStatus = require("./AbsentActionStatus")(sequelize, DataTypes);
 db.HalfDayAttendance = require("./HalfDayAttendance")(sequelize, DataTypes);
 db.MissingPunchAttendance = require("./MissingPunchAttendance")(sequelize, DataTypes);
 db.LateEarlyAttendance = require("./LateEarlyAttendance")(sequelize, DataTypes);
+db.EmployeeShiftRosterWeek = require("./employeeShiftRosterWeek")(
+  sequelize,
+  DataTypes
+);
+db.EmployeeShiftRosterDays = require("./employeeShiftRosterDays")(
+  sequelize,
+  DataTypes
+);
 /* ---------- Associations ---------- */
 
 // Personal <-> Organizations
@@ -373,6 +383,17 @@ db.Nominee.belongsTo(db.Personal, {
   as: "personal",
 });
 
+
+/* ---------- new  Payroll models ---------- */
+db.PayrollComponentType = require("./payrollComponentType.model")(sequelize, DataTypes);
+db.PayrollComponentMaster = require("./payrollComponentMaster")(sequelize, DataTypes);
+db.PayrollStatus = require("./payrollStatus")(sequelize, DataTypes);
+db.EmployeeSalaryConfiguration = require("./employeeSalaryConfiguration")(sequelize, DataTypes);
+db.EmployeeSalaryComponent = require("./employeeSalaryComponent")(sequelize, DataTypes);
+db.MonthlyPayroll = require("./monthlyPayroll")(sequelize, DataTypes);
+db.MonthlyPayrollDetail = require("./monthlyPayrollDetail")(sequelize, DataTypes);
+db.EmployeeSalaryAdjustment = require("./employeeSalaryAdjustment")(sequelize, DataTypes);
+
 /* ---------- Organizations -> Master Data ---------- */
 
 db.Organizations.belongsTo(db.VendorMaster, {
@@ -454,6 +475,19 @@ db.AttendanceRegularization.hasMany(db.MonthlyAttendance, {
   constraints: false,
 });
 
+/* ---------- Personal <-> Employee Tax Details ---------- */
+
+db.Personal.hasOne(db.EmpTaxDetails, {
+  foreignKey: "pr_id",
+  sourceKey: "pr_id",
+  as: "taxDetails",
+});
+
+db.EmpTaxDetails.belongsTo(db.Personal, {
+  foreignKey: "pr_id",
+  targetKey: "pr_id",
+  as: "personal",
+});
 
 db.AttendanceStatus.hasMany(db.DailyAttendance, {foreignKey: "status_id", as: "attendanceRecords",});
 // Holidays
@@ -1037,5 +1071,114 @@ db.LateEarlyAttendance.belongsTo(db.ActionStatus, {
   foreignKey: "late_early_attendance_action_status", targetKey: "action_status_record_id",
   as: "actionStatus", constraints: false,
 });
+
+
+
+/* ---------- Payroll associations ---------- */
+// Payroll Step 2: Component Master <-> Component Type
+db.PayrollComponentMaster.belongsTo(db.PayrollComponentType, {
+  foreignKey: "pcm_pct_id",
+  targetKey: "pct_id",
+  as: "componentType",
+});
+
+db.PayrollComponentType.hasMany(db.PayrollComponentMaster, {
+  foreignKey: "pcm_pct_id",
+  sourceKey: "pct_id",
+  as: "components",
+});
+
+// Payroll Step 4: Salary Configuration <-> Personal
+db.EmployeeSalaryConfiguration.belongsTo(db.Personal, {
+  foreignKey: "esc_pr_id",
+  targetKey: "pr_id",
+  as: "employee",
+});
+
+db.Personal.hasMany(db.EmployeeSalaryConfiguration, {
+  foreignKey: "esc_pr_id",
+  sourceKey: "pr_id",
+  as: "salaryConfigurations",
+});
+
+db.EmployeeSalaryComponent.belongsTo(
+  db.PayrollComponentMaster,
+  {
+    foreignKey: "escd_pcm_id",
+    targetKey: "pcm_id",
+    as: "payrollComponent",
+  }
+);
+db.EmployeeSalaryAdjustment.belongsTo(db.PayrollComponentType, {
+  foreignKey: "esa_pct_id",
+  targetKey: "pct_id",
+  as: "componentType",
+});
+
+db.EmployeeSalaryAdjustment.belongsTo(db.MonthlyPayroll, {
+  foreignKey: "esa_mp_id",
+  targetKey: "mp_id",
+  as: "payroll",
+  constraints: false,
+});
+
+// Payroll Step 6: Salary Adjustment <-> Personal
+db.EmployeeSalaryAdjustment.belongsTo(db.Personal, {
+  foreignKey: "esa_pr_id",
+  targetKey: "pr_id",
+  as: "employee",
+});
+
+db.Personal.hasMany(db.EmployeeSalaryAdjustment, {
+  foreignKey: "esa_pr_id",
+  sourceKey: "pr_id",
+  as: "salaryAdjustments",
+});
+
+db.MonthlyPayroll.belongsTo(db.Personal, {
+  foreignKey: "mp_pr_id",
+  targetKey: "pr_id",
+  as: "employee",
+});
+
+db.Personal.hasMany(db.MonthlyPayroll, {
+  foreignKey: "mp_pr_id",
+  sourceKey: "pr_id",
+  as: "monthlyPayrolls",
+});
+
+db.MonthlyPayroll.belongsTo(db.EmployeeSalaryConfiguration, {
+  foreignKey: "mp_esc_id",
+  targetKey: "esc_id",
+  as: "salaryConfiguration",
+  constraints: false,
+});
+
+db.MonthlyPayroll.belongsTo(db.PayrollStatus, {
+  foreignKey: "mp_ps_status",
+  targetKey: "ps_id",
+  as: "status",
+});
+
+db.MonthlyPayroll.hasMany(db.MonthlyPayrollDetail, {
+  foreignKey: "mpd_mp_id",
+  sourceKey: "mp_id",
+  as: "details",
+});
+
+db.MonthlyPayrollDetail.belongsTo(db.MonthlyPayroll, {
+  foreignKey: "mpd_mp_id",
+  targetKey: "mp_id",
+  as: "payroll",
+});
+
+db.MonthlyPayrollDetail.belongsTo(db.EmployeeSalaryAdjustment, {
+  foreignKey: "mpd_esa_id",
+  targetKey: "esa_id",
+  as: "adjustment",
+  constraints: false,
+});
+
+
 
 module.exports = db;

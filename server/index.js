@@ -1,3 +1,4 @@
+
 const path = require("path");
 require("dotenv").config({ path: path.resolve(process.cwd(), ".env") });
 
@@ -11,60 +12,90 @@ const { Client } = require("pg");
 const { connectDB, sequelize } = require("./db/SequelizeDB");
 const db = require("./models");
 
-const userRoutes             = require("./routes/user.routes");
-const employRoutes           = require("./routes/employ.routes");
-const profileRoutes          = require("./routes/profile.routes");
-const attendanceRoutes       = require("./routes/attendance.routes");
-const shiftRoutes            = require("./routes/shifts.routes");
-const reportingRoutes        = require("./routes/reporting.routes");
-const leavesRoutes           = require("./routes/leave.routes");
-const settingsRoutes         = require("./routes/settings.routes");
-const departmentRoutes       = require("./routes/departmentRoutes");
-const designationRoutes      = require("./routes/designationRoutes");
-const employeeTypeRoutes     = require("./routes/employeeTypeRoutes");
-const contactTypeRoutes      = require("./routes/contactTypeRoutes");
-const nationalityRoutes      = require("./routes/nationalityRoutes");
-const genderRoutes           = require("./routes/genderRoutes");
-const maritalStatusRoutes    = require("./routes/maritalStatusRoutes");
-const documentTypeRoutes     = require("./routes/documentTypeRoutes");
-const countryRoutes          = require("./routes/countryRoutes");
-const bloodGroupRoutes       = require("./routes/bloodGroupRoutes");
-const stateRoutes            = require("./routes/stateRoutes");
-const cityRoutes             = require("./routes/cityRoutes");
-const branchRoutes           = require("./routes/branchRoutes");
-//const branchLocationRoutes   = require("./routes/branchLocationRoutes");
-const vendorTypeRoutes       = require("./routes/vendorMasterRoutes");
-const cronRoutes             = require("./routes/cron.routes");
-const vendorDetailsRoutes    = require("./routes/vendorDetailsRoutes");
-const dashboardRoutes        = require("./routes/DashboardRoutes");
-const holidayTypeRoutes      = require("./routes/holidayTypeRoutes");
-const degreeRoutes           = require("./routes/degreeRoutes");
-const cronJobsRoutes         = require("./routes/cronJobs.routes");
-const bankAccountTypeRoutes  = require("./routes/bankAccountTypeRoutes");
-const holidayRoutes          = require("./routes/holidayRoutes");
-const mobilePunchLogRoutes   = require("./routes/activityLogRoutes");
-const punchTypeRoutes        = require("./routes/punchTypeRoutes");
-const companyRoutes          = require("./routes/CompanyRoutes");
-const leaveTypeRoutes        = require("./routes/leaveTypeRoutes");
-const leaveStatusRoutes      = require("./routes/LeaveStatusRoutes");
-const leaveProcessRoutes     = require("./routes/leaveProcessRoutes");
-const leaveQuotaRoutes       = require("./routes/LeaveQuotaRoutes");
-const salarySlipRoutes       = require("./routes/salarySlip.routes");
+// ==========================================
+// VERIFY SHIFT ROSTER MODELS
+// ==========================================
+
+const requiredShiftModels = [
+  "EmployeeShiftRoster",
+  "EmployeeShiftRosterWeek",
+  "EmployeeShiftRosterDays",
+  "ShiftMaster",
+  "Personal",
+];
+
+requiredShiftModels.forEach((modelName) => {
+  if (!db[modelName]) {
+    console.error(`❌ Missing Sequelize model: ${modelName}`);
+  } else {
+    console.log(`✅ Sequelize model registered: ${modelName}`);
+  }
+});
+
+// ==========================================
+// ROUTES
+// ==========================================
+
+const userRoutes = require("./routes/user.routes");
+const employRoutes = require("./routes/employ.routes");
+const profileRoutes = require("./routes/profile.routes");
+const attendanceRoutes = require("./routes/attendance.routes");
+const shiftRoutes = require("./routes/shifts.routes");
+const reportingRoutes = require("./routes/reporting.routes");
+const leavesRoutes = require("./routes/leave.routes");
+const settingsRoutes = require("./routes/settings.routes");
+const departmentRoutes = require("./routes/departmentRoutes");
+const designationRoutes = require("./routes/designationRoutes");
+const employeeTypeRoutes = require("./routes/employeeTypeRoutes");
+const contactTypeRoutes = require("./routes/contactTypeRoutes");
+const nationalityRoutes = require("./routes/nationalityRoutes");
+const genderRoutes = require("./routes/genderRoutes");
+const maritalStatusRoutes = require("./routes/maritalStatusRoutes");
+const documentTypeRoutes = require("./routes/documentTypeRoutes");
+const countryRoutes = require("./routes/countryRoutes");
+const bloodGroupRoutes = require("./routes/bloodGroupRoutes");
+const stateRoutes = require("./routes/stateRoutes");
+const cityRoutes = require("./routes/cityRoutes");
+const branchRoutes = require("./routes/branchRoutes");
+const vendorTypeRoutes = require("./routes/vendorMasterRoutes");
+const cronRoutes = require("./routes/cron.routes");
+const vendorDetailsRoutes = require("./routes/vendorDetailsRoutes");
+const dashboardRoutes = require("./routes/DashboardRoutes");
+const holidayTypeRoutes = require("./routes/holidayTypeRoutes");
+const degreeRoutes = require("./routes/degreeRoutes");
+const cronJobsRoutes = require("./routes/cronJobs.routes");
+const bankAccountTypeRoutes = require("./routes/bankAccountTypeRoutes");
+const holidayRoutes = require("./routes/holidayRoutes");
+const mobilePunchLogRoutes = require("./routes/activityLogRoutes");
+const punchTypeRoutes = require("./routes/punchTypeRoutes");
+const companyRoutes = require("./routes/CompanyRoutes");
+const leaveTypeRoutes = require("./routes/leaveTypeRoutes");
+const leaveStatusRoutes = require("./routes/LeaveStatusRoutes");
+const leaveProcessRoutes = require("./routes/leaveProcessRoutes");
+const leaveQuotaRoutes = require("./routes/LeaveQuotaRoutes");
+const salarySlipRoutes = require("./routes/salarySlip.routes");
 const bulkEmployeeUploadRoutes = require("./routes/bulkEmployeeUpload.routes");
-const hrSupportRoutes        = require("./routes/hrSupport.routes");
+const hrSupportRoutes = require("./routes/hrSupport.routes");
 const hrSupportRequestTypeRoutes = require("./routes/hrSupportRequestTypeRoutes");
-const attendanceStatus = require("./routes/attendanceStatus.routes")
+const attendanceStatus = require("./routes/attendanceStatus.routes");
 const employeeDetailsRoutes = require("./routes/employee.routes");
 const attendanceRegularizationRoutes = require("./routes/attendanceRegularizationRoutes");
-const empshiftRoutes =  require("./routes/shiftRoutes");
-const shiftRosterRoutes =  require("./routes/shiftRosterRoutes");
+const empshiftRoutes = require("./routes/shiftRoutes");
+const shiftRosterRoutes = require("./routes/shiftRosterRoutes");
 const missingPunchRoutes = require("./routes/missingPunch.routes");
 const absentAttendanceRoutes = require("./routes/absentAttendanceRoutes");
 const relinkAbsent = require("./middlewares/relinkAbsent");
 const halfDayAttendanceRoutes = require("./routes/halfDayAttendanceRoutes");
 const missingPunchAttendanceRoutes = require("./routes/missingPunchAttendanceRoutes");
-const lateEarlyAttendanceRoutes = require("./routes/lateEarlyAttendanceRoutes");
-
+const lateEarlyAttendanceRoutes = require("./routes/lateEarlyAttendanceRoutes");const empTaxDetailsRoutes = require("./routes/empTaxDetails.routes");
+const payrollComponentTypeRoutes = require("./routes/payrollComponentType.routes");
+const payrollComponentMasterRoutes = require("./routes/payrollComponentMaster.routes");
+const payrollStatusRoutes = require("./routes/payrollStatus.routes");
+const employeeSalaryConfigurationRoutes = require("./routes/employeeSalaryConfiguration.routes");
+const monthlyPayrollRoutes = require("./routes/monthlyPayroll.routes");
+const monthlyPayrollController = require("./controllers/monthlyPayroll.controller");
+const employeeSalaryAdjustmentRoutes = require("./routes/employeeSalaryAdjustment.routes");
+const employeeMonthlyPayrollRoutes = require("./routes/employeeMonthlyPayroll.routes");
 
 
 require("./cron/attendance.cron");
@@ -73,12 +104,20 @@ require("./cron/halfDayAttendanceCron");
 require("./cron/missingPunchAttendance.cron");
 require("./cron/lateEarlyAttendance.cron");
 
+// ==========================================
+// APP CONFIGURATION
+// ==========================================
+
 console.log("CLIENT_URL =", process.env.CLIENT_URL);
 
 const app = express();
 const PORT = process.env.PORT || 5500;
 
 const server = http.createServer(app);
+
+// ==========================================
+// SOCKET.IO
+// ==========================================
 
 const io = new Server(server, {
   cors: {
@@ -105,6 +144,10 @@ io.on("connection", (socket) => {
   });
 });
 
+// ==========================================
+// GLOBAL MIDDLEWARE
+// ==========================================
+
 app.use((req, res, next) => {
   req.io = io;
   req.userSockets = userSockets;
@@ -125,7 +168,14 @@ app.use(
   })
 );
 
-app.use("/IHRDocument", express.static(path.join(__dirname, "IHRDocument")));
+app.use(
+  "/IHRDocument",
+  express.static(path.join(__dirname, "IHRDocument"))
+);
+
+// ==========================================
+// API ROUTES
+// ==========================================
 
 app.use("/api/auth", userRoutes);
 
@@ -149,7 +199,6 @@ app.use("/api/states", stateRoutes);
 app.use("/api/cities", cityRoutes);
 app.use("/api/blood-groups", bloodGroupRoutes);
 app.use("/api/branches", branchRoutes);
-//app.use("/api/branch-locations", branchLocationRoutes);
 
 app.use("/vendor-details", vendorDetailsRoutes);
 app.use("/api/vendor-master", vendorTypeRoutes);
@@ -165,7 +214,6 @@ app.use("/api/leaves/types", leavesRoutes);
 app.use("/api/leave-quota", leaveQuotaRoutes);
 
 app.use("/api/settings", settingsRoutes);
-
 app.use("/api/dashboard", dashboardRoutes);
 
 app.use("/api/holiday-types", holidayTypeRoutes);
@@ -188,41 +236,82 @@ app.use("/api/hr-support-request-types", hrSupportRequestTypeRoutes);
 app.use("/api/attendance-status", attendanceStatus);
 app.use("/api/attendance-regularization", attendanceRegularizationRoutes);
 app.use("/api/employee", employeeDetailsRoutes);
-app.use("/api/shifts",  empshiftRoutes);
+
+app.use("/api/shifts", empshiftRoutes);
 app.use("/api/shift-roster", shiftRosterRoutes);
+
 app.use("/api/attendance", missingPunchRoutes);
 app.use("/api/absent-attendance", absentAttendanceRoutes);
 app.use("/api/half-day-attendance", halfDayAttendanceRoutes);
 app.use("/api/missing-punch-attendance", missingPunchAttendanceRoutes);
 app.use("/api/late-early-attendance", lateEarlyAttendanceRoutes);
+app.use("/api/employees", empTaxDetailsRoutes);
+/* ---------- Payroll ---------- */
+app.use("/api/payroll/component-types", payrollComponentTypeRoutes);
+app.use("/api/payroll/components", payrollComponentMasterRoutes); 
+app.use("/api/payroll/statuses", payrollStatusRoutes);   
+app.use("/api/payroll/salary-configurations", employeeSalaryConfigurationRoutes); 
+app.use("/api/payroll/monthly-payroll", monthlyPayrollRoutes);
+app.get("/api/payroll/employee-payroll-summary", monthlyPayrollController.employeePayrollSummary);
+app.use("/api/payroll/salary-adjustments", employeeSalaryAdjustmentRoutes); 
+app.use("/api/employee-monthly-payroll", employeeMonthlyPayrollRoutes);
 
 app.get("/health", async (req, res) => {
   try {
     await sequelize.authenticate();
+
+    const shiftModels = {
+      EmployeeShiftRoster: !!db.EmployeeShiftRoster,
+      EmployeeShiftRosterWeek: !!db.EmployeeShiftRosterWeek,
+      EmployeeShiftRosterDays: !!db.EmployeeShiftRosterDays,
+      ShiftMaster: !!db.ShiftMaster,
+      Personal: !!db.Personal,
+    };
+
     res.json({
       status: "ok",
       db: "connected",
       models: Object.keys(db).filter(
-        (k) => !["sequelize", "Sequelize"].includes(k)
+        (key) => !["sequelize", "Sequelize"].includes(key)
       ),
+      shiftRosterModels: shiftModels,
       uptime: process.uptime(),
     });
   } catch (err) {
-    res.status(500).json({ status: "error", message: err.message });
+    res.status(500).json({
+      status: "error",
+      message: err.message,
+    });
   }
 });
 
+// ==========================================
+// 404 HANDLER
+// ==========================================
+
 app.use((req, res) => {
-  res.status(404).json({ success: false, message: `Route ${req.originalUrl} not found` });
+  res.status(404).json({
+    success: false,
+    message: `Route ${req.originalUrl} not found`,
+  });
 });
+
+// ==========================================
+// GLOBAL ERROR HANDLER
+// ==========================================
 
 app.use((err, req, res, next) => {
   console.error("Unhandled error:", err);
+
   res.status(err.status || 500).json({
     success: false,
     message: err.message || "Internal Server Error",
   });
 });
+
+// ==========================================
+// START SERVER
+// ==========================================
 
 server.listen(PORT, async () => {
   try {
