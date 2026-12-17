@@ -152,6 +152,27 @@ const shiftColumns = `
 // Non-working day (no late / early-go flags, no expected hours for holiday / weekly off).
 const EXCLUDED_DAY = `(dk.is_holiday OR dk.is_weekly_off OR dk.is_paid_leave OR dk.is_unpaid_leave)`;
 
+// A regularized row where HR supplied only the PUNCH IN.
+// The punch out still has to come from attendance_logs, so the cron may update it.
+const openPunchOut = (t) => {
+  const hasLog = (type) => `
+    EXISTS (
+      SELECT 1 FROM public.attendance_logs rl
+      WHERE TRIM(rl.emp_id) = ${t}.emp_id
+        AND COALESCE(rl.is_active, TRUE) = TRUE
+        AND CASE WHEN rl.device_sn = 'ATTENDANCE_REGULARIZATION' THEN
+              rl.raw_log::jsonb ->> 'request_id' = ${t}.regularization_id::text
+              AND rl.raw_log::jsonb ->> 'type' = '${type}'
+            ELSE FALSE END
+    )`;
+
+  return `(
+    ${t}.is_regularized = TRUE
+    AND ${hasLog("PUNCH_IN")}
+    AND NOT ${hasLog("PUNCH_OUT")}
+  )`;
+};
+
 function buildAttendanceQuery({ table, notify = false }) {
   if (!ALLOWED_TABLES.has(table)) {
     throw new Error(`Unsupported attendance table: ${table}`);
@@ -187,8 +208,14 @@ function buildAttendanceQuery({ table, notify = false }) {
     is_early_gone = EXCLUDED.is_early_gone,
     status_id = EXCLUDED.status_id,
     updated_at = CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata'
-  /* HR-regularized rows must never be overwritten by the cron */
+  /* HR-regularized rows are not overwritten, except to fill in the punch out
+     when HR only regularized the punch in */
   WHERE ${T}.is_regularized = FALSE
+     OR (
+       EXCLUDED.punch_out IS NOT NULL
+       AND EXCLUDED.punch_in = ${T}.punch_in
+       AND ${openPunchOut(T)}
+     )
 `;
 
   const priorStateCte = notify
@@ -370,7 +397,7 @@ mismatch_pairs AS
   LEFT JOIN punch_summary ps
     ON ps.emp_id = t.emp_id
    AND ps.attendance_date = t.attendance_date
-  WHERE t.is_regularized = FALSE
+  WHERE (t.is_regularized = FALSE OR ${openPunchOut("t")})
     AND t.is_current = TRUE
     AND t.attendance_date >= '${BACKFILL_START_DATE}'::DATE
     AND (

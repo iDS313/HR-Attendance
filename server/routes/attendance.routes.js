@@ -233,6 +233,12 @@ router.get("/all-attendance", auth, async (req, res) => {
         ma.status_id,
         ma.is_late_arrived,
 
+        /*
+         * Row versioning: regularization info of the current version
+         */
+        ma.is_regularized,
+        ma.regularization_id,
+
         ast.status_name AS status
 
       FROM employees e
@@ -249,6 +255,9 @@ router.get("/all-attendance", auth, async (req, res) => {
 
         AND ma.attendance_date =
             c.date_only
+
+        /* row versioning: current version only */
+        AND ma.is_current = TRUE
 
       LEFT JOIN public.attendence_status ast
 
@@ -312,6 +321,11 @@ router.get("/all-attendance", auth, async (req, res) => {
         status: row.status,
 
         is_late_arrived: row.is_late_arrived === true,
+
+        // row versioning
+        is_regularized: row.is_regularized === true,
+
+        regularization_id: row.regularization_id || null,
       });
     });
 
@@ -633,6 +647,7 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
         FROM public.weekly_attendance wa
 
         WHERE wa.attendance_date = $1::DATE
+          AND wa.is_current = TRUE   -- row versioning: current version only
       )
 
       SELECT
@@ -855,6 +870,12 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
         wa.is_early_gone,
 
         /*
+         * Row versioning: regularization info of the current version
+         */
+        wa.is_regularized,
+        wa.regularization_id,
+
+        /*
          * Attendance status
          */
         wa.status_id,
@@ -888,6 +909,9 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
         ON TRIM(wa.emp_id) = TRIM(e.emp_id)
 
         AND wa.attendance_date = c.date_only
+
+        /* row versioning: current version only */
+        AND wa.is_current = TRUE
 
       /*
        * Map weekly_attendance.status_id
@@ -1039,6 +1063,11 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
 
         is_early_gone: row.is_early_gone,
 
+        // row versioning
+        is_regularized: row.is_regularized,
+
+        regularization_id: row.regularization_id,
+
         status_id: row.status_id,
 
         status: row.status,
@@ -1092,6 +1121,11 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
         early_go: row.early_go,
 
         is_early_gone: row.is_early_gone,
+
+        // row versioning
+        is_regularized: row.is_regularized,
+
+        regularization_id: row.regularization_id,
 
         status_id: row.status_id,
 
