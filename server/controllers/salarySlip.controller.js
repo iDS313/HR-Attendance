@@ -360,6 +360,170 @@ const getDepartmentEmployeesSalarySlipsV2 = async (req, res) => {
 };
 
 
+const getDepartmentEmployeesv2 = async (req, res) => {
+  try {
+    const {
+      or_department_id,
+      search,
+      sort_order = "ASC",
+    } = req.query;
+
+    // Only active employees
+    const organizationWhere = {
+      or_is_active: true,
+    };
+
+    // Department filter
+    if (
+      or_department_id !== undefined &&
+      or_department_id !== null &&
+      String(or_department_id).trim() !== ""
+    ) {
+      const departmentId = parseInt(or_department_id, 10);
+
+      if (isNaN(departmentId)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid department ID",
+        });
+      }
+
+      organizationWhere.or_department_id = departmentId;
+    }
+
+    // Employee search filter
+    if (
+      search !== undefined &&
+      search !== null &&
+      String(search).trim() !== ""
+    ) {
+      const searchValue = String(search).trim();
+
+      organizationWhere[Op.or] = [
+        {
+          or_emp_id: {
+            [Op.iLike]: `%${searchValue}%`,
+          },
+        },
+        {
+          "$personal.pr_first_name$": {
+            [Op.iLike]: `%${searchValue}%`,
+          },
+        },
+        {
+          "$personal.pr_last_name$": {
+            [Op.iLike]: `%${searchValue}%`,
+          },
+        },
+        Sequelize.where(
+          Sequelize.fn(
+            "concat",
+            Sequelize.col("personal.pr_first_name"),
+            " ",
+            Sequelize.col("personal.pr_last_name")
+          ),
+          {
+            [Op.iLike]: `%${searchValue}%`,
+          }
+        ),
+      ];
+    }
+
+    // Sort order
+    const orderDirection =
+      String(sort_order).toUpperCase() === "DESC" ? "DESC" : "ASC";
+
+    // Fetch all matching employees
+    const employees = await Organizations.findAll({
+      where: organizationWhere,
+
+      attributes: [
+        "or_emp_id",
+        "pr_id",
+        "or_department_id",
+      ],
+
+      include: [
+        {
+          model: Personal,
+          as: "personal",
+          attributes: [
+            "pr_id",
+            "pr_first_name",
+            "pr_last_name",
+          ],
+          required: true,
+        },
+      ],
+
+      order: [
+        [
+          { model: Personal, as: "personal" },
+          "pr_first_name",
+          orderDirection,
+        ],
+        [
+          { model: Personal, as: "personal" },
+          "pr_last_name",
+          orderDirection,
+        ],
+      ],
+
+      distinct: true,
+      subQuery: false,
+    });
+
+    // Format response
+    const data = employees.map((employee) => {
+      const personal = employee.personal;
+
+      return {
+        emp_id: employee.or_emp_id || null,
+        pr_id: employee.pr_id || null,
+        department_id: employee.or_department_id || null,
+        first_name: personal?.pr_first_name || null,
+        last_name: personal?.pr_last_name || null,
+        employee_name: personal
+          ? `${personal.pr_first_name || ""} ${personal.pr_last_name || ""}`.trim()
+          : null,
+      };
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: "Department employees fetched successfully",
+      total: data.length,
+      data,
+      filters: {
+        department_id:
+          or_department_id !== undefined &&
+          or_department_id !== null &&
+          String(or_department_id).trim() !== ""
+            ? parseInt(or_department_id, 10)
+            : null,
+
+        search:
+          search !== undefined &&
+          search !== null &&
+          String(search).trim() !== ""
+            ? String(search).trim()
+            : null,
+
+        sort_order: orderDirection,
+      },
+    });
+  } catch (error) {
+    console.error("Get department employees error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to fetch department employees",
+      error: error.message,
+    });
+  }
+};
+
+
 const createSalarySlip = async (req, res) => {
   const client = await pool.connect();
   let writtenFile = null;
@@ -2123,5 +2287,6 @@ module.exports = {
   getSalarySlipsPaginated,
   getSalarySlipPdf,
   getDepartmentEmployeesSalarySlipsV2,
+  getDepartmentEmployeesv2,
   bulkPublishSalarySlips,
 };
