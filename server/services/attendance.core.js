@@ -683,9 +683,7 @@ day_kind AS
       FALSE
     ) AS is_weekly_off,
     (li.paid_leave_request_id IS NOT NULL) AS is_paid_leave,
-    (li.unpaid_leave_request_id IS NOT NULL) AS is_unpaid_leave,
-    COALESCE(li.is_half_day_leave, FALSE) AS is_half_day_leave,
-    li.half_day_part
+    (li.unpaid_leave_request_id IS NOT NULL) AS is_unpaid_leave
   FROM work_duration p
   LEFT JOIN shift_rule sr
     ON sr.emp_id = p.emp_id
@@ -710,8 +708,7 @@ calculated AS
       ELSE p.work_duration
     END AS total_hours,
 
-    CASE
-    CASE
+   CASE
       WHEN dk.is_holiday OR dk.is_weekly_off THEN INTERVAL '0'
       WHEN sr.sm_expected_hours IS NULL THEN INTERVAL '0'
       ELSE sr.sm_expected_hours * INTERVAL '1 hour'
