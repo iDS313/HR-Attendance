@@ -487,8 +487,6 @@ target_pairs AS
   UNION
   SELECT emp_id, attendance_date FROM changed_roster_pairs
   UNION
-  SELECT emp_id, attendance_date FROM changed_leave_pairs
-  UNION
   SELECT emp_id, attendance_date FROM recent_pairs
   UNION
   SELECT emp_id, attendance_date FROM today_pairs
@@ -570,8 +568,7 @@ statuses AS
     MAX(id) FILTER (WHERE LOWER(TRIM(status_name)) = 'weekly off')     AS weekly_off_id,
     MAX(id) FILTER (WHERE LOWER(TRIM(status_name)) = 'absent')         AS absent_id,
     MAX(id) FILTER (WHERE LOWER(TRIM(status_name)) = 'leave')          AS leave_id,
-    MAX(id) FILTER (WHERE LOWER(TRIM(status_name)) = 'unpaid leave')   AS unpaid_leave_id,
-    MAX(id) FILTER (WHERE LOWER(TRIM(status_name)) = 'half day leave') AS half_day_leave_id
+    MAX(id) FILTER (WHERE LOWER(TRIM(status_name)) = 'unpaid leave')   AS unpaid_leave_id
   FROM public.attendence_status
   WHERE is_active = TRUE
 ),
@@ -658,13 +655,8 @@ leave_info AS
   SELECT
     e.emp_id,
     e.attendance_date,
-    MAX(lr.lr_leave_request_id) FILTER (WHERE COALESCE(lt.lt_is_paid, TRUE) = TRUE AND COALESCE(lr.lr_is_half_day, FALSE) = FALSE
-    ) AS paid_leave_request_id,
-    MAX(lr.lr_leave_request_id) FILTER (
-      WHERE COALESCE(lt.lt_is_paid, TRUE) = FALSE AND COALESCE(lr.lr_is_half_day, FALSE) = FALSE
-    ) AS unpaid_leave_request_id,
-    BOOL_OR(COALESCE(lr.lr_is_half_day, FALSE)) AS is_half_day_leave,
-    MAX(lr.lr_half_day) FILTER (WHERE lr.lr_is_half_day = TRUE) AS half_day_part
+    MAX(lr.lr_leave_request_id) FILTER (WHERE COALESCE(lt.lt_is_paid, TRUE) = TRUE)  AS paid_leave_request_id,
+    MAX(lr.lr_leave_request_id) FILTER (WHERE COALESCE(lt.lt_is_paid, TRUE) = FALSE) AS unpaid_leave_request_id
   FROM employees e
   JOIN public.leave_requests lr
     ON lr.lr_pr_id = e.pr_id
@@ -719,16 +711,15 @@ calculated AS
     END AS total_hours,
 
     CASE
+    CASE
       WHEN dk.is_holiday OR dk.is_weekly_off THEN INTERVAL '0'
       WHEN sr.sm_expected_hours IS NULL THEN INTERVAL '0'
-      WHEN dk.is_half_day_leave THEN sr.sm_expected_hours * INTERVAL '30 minutes'
       ELSE sr.sm_expected_hours * INTERVAL '1 hour'
     END AS expected_hours,
 
     CASE
       WHEN p.punch_in IS NULL THEN 0
       WHEN ${EXCLUDED_DAY} THEN 0
-      WHEN dk.half_day_part = 'FIRST_HALF' THEN 0
       WHEN sr.expected_start IS NULL THEN 0
       ELSE GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (p.punch_in - sr.expected_start)) / 60)::INTEGER)
     END AS late_arrival,
@@ -736,7 +727,6 @@ calculated AS
     CASE
       WHEN p.punch_in IS NULL THEN FALSE
       WHEN ${EXCLUDED_DAY} THEN FALSE
-      WHEN dk.half_day_part = 'FIRST_HALF' THEN FALSE
       WHEN sr.expected_start IS NULL THEN FALSE
       WHEN p.punch_in >
            (sr.expected_start + MAKE_INTERVAL(mins => COALESCE(sr.sm_grace_in_minutes, 0)))
@@ -750,7 +740,6 @@ calculated AS
       WHEN p.punch_out IS NULL THEN 0
       WHEN p.has_open_session THEN 0
       WHEN ${EXCLUDED_DAY} THEN 0
-      WHEN dk.half_day_part = 'SECOND_HALF' THEN 0
       WHEN sr.expected_end IS NULL THEN 0
       WHEN p.punch_out >= sr.expected_end THEN 0
       ELSE GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (sr.expected_end - p.punch_out)) / 60)::INTEGER)
@@ -760,7 +749,6 @@ calculated AS
       WHEN p.punch_out IS NULL THEN FALSE
       WHEN p.has_open_session THEN FALSE
       WHEN ${EXCLUDED_DAY} THEN FALSE
-      WHEN dk.half_day_part = 'SECOND_HALF' THEN FALSE
       WHEN sr.expected_end IS NULL THEN FALSE
       WHEN p.punch_out <
            (sr.expected_end - MAKE_INTERVAL(mins => ${EARLY_GO_THRESHOLD_MINUTES}))
@@ -772,8 +760,7 @@ calculated AS
       WHEN dk.is_holiday THEN sid.holiday_id
       WHEN dk.is_weekly_off THEN sid.weekly_off_id
       WHEN dk.is_paid_leave THEN sid.leave_id
-      WHEN dk.is_unpaid_leave THEN COALESCE(sid.unpaid_leave_id, sid.leave_id)
-      WHEN dk.is_half_day_leave THEN sid.half_day_leave_id
+      WHEN dk.is_unpaid_leave THEN sid.unpaid_leave_id
       WHEN p.punch_in IS NULL THEN sid.absent_id
       /* no completed IN -> OUT session yet (only one punch) */
       WHEN p.punch_out IS NULL THEN sid.single_punch_id
