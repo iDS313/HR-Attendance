@@ -90,6 +90,8 @@ db.ShiftMaster = require("./shift_master")(sequelize, DataTypes);
 db.ShiftMasterDays = require("./shift_master_days")(sequelize, DataTypes);
 db.ShiftMasterBreaks = require("./shift_master_breaks")(sequelize, DataTypes);
 db.EmployeeShiftRoster = require("./employee_shift_roster")( sequelize,  DataTypes);
+db.AbsentAttendance = require("./AbsentAttendance")(sequelize, DataTypes);
+db.ActionStatus = require("./AbsentActionStatus")(sequelize, DataTypes);
 /* ---------- Associations ---------- */
 
 // Personal <-> Organizations
@@ -906,6 +908,44 @@ db.BranchMaster.hasMany(db.ActivityLogMobile, {
   foreignKey: "branch_id",
   sourceKey: "branch_id",
   as: "activityLogs",
+  constraints: false,
+});
+
+/* ============================================================
+   ABSENT ATTENDANCE ASSOCIATIONS
+   ============================================================ */
+
+db.AbsentAttendance.belongsTo(db.Personal, {
+  foreignKey: "absent_attendance_pr_id",
+  targetKey: "pr_id",
+  as: "employee",
+  constraints: false,
+});
+
+db.AbsentAttendance.belongsTo(db.Organizations, {
+  foreignKey: "absent_attendance_pr_id",
+  targetKey: "pr_id",
+  as: "organization",
+  constraints: false,
+});
+
+db.AbsentAttendance.belongsTo(db.LeaveRequests, {
+  foreignKey: "absent_attendance_leave_request_id",
+  targetKey: "lr_leave_request_id",
+  as: "leaveRequest",
+  constraints: false,
+});
+
+db.AbsentAttendance.belongsTo(db.AttendanceRegularization, {
+  foreignKey: "absent_attendance_regularization_id",
+  targetKey: "ar_id",
+  as: "regularization",
+  constraints: false,
+});
+db.AbsentAttendance.belongsTo(db.ActionStatus, {
+  foreignKey: "absent_attendance_action_status",
+  targetKey: "action_status_record_id",
+  as: "actionStatus",
   constraints: false,
 });
 

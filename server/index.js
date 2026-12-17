@@ -59,11 +59,12 @@ const attendanceRegularizationRoutes = require("./routes/attendanceRegularizatio
 const empshiftRoutes =  require("./routes/shiftRoutes");
 const shiftRosterRoutes =  require("./routes/shiftRosterRoutes");
 const missingPunchRoutes = require("./routes/missingPunch.routes");
-
-
+const absentAttendanceRoutes = require("./routes/absentAttendanceRoutes");
+const relinkAbsent = require("./middlewares/relinkAbsent");
 
 
 require("./cron/attendance.cron");
+require("./cron/absentAttendance.cron");
 
 console.log("CLIENT_URL =", process.env.CLIENT_URL);
 
@@ -150,6 +151,7 @@ app.use("/api/degrees", degreeRoutes);
 app.use("/api/bank-account-types", bankAccountTypeRoutes);
 
 app.use("/api/leave-types", leaveTypeRoutes);
+app.use(["/api/leave", "/api/leaves", "/api/attendance-regularization"], relinkAbsent);
 app.use("/api/leave-status", leaveStatusRoutes);
 app.use("/api/leave", leaveProcessRoutes);
 app.use("/api/leaves/types", leavesRoutes);
@@ -182,6 +184,7 @@ app.use("/api/employee", employeeDetailsRoutes);
 app.use("/api/shifts",  empshiftRoutes);
 app.use("/api/shift-roster", shiftRosterRoutes);
 app.use("/api/attendance", missingPunchRoutes);
+app.use("/api/absent-attendance", absentAttendanceRoutes);
 
 app.get("/health", async (req, res) => {
   try {
