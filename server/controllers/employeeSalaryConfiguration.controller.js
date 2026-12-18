@@ -187,6 +187,7 @@ const withHint = (error) =>
  * defaults : { calcType, base, value, masterBase }  (master values, or saved values)
  */
 const decideCalculation = (input, defaults) => {
+  // Rule 1: an override always wins and becomes a FIXED amount.
   if (hasVal(input.override_amount)) {
     const overrideAmount = Number(input.override_amount);
 
@@ -197,13 +198,12 @@ const decideCalculation = (input, defaults) => {
       throw new ApiError(400, "override_amount cannot be negative");
     }
 
-    
-    const rule = decideCalculation(
-      { ...input, override_amount: undefined },
-      defaults
-    );
-
-    return { ...rule, overrideAmount };
+    return {
+      calcType: "FIXED",
+      base: null,
+      value: overrideAmount,
+      note: null,
+    };
   }
 
   const calcType = hasVal(input.calculation_type)
@@ -212,10 +212,12 @@ const decideCalculation = (input, defaults) => {
 
   const rawValue = hasVal(input.value) ? input.value : defaults.value;
 
+  // Rule 2
   if (calcType === "FIXED") {
     return { calcType: "FIXED", base: null, value: rawValue, note: null };
   }
 
+  // Rule 3
   if (calcType === "PERCENTAGE") {
     if (hasVal(input.value) && !isNaN(Number(input.value)) && Number(input.value) > 100) {
       return {
@@ -998,7 +1000,7 @@ exports.update = async (req, res) => {
           await previous.update(
             {
               esc_effective_to: shiftYmd(esc_effective_from, -1),
-              esc_updated_by: updatedBy,
+              esc_updated_by: updatedBy !== null ? updatedBy : previous.esc_updated_by,
               esc_updated_at: new Date(),
             },
             { transaction: t }
@@ -1012,7 +1014,7 @@ exports.update = async (req, res) => {
         record.esc_remarks = hasVal(esc_remarks) ? String(esc_remarks).trim() : null;
       }
 
-      record.esc_updated_by = updatedBy;
+      if (updatedBy !== null) record.esc_updated_by = updatedBy;
       record.esc_updated_at = new Date();
       await record.save({ transaction: t });
 
@@ -1113,7 +1115,7 @@ exports.updateStatus = async (req, res) => {
         record.esc_effective_to = null;
       }
 
-      record.esc_updated_by = updatedBy;
+      if (updatedBy !== null) record.esc_updated_by = updatedBy;
       record.esc_updated_at = new Date();
       await record.save({ transaction: t });
     });
