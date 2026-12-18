@@ -521,34 +521,49 @@ exports.getActivityLogByEmpDate =
         );
       }
 
-      const rows =
-        await db.ActivityLog.findAll({
-          where: {
-            emp_id: String(
-              emp_id
-            ).trim(),
-            punch_time: {
-              [Op.between]: [
-                startOfDay,
-                endOfDay,
-              ],
-            },
-          },
-          order: [
-            ["punch_time", "ASC"],
-          ],
-        });
+      const rows = await db.AttendanceLog.findAll({
+  where: {
+    emp_id: String(emp_id).trim(),
+    punch_time: {
+      [Op.between]: [
+        startOfDay,
+        endOfDay,
+      ],
+    },
+  },
+  order: [
+    ["punch_time", "ASC"],
+  ],
+});
 
-      return ok(
-        res,
-        {
-          emp_id,
-          date: punch_time,
-          total: rows.length,
-          records: rows,
-        },
-        "Activity log fetched"
-      );
+const records = rows.map(row => {
+  const data = row.toJSON();
+
+  return {
+    ...data,
+    punch_time: new Date(data.punch_time).toLocaleString("en-IN", {
+      timeZone: "Asia/Kolkata",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false,
+    }),
+  };
+});
+
+return ok(
+  res,
+  {
+    emp_id,
+    date: punch_time,
+    total: records.length,
+    records,
+  },
+  "Activity log fetched"
+);
     } catch (err) {
       return fail(res, err);
     }

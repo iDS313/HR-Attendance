@@ -152,6 +152,37 @@ const shiftColumns = `
 // Non-working day (no late / early-go flags, no expected hours for holiday / weekly off).
 const EXCLUDED_DAY = `(dk.is_holiday OR dk.is_weekly_off OR dk.is_paid_leave OR dk.is_unpaid_leave)`;
 
+// A regularized row where HR supplied only the PUNCH IN.
+// The punch out still has to come from attendance_logs, so the cron may update it.
+const openPunchOut = (t, table) => {
+  const hasLog = (type) => `
+    EXISTS (
+      SELECT 1 FROM public.attendance_logs rl
+      WHERE TRIM(rl.emp_id) = ${t}.emp_id
+        AND COALESCE(rl.is_active, TRUE) = TRUE
+        AND CASE WHEN rl.device_sn = 'ATTENDANCE_REGULARIZATION' THEN
+              rl.raw_log::jsonb ->> 'request_id' = ${t}.regularization_id::text
+              AND rl.raw_log::jsonb ->> 'type' = '${type}'
+            ELSE FALSE END
+    )`;
+
+  return `(
+    ${t}.is_regularized = TRUE
+    AND ${hasLog("PUNCH_IN")}
+    AND NOT ${hasLog("PUNCH_OUT")}
+    /* not if the day already had a punch out when HR approved:
+       then HR only corrected the punch in, and the row stays locked */
+    AND NOT EXISTS (
+      SELECT 1 FROM ${table} old
+      WHERE old.emp_id = ${t}.emp_id
+        AND old.attendance_date = ${t}.attendance_date
+        AND old.is_current = FALSE
+        AND old.superseded_by_regularization_id = ${t}.regularization_id
+        AND old.punch_out IS NOT NULL
+    )
+  )`;
+};
+
 function buildAttendanceQuery({ table, notify = false }) {
   if (!ALLOWED_TABLES.has(table)) {
     throw new Error(`Unsupported attendance table: ${table}`);
@@ -187,8 +218,14 @@ function buildAttendanceQuery({ table, notify = false }) {
     is_early_gone = EXCLUDED.is_early_gone,
     status_id = EXCLUDED.status_id,
     updated_at = CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata'
-  /* HR-regularized rows must never be overwritten by the cron */
+  /* HR-regularized rows are not overwritten, except to fill in the punch out
+     when HR only regularized the punch in */
   WHERE ${T}.is_regularized = FALSE
+     OR (
+       EXCLUDED.punch_out IS NOT NULL
+       AND EXCLUDED.punch_in = ${T}.punch_in
+       AND ${openPunchOut(T, T)}
+     )
 `;
 
   const priorStateCte = notify
@@ -370,7 +407,7 @@ mismatch_pairs AS
   LEFT JOIN punch_summary ps
     ON ps.emp_id = t.emp_id
    AND ps.attendance_date = t.attendance_date
-  WHERE t.is_regularized = FALSE
+  WHERE (t.is_regularized = FALSE OR ${openPunchOut("t", T)})
     AND t.is_current = TRUE
     AND t.attendance_date >= '${BACKFILL_START_DATE}'::DATE
     AND (
@@ -487,6 +524,8 @@ target_pairs AS
   UNION
   SELECT emp_id, attendance_date FROM changed_roster_pairs
   UNION
+  SELECT emp_id, attendance_date FROM changed_leave_pairs
+  UNION
   SELECT emp_id, attendance_date FROM recent_pairs
   UNION
   SELECT emp_id, attendance_date FROM today_pairs
@@ -568,7 +607,8 @@ statuses AS
     MAX(id) FILTER (WHERE LOWER(TRIM(status_name)) = 'weekly off')     AS weekly_off_id,
     MAX(id) FILTER (WHERE LOWER(TRIM(status_name)) = 'absent')         AS absent_id,
     MAX(id) FILTER (WHERE LOWER(TRIM(status_name)) = 'leave')          AS leave_id,
-    MAX(id) FILTER (WHERE LOWER(TRIM(status_name)) = 'unpaid leave')   AS unpaid_leave_id
+    MAX(id) FILTER (WHERE LOWER(TRIM(status_name)) = 'unpaid leave')   AS unpaid_leave_id,
+    MAX(id) FILTER (WHERE LOWER(TRIM(status_name)) = 'half day leave') AS half_day_leave_id
   FROM public.attendence_status
   WHERE is_active = TRUE
 ),
@@ -655,8 +695,13 @@ leave_info AS
   SELECT
     e.emp_id,
     e.attendance_date,
-    MAX(lr.lr_leave_request_id) FILTER (WHERE COALESCE(lt.lt_is_paid, TRUE) = TRUE)  AS paid_leave_request_id,
-    MAX(lr.lr_leave_request_id) FILTER (WHERE COALESCE(lt.lt_is_paid, TRUE) = FALSE) AS unpaid_leave_request_id
+    MAX(lr.lr_leave_request_id) FILTER (WHERE COALESCE(lt.lt_is_paid, TRUE) = TRUE AND COALESCE(lr.lr_is_half_day, FALSE) = FALSE
+    ) AS paid_leave_request_id,
+    MAX(lr.lr_leave_request_id) FILTER (
+      WHERE COALESCE(lt.lt_is_paid, TRUE) = FALSE AND COALESCE(lr.lr_is_half_day, FALSE) = FALSE
+    ) AS unpaid_leave_request_id,
+    BOOL_OR(COALESCE(lr.lr_is_half_day, FALSE)) AS is_half_day_leave,
+    MAX(lr.lr_half_day) FILTER (WHERE lr.lr_is_half_day = TRUE) AS half_day_part
   FROM employees e
   JOIN public.leave_requests lr
     ON lr.lr_pr_id = e.pr_id
@@ -683,7 +728,9 @@ day_kind AS
       FALSE
     ) AS is_weekly_off,
     (li.paid_leave_request_id IS NOT NULL) AS is_paid_leave,
-    (li.unpaid_leave_request_id IS NOT NULL) AS is_unpaid_leave
+    (li.unpaid_leave_request_id IS NOT NULL) AS is_unpaid_leave,
+    COALESCE(li.is_half_day_leave, FALSE) AS is_half_day_leave,
+    li.half_day_part
   FROM work_duration p
   LEFT JOIN shift_rule sr
     ON sr.emp_id = p.emp_id
@@ -708,15 +755,17 @@ calculated AS
       ELSE p.work_duration
     END AS total_hours,
 
-   CASE
+    CASE
       WHEN dk.is_holiday OR dk.is_weekly_off THEN INTERVAL '0'
       WHEN sr.sm_expected_hours IS NULL THEN INTERVAL '0'
+      WHEN dk.is_half_day_leave THEN sr.sm_expected_hours * INTERVAL '30 minutes'
       ELSE sr.sm_expected_hours * INTERVAL '1 hour'
     END AS expected_hours,
 
     CASE
       WHEN p.punch_in IS NULL THEN 0
       WHEN ${EXCLUDED_DAY} THEN 0
+      WHEN dk.half_day_part = 'FIRST_HALF' THEN 0
       WHEN sr.expected_start IS NULL THEN 0
       ELSE GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (p.punch_in - sr.expected_start)) / 60)::INTEGER)
     END AS late_arrival,
@@ -724,6 +773,7 @@ calculated AS
     CASE
       WHEN p.punch_in IS NULL THEN FALSE
       WHEN ${EXCLUDED_DAY} THEN FALSE
+      WHEN dk.half_day_part = 'FIRST_HALF' THEN FALSE
       WHEN sr.expected_start IS NULL THEN FALSE
       WHEN p.punch_in >
            (sr.expected_start + MAKE_INTERVAL(mins => COALESCE(sr.sm_grace_in_minutes, 0)))
@@ -737,6 +787,7 @@ calculated AS
       WHEN p.punch_out IS NULL THEN 0
       WHEN p.has_open_session THEN 0
       WHEN ${EXCLUDED_DAY} THEN 0
+      WHEN dk.half_day_part = 'SECOND_HALF' THEN 0
       WHEN sr.expected_end IS NULL THEN 0
       WHEN p.punch_out >= sr.expected_end THEN 0
       ELSE GREATEST(0, FLOOR(EXTRACT(EPOCH FROM (sr.expected_end - p.punch_out)) / 60)::INTEGER)
@@ -746,6 +797,7 @@ calculated AS
       WHEN p.punch_out IS NULL THEN FALSE
       WHEN p.has_open_session THEN FALSE
       WHEN ${EXCLUDED_DAY} THEN FALSE
+      WHEN dk.half_day_part = 'SECOND_HALF' THEN FALSE
       WHEN sr.expected_end IS NULL THEN FALSE
       WHEN p.punch_out <
            (sr.expected_end - MAKE_INTERVAL(mins => ${EARLY_GO_THRESHOLD_MINUTES}))
@@ -757,7 +809,8 @@ calculated AS
       WHEN dk.is_holiday THEN sid.holiday_id
       WHEN dk.is_weekly_off THEN sid.weekly_off_id
       WHEN dk.is_paid_leave THEN sid.leave_id
-      WHEN dk.is_unpaid_leave THEN sid.unpaid_leave_id
+      WHEN dk.is_unpaid_leave THEN COALESCE(sid.unpaid_leave_id, sid.leave_id)
+      WHEN dk.is_half_day_leave THEN sid.half_day_leave_id
       WHEN p.punch_in IS NULL THEN sid.absent_id
       /* no completed IN -> OUT session yet (only one punch) */
       WHEN p.punch_out IS NULL THEN sid.single_punch_id

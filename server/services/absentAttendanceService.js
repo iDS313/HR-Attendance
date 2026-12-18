@@ -100,7 +100,7 @@ async function syncAbsentAttendance({ fromDate = null, toDate = null } = {}) {
              )
              SELECT DISTINCT ON (da.emp_id, da.attendance_date)
                 o.pr_id, da.emp_id, da.attendance_date, da.${DAILY_PK},
-                TO_CHAR(da.expected_hours, 'HH24:MI'), TRUE,
+                da.expected_hours, TRUE,
                 CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
              FROM public.daily_attendance da
              LEFT JOIN public.organizations o ON TRIM(o.or_emp_id) = da.emp_id

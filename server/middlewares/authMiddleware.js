@@ -11,6 +11,7 @@ const authMiddleware = async(req,res,next)=>{
 
       // console.log("req.headers",req.headers)
 
+        let token;
         if (
             req.headers.authorization &&
             req.headers.authorization.startsWith("Bearer ")

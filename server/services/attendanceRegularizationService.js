@@ -703,11 +703,11 @@ async function raiseRequest(payload) {
       lock: t.LOCK.UPDATE,
     });
 
-    if (existing) {
-      throw createError(
-        "An active regularization request already exists for this attendance date"
-      );
-    }
+    // if (existing) {
+    //   throw createError(
+    //     "An active regularization request already exists for this attendance date"
+    //   );
+    // }
 
     let managerId = null;
 

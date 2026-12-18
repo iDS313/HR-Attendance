@@ -289,7 +289,127 @@ async function getStatusIds(transaction) {
   };
 }
 
+/**
+ * Punch in / punch out / worked time of a regularized day, calculated the same
+ * way as the attendance cron: the day's active punches plus the HR times,
+ * double scans dropped, paired IN-OUT, unpaid shift breaks deducted.
+ * Keep in sync with the attendance engine.
+ */
+const PUNCH_DEBOUNCE_SECONDS = 60;
+
+async function calculateSessions({
+  prId, empId, attendanceDate, items, base, punchIn, punchOut, transaction,
+}) {
+  const has = (type) =>
+    (items || []).some(
+      (i) => String(i.ari_type_code || i.typeCode || "").trim().toUpperCase() === type
+    );
+
+  const hrIn = has("PUNCH_IN") ? punchIn : null;
+  const hrOut = has("PUNCH_OUT") ? punchOut : null;
+  const baseIn = base.punch_in ? normalizeTimestampString(base.punch_in) : null;
+  const baseOut = base.punch_out ? normalizeTimestampString(base.punch_out) : null;
+
+  // punches that HR replaced. A lone punch (no punch out yet) is NOT replaced
+  // by a punch in: it is usually the real punch out.
+  const replacedIn = hrIn && baseOut && baseIn !== hrIn ? baseIn : null;
+  const replacedOut = hrOut && baseOut && baseOut !== hrOut ? baseOut : null;
+
+  const [rows] = await db.sequelize.query(
+    `
+    WITH existing AS (
+      SELECT punch_time AT TIME ZONE 'Asia/Kolkata' AS t
+      FROM public.attendance_logs
+      WHERE TRIM(emp_id) = :empId
+        AND COALESCE(is_active, TRUE) = TRUE
+        AND (punch_time AT TIME ZONE 'Asia/Kolkata')::date = CAST(:day AS date)
+    ),
+    /* even number of punches = the day was complete, so HR is correcting a time.
+       odd = a punch is missing, so HR is adding one and nothing is replaced */
+    day_state AS (
+      SELECT COUNT(*) % 2 = 0 AS complete
+      FROM (SELECT t, LAG(t) OVER (ORDER BY t) AS prev FROM existing) x
+      WHERE prev IS NULL OR t - prev >= :debounce * INTERVAL '1 second'
+    ),
+    raw AS (
+      SELECT t FROM existing
+      UNION SELECT CAST(:hrIn AS timestamp)
+      UNION SELECT CAST(:hrOut AS timestamp)
+    ),
+    kept AS (
+      SELECT t FROM raw
+      WHERE t IS NOT NULL
+        AND NOT (
+          (SELECT complete FROM day_state)
+          AND (t IS NOT DISTINCT FROM CAST(:replacedIn AS timestamp)
+            OR t IS NOT DISTINCT FROM CAST(:replacedOut AS timestamp))
+        )
+        AND (CAST(:hrIn AS timestamp) IS NULL OR t >= CAST(:hrIn AS timestamp))
+        AND (CAST(:hrOut AS timestamp) IS NULL OR t <= CAST(:hrOut AS timestamp))
+    ),
+    debounced AS (
+      SELECT t FROM (SELECT t, LAG(t) OVER (ORDER BY t) AS prev FROM kept) x
+      WHERE prev IS NULL OR t - prev >= :debounce * INTERVAL '1 second'
+    ),
+    numbered AS (
+      SELECT t, ROW_NUMBER() OVER (ORDER BY t) AS rn FROM debounced
+    ),
+    sessions AS (
+      SELECT i.t AS s_in, o.t AS s_out
+      FROM numbered i LEFT JOIN numbered o ON o.rn = i.rn + 1
+      WHERE i.rn % 2 = 1
+    ),
+    shift AS (
+      SELECT sm.sm_shift_id AS id
+      FROM (
+        SELECT esr_shift_id
+        FROM public.employee_shift_roster
+        WHERE esr_pr_id = :prId
+          AND esr_isactive = TRUE
+          AND esr_effective_from <= CAST(:day AS date)
+          AND (esr_effective_to IS NULL OR esr_effective_to >= CAST(:day AS date))
+        ORDER BY esr_effective_from DESC, esr_roster_id DESC
+        LIMIT 1
+      ) r
+      JOIN public.shift_master sm
+        ON sm.sm_shift_id = r.esr_shift_id AND sm.sm_isactive = TRUE
+    )
+    SELECT
+      CAST(MIN(s_in) AS text) AS punch_in,
+      CAST(MAX(s_out) AS text) AS punch_out,
+      COALESCE(SUM(
+        CASE WHEN s_out IS NULL THEN 0 ELSE GREATEST(0,
+          EXTRACT(EPOCH FROM (s_out - s_in)) - COALESCE((
+            SELECT SUM(GREATEST(0, EXTRACT(EPOCH FROM (
+              LEAST(s_out, CAST(:day AS date) + b.smb_end_time)
+              - GREATEST(s_in, CAST(:day AS date) + b.smb_start_time)))))
+            FROM public.shift_master_breaks b
+            JOIN shift ON shift.id = b.smb_shift_id
+            WHERE COALESCE(b.smb_isactive, TRUE) = TRUE
+              AND COALESCE(b.smb_is_paid, TRUE) = FALSE
+          ), 0))
+        END
+      ), 0)::int AS worked_seconds
+    FROM sessions
+    `,
+    {
+      replacements: {
+        prId: Number(prId), empId: String(empId).trim(), day: attendanceDate,
+        hrIn, hrOut, replacedIn, replacedOut, debounce: PUNCH_DEBOUNCE_SECONDS,
+      },
+      transaction,
+    }
+  );
+
+  return {
+    punchIn: rows[0].punch_in || punchIn,
+    punchOut: hrOut || rows[0].punch_out,
+    workedSeconds: Number(rows[0].worked_seconds),
+  };
+}
+
 function computeAttendance({
+  workedSeconds = null,
   attendanceDate,
   punchIn,
   punchOut,
@@ -304,7 +424,10 @@ function computeAttendance({
 
   const isNonWorking = Boolean(holiday) || !dayRule.is_working_day;
 
-  const totalHours = calculateTotalHours(punchIn, punchOut);
+  const totalHours =
+    workedSeconds === null
+      ? calculateTotalHours(punchIn, punchOut)
+      : secondsToTime(workedSeconds);
 
   const expectedHours = isNonWorking
     ? "00:00:00"
@@ -361,8 +484,9 @@ function computeAttendance({
     statusId = statusIds.working;
   } else if (
     dayRule.half_day_hours &&
-    timestampStringToEpochSeconds(punchOut) -
-      timestampStringToEpochSeconds(punchIn) <
+    (workedSeconds ??
+      timestampStringToEpochSeconds(punchOut) -
+        timestampStringToEpochSeconds(punchIn)) <
       Number(dayRule.half_day_hours) * 3600
   ) {
     statusId = statusIds.half_day;
@@ -503,10 +627,25 @@ async function recalculateAttendanceForRegularization({
     }
   }
 
+  // same IN/OUT pairing as the cron (ON_DUTY keeps the full span)
+  let workedSeconds = null;
+
+  if (!onDuty) {
+    const sessions = await calculateSessions({
+      prId, empId, attendanceDate, items, base,
+      punchIn: finalPunchIn, punchOut: finalPunchOut, transaction,
+    });
+
+    finalPunchIn = sessions.punchIn;
+    finalPunchOut = sessions.punchOut;
+    workedSeconds = sessions.workedSeconds;
+  }
+
   const values = computeAttendance({
     attendanceDate,
     punchIn: finalPunchIn,
     punchOut: finalPunchOut,
+    workedSeconds,
     onDuty,
     dayRule,
     holiday,
@@ -774,6 +913,7 @@ async function deactivateRegularizationLogs({
     }
   );
 }
+
 
 module.exports = {
   recalculateAttendanceForRegularization,
