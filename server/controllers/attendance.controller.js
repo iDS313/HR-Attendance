@@ -865,6 +865,19 @@ exports.processAndSendAttendanceReport = async (
    ORGANIZATION ATTENDANCE (today)
    (Kept as sequelize.query — cross-schema 3-table join)
    ============================================================ */
+/**
+ * Replace your existing exports.getTodayOrganizationAttendance with this.
+ * (Uses the same `sequelize` import your controller already has.)
+ *
+ * Changes:
+ *   1. All three queries join only the CURRENT version of a day
+ *      (AND da.is_current = TRUE). This is raw SQL, so the Sequelize
+ *      defaultScope does not apply here. Without the filter, a regularized
+ *      date returns the employee twice.
+ *   2. total_seconds comes from the stored daily_attendance.total_hours
+ *      (sum of the completed in/out sessions) instead of punch_out - punch_in,
+ *      which also counted the time between an OUT and the next IN.
+ */
 exports.getTodayOrganizationAttendance = async (req, res) => {
   try {
     const page = Math.max(parseInt(req.query.page) || 1, 1);
@@ -995,6 +1008,7 @@ exports.getTodayOrganizationAttendance = async (req, res) => {
       LEFT JOIN public.daily_attendance da
         ON TRIM(da.emp_id) = TRIM(o.or_emp_id)
         AND da.attendance_date = :attendanceDate
+        AND da.is_current = TRUE
 
       LEFT JOIN public.attendence_status ast
         ON ast.id = da.status_id
@@ -1059,6 +1073,7 @@ exports.getTodayOrganizationAttendance = async (req, res) => {
       LEFT JOIN public.daily_attendance da
         ON TRIM(da.emp_id) = TRIM(o.or_emp_id)
         AND da.attendance_date = :attendanceDate
+        AND da.is_current = TRUE
 
       LEFT JOIN public.attendence_status ast
         ON ast.id = da.status_id
@@ -1177,19 +1192,14 @@ exports.getTodayOrganizationAttendance = async (req, res) => {
 
         /*
          * TOTAL WORKING HOURS
+         *
+         * Stored total_hours = sum of the completed in/out sessions
+         * (time between an OUT and the next IN is not counted).
          */
-        CASE
-          WHEN da.punch_in IS NOT NULL
-            AND da.punch_out IS NOT NULL
-
-          THEN EXTRACT(
-            EPOCH FROM (
-              da.punch_out - da.punch_in
-            )
-          )
-
-          ELSE 0
-        END AS total_seconds
+        COALESCE(
+          EXTRACT(EPOCH FROM da.total_hours),
+          0
+        ) AS total_seconds
 
       FROM public.organizations o
 
@@ -1202,6 +1212,7 @@ exports.getTodayOrganizationAttendance = async (req, res) => {
       LEFT JOIN public.daily_attendance da
         ON TRIM(da.emp_id) = TRIM(o.or_emp_id)
         AND da.attendance_date = :attendanceDate
+        AND da.is_current = TRUE
 
       LEFT JOIN public.attendence_status ast
         ON ast.id = da.status_id
@@ -1476,6 +1487,16 @@ exports.getMyTodayAttendance = async (req, res) => {
 /* ============================================================
    MY ATTENDANCE HISTORY (model-based)
    ============================================================ */
+/**
+ * Replace your existing exports.getMyAttendance with this.
+ *
+ * Changes:
+ *   1. is_current: true is explicit in both queries. (With the models'
+ *      defaultScope it is applied anyway; keeping it here makes the intent
+ *      obvious and keeps the API correct even if the scope is removed.)
+ *   2. is_regularized and regularization_id are returned so the UI can show a
+ *      "Regularized" badge for a day whose current row came from a regularization.
+ */
 exports.getMyAttendance = async (req, res) => {
   try {
     const empId = req.user.emp_id;
@@ -1505,6 +1526,7 @@ exports.getMyAttendance = async (req, res) => {
     const totalItems = await DailyAttendance.count({
       where: {
         emp_id: empId,
+        is_current: true,
         attendance_date: { [Op.between]: [fromDate, toDate] },
       },
     });
@@ -1513,6 +1535,7 @@ exports.getMyAttendance = async (req, res) => {
     const rows = await DailyAttendance.findAll({
       where: {
         emp_id: empId,
+        is_current: true,
         attendance_date: { [Op.between]: [fromDate, toDate] },
       },
       attributes: [
@@ -1527,6 +1550,8 @@ exports.getMyAttendance = async (req, res) => {
         "early_go",
         "is_early_gone",
         "status_id",
+        "is_regularized",
+        "regularization_id",
       ],
       include: [
         {

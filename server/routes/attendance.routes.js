@@ -233,6 +233,12 @@ router.get("/all-attendance", auth, async (req, res) => {
         ma.status_id,
         ma.is_late_arrived,
 
+        /*
+         * Row versioning: regularization info of the current version
+         */
+        ma.is_regularized,
+        ma.regularization_id,
+
         ast.status_name AS status
 
       FROM employees e
@@ -249,6 +255,9 @@ router.get("/all-attendance", auth, async (req, res) => {
 
         AND ma.attendance_date =
             c.date_only
+
+        /* row versioning: current version only */
+        AND ma.is_current = TRUE
 
       LEFT JOIN public.attendence_status ast
 
@@ -312,6 +321,11 @@ router.get("/all-attendance", auth, async (req, res) => {
         status: row.status,
 
         is_late_arrived: row.is_late_arrived === true,
+
+        // row versioning
+        is_regularized: row.is_regularized === true,
+
+        regularization_id: row.regularization_id || null,
       });
     });
 
@@ -633,6 +647,7 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
         FROM public.weekly_attendance wa
 
         WHERE wa.attendance_date = $1::DATE
+          AND wa.is_current = TRUE   -- row versioning: current version only
       )
 
       SELECT
@@ -855,6 +870,12 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
         wa.is_early_gone,
 
         /*
+         * Row versioning: regularization info of the current version
+         */
+        wa.is_regularized,
+        wa.regularization_id,
+
+        /*
          * Attendance status
          */
         wa.status_id,
@@ -888,6 +909,9 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
         ON TRIM(wa.emp_id) = TRIM(e.emp_id)
 
         AND wa.attendance_date = c.date_only
+
+        /* row versioning: current version only */
+        AND wa.is_current = TRUE
 
       /*
        * Map weekly_attendance.status_id
@@ -1039,6 +1063,11 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
 
         is_early_gone: row.is_early_gone,
 
+        // row versioning
+        is_regularized: row.is_regularized,
+
+        regularization_id: row.regularization_id,
+
         status_id: row.status_id,
 
         status: row.status,
@@ -1092,6 +1121,11 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
         early_go: row.early_go,
 
         is_early_gone: row.is_early_gone,
+
+        // row versioning
+        is_regularized: row.is_regularized,
+
+        regularization_id: row.regularization_id,
 
         status_id: row.status_id,
 
@@ -2352,6 +2386,8 @@ router.get("/missing-punch-single-report", auth, isAdmin, async (req, res) => {
 });
 
 
+const LEAVE_MAX_LIMIT = 500;
+
 router.get("/leave-report", auth, isAdmin, async (req, res) => {
   try {
     const period = (req.query.period || "monthly").toLowerCase();
@@ -2361,6 +2397,8 @@ router.get("/leave-report", auth, isAdmin, async (req, res) => {
     const toParam = req.query.toDate?.trim() || "";
     const leaveType = (req.query.leaveType || "all").trim().toLowerCase();
     const status = (req.query.status || "all").trim().toLowerCase();
+    const pageParam = req.query.page?.toString().trim() || "";
+    const limitParam = req.query.limit?.toString().trim() || "";
 
     /*
      * =========================================================
@@ -2372,6 +2410,29 @@ router.get("/leave-report", auth, isAdmin, async (req, res) => {
       return res.status(400).json({
         success: false,
         message: "period must be daily, weekly or monthly",
+      });
+    }
+
+    const isPositiveInt = (v) => /^[1-9]\d*$/.test(v);
+
+    if (pageParam && !isPositiveInt(pageParam)) {
+      return res.status(400).json({
+        success: false,
+        message: "page must be a positive number",
+      });
+    }
+
+    if (limitParam && !isPositiveInt(limitParam)) {
+      return res.status(400).json({
+        success: false,
+        message: "limit must be a positive number",
+      });
+    }
+
+    if (search.length > 100) {
+      return res.status(400).json({
+        success: false,
+        message: "search is too long",
       });
     }
 
@@ -2533,7 +2594,43 @@ router.get("/leave-report", auth, isAdmin, async (req, res) => {
 
     /*
      * =========================================================
-     * LIST (no pagination)
+     * COUNT (for pagination totals)
+     * =========================================================
+     */
+
+    const { rows: countRows } = await db.query(
+      `SELECT COUNT(*)::INT AS total ${fromClause} WHERE ${where}`,
+      params,
+    );
+    const total = countRows[0]?.total ?? 0;
+
+    /*
+     * =========================================================
+     * PAGING
+     * No limit means "return everything" (kept for existing callers)
+     * =========================================================
+     */
+
+    const pageSize = limitParam
+      ? Math.min(Number(limitParam), LEAVE_MAX_LIMIT)
+      : null;
+    const currentPage = pageParam ? Number(pageParam) : 1;
+    const totalPages = pageSize
+      ? Math.ceil(total / pageSize)
+      : total
+        ? 1
+        : 0;
+
+    const listParams = [...params];
+    let pagingSql = "";
+    if (pageSize) {
+      listParams.push(pageSize, (currentPage - 1) * pageSize);
+      pagingSql = `LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`;
+    }
+
+    /*
+     * =========================================================
+     * LIST
      * =========================================================
      */
 
@@ -2553,9 +2650,13 @@ router.get("/leave-report", auth, isAdmin, async (req, res) => {
         TRIM(CONCAT_WS(' ', ap.pr_first_name, ap.pr_last_name)) AS approved_by
       ${fromClause}
       WHERE ${where}
-      ORDER BY lr.lr_from_date DESC, TRIM(employee.or_emp_id::TEXT) ASC
+      ORDER BY
+        lr.lr_from_date DESC,
+        TRIM(employee.or_emp_id::TEXT) ASC,
+        lr.lr_leave_request_id DESC
+      ${pagingSql}
       `,
-      params,
+      listParams,
     );
 
     const data = rows.map((row) => ({
@@ -2577,8 +2678,15 @@ router.get("/leave-report", auth, isAdmin, async (req, res) => {
       message: "Leave report fetched successfully",
       period,
       range: { from: rangeStart, to: rangeEnd },
-      total_records: data.length,
+      total_records: total,
       data,
+      pagination: {
+        page: currentPage,
+        limit: pageSize,
+        total,
+        totalRecords: total,
+        totalPages,
+      },
     });
   } catch (error) {
     console.error("Leave report error:", error);
@@ -2588,6 +2696,5 @@ router.get("/leave-report", auth, isAdmin, async (req, res) => {
     });
   }
 });
-
 
 module.exports = router;

@@ -92,6 +92,11 @@ db.ShiftMaster = require("./shift_master")(sequelize, DataTypes);
 db.ShiftMasterDays = require("./shift_master_days")(sequelize, DataTypes);
 db.ShiftMasterBreaks = require("./shift_master_breaks")(sequelize, DataTypes);
 db.EmployeeShiftRoster = require("./employee_shift_roster")( sequelize,  DataTypes);
+db.AbsentAttendance = require("./AbsentAttendance")(sequelize, DataTypes);
+db.ActionStatus = require("./AbsentActionStatus")(sequelize, DataTypes);
+db.HalfDayAttendance = require("./HalfDayAttendance")(sequelize, DataTypes);
+db.MissingPunchAttendance = require("./MissingPunchAttendance")(sequelize, DataTypes);
+db.LateEarlyAttendance = require("./LateEarlyAttendance")(sequelize, DataTypes);
 db.EmployeeShiftRosterWeek = require("./employeeShiftRosterWeek")(
   sequelize,
   DataTypes
@@ -941,6 +946,130 @@ db.BranchMaster.hasMany(db.ActivityLogMobile, {
   sourceKey: "branch_id",
   as: "activityLogs",
   constraints: false,
+});
+
+/* ============================================================
+   ABSENT ATTENDANCE ASSOCIATIONS
+   ============================================================ */
+
+db.AbsentAttendance.belongsTo(db.Personal, {
+  foreignKey: "absent_attendance_pr_id",
+  targetKey: "pr_id",
+  as: "employee",
+  constraints: false,
+});
+
+db.AbsentAttendance.belongsTo(db.Organizations, {
+  foreignKey: "absent_attendance_pr_id",
+  targetKey: "pr_id",
+  as: "organization",
+  constraints: false,
+});
+
+db.AbsentAttendance.belongsTo(db.LeaveRequests, {
+  foreignKey: "absent_attendance_leave_request_id",
+  targetKey: "lr_leave_request_id",
+  as: "leaveRequest",
+  constraints: false,
+});
+
+db.AbsentAttendance.belongsTo(db.AttendanceRegularization, {
+  foreignKey: "absent_attendance_regularization_id",
+  targetKey: "ar_id",
+  as: "regularization",
+  constraints: false,
+});
+db.AbsentAttendance.belongsTo(db.ActionStatus, {
+  foreignKey: "absent_attendance_action_status",
+  targetKey: "action_status_record_id",
+  as: "actionStatus",
+  constraints: false,
+});
+
+/* ============================================================
+   HALF DAY ATTENDANCE ASSOCIATIONS
+   ============================================================ */
+db.HalfDayAttendance.belongsTo(db.Personal, {
+  foreignKey: "half_day_attendance_pr_id",
+  targetKey: "pr_id",
+  as: "employee",
+  constraints: false,
+});
+
+db.HalfDayAttendance.belongsTo(db.Organizations, {
+  foreignKey: "half_day_attendance_pr_id",
+  targetKey: "pr_id",
+  as: "organization",
+  constraints: false,
+});
+
+db.HalfDayAttendance.belongsTo(db.LeaveRequests, {
+  foreignKey: "half_day_attendance_leave_request_id",
+  targetKey: "lr_leave_request_id",
+  as: "leaveRequest",
+  constraints: false,
+});
+
+db.HalfDayAttendance.belongsTo(db.AttendanceRegularization, {
+  foreignKey: "half_day_attendance_regularization_id",
+  targetKey: "ar_id",
+  as: "regularization",
+  constraints: false,
+});
+
+db.HalfDayAttendance.belongsTo(db.ActionStatus, {
+  foreignKey: "half_day_attendance_action_status",
+  targetKey: "action_status_record_id",
+  as: "actionStatus",
+  constraints: false,
+});
+
+
+/* ---------- MISSING PUNCH ATTENDANCE ASSOCIATIONS ---------- */
+db.MissingPunchAttendance.belongsTo(db.Personal, {
+  foreignKey: "missing_punch_attendance_pr_id", targetKey: "pr_id",
+  as: "employee", constraints: false,
+});
+db.MissingPunchAttendance.belongsTo(db.Organizations, {
+  foreignKey: "missing_punch_attendance_pr_id", targetKey: "pr_id",
+  as: "organization", constraints: false,
+});
+db.MissingPunchAttendance.belongsTo(db.LeaveRequests, {
+  foreignKey: "missing_punch_attendance_leave_request_id", targetKey: "lr_leave_request_id",
+  as: "leaveRequest", constraints: false,
+});
+db.MissingPunchAttendance.belongsTo(db.AttendanceRegularization, {
+  foreignKey: "missing_punch_attendance_regularization_id", targetKey: "ar_id",
+  as: "regularization", constraints: false,
+});
+
+db.MissingPunchAttendance.belongsTo(db.ActionStatus, {
+  foreignKey: "missing_punch_attendance_action_status",
+  targetKey: "action_status_record_id",
+  as: "actionStatus",
+  constraints: false,
+});
+
+/* ---------- LATE / EARLY ATTENDANCE ASSOCIATIONS ---------- */
+db.LateEarlyAttendance.belongsTo(db.Personal, {
+  foreignKey: "late_early_attendance_pr_id", targetKey: "pr_id",
+  as: "employee", constraints: false,
+});
+db.LateEarlyAttendance.belongsTo(db.Organizations, {
+  foreignKey: "late_early_attendance_pr_id", targetKey: "pr_id",
+  as: "organization", constraints: false,
+});
+db.LateEarlyAttendance.belongsTo(db.LeaveRequests, {
+  foreignKey: "late_early_attendance_leave_request_id", targetKey: "lr_leave_request_id",
+  as: "leaveRequest", constraints: false,
+});
+db.LateEarlyAttendance.belongsTo(db.AttendanceRegularization, {
+  foreignKey: "late_early_attendance_regularization_id", targetKey: "ar_id",
+  as: "regularization", constraints: false,
+});
+db.LateEarlyAttendance.belongsTo(db.ActionStatus, {
+  foreignKey: "late_early_attendance_action_status", targetKey: "action_status_record_id",
+  as: "actionStatus", constraints: false,
 });
 
 

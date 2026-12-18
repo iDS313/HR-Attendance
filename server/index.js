@@ -83,7 +83,11 @@ const attendanceRegularizationRoutes = require("./routes/attendanceRegularizatio
 const empshiftRoutes = require("./routes/shiftRoutes");
 const shiftRosterRoutes = require("./routes/shiftRosterRoutes");
 const missingPunchRoutes = require("./routes/missingPunch.routes");
-const empTaxDetailsRoutes = require("./routes/empTaxDetails.routes");
+const absentAttendanceRoutes = require("./routes/absentAttendanceRoutes");
+const relinkAbsent = require("./middlewares/relinkAbsent");
+const halfDayAttendanceRoutes = require("./routes/halfDayAttendanceRoutes");
+const missingPunchAttendanceRoutes = require("./routes/missingPunchAttendanceRoutes");
+const lateEarlyAttendanceRoutes = require("./routes/lateEarlyAttendanceRoutes");const empTaxDetailsRoutes = require("./routes/empTaxDetails.routes");
 const payrollComponentTypeRoutes = require("./routes/payrollComponentType.routes");
 const payrollComponentMasterRoutes = require("./routes/payrollComponentMaster.routes");
 const payrollStatusRoutes = require("./routes/payrollStatus.routes");
@@ -95,6 +99,10 @@ const employeeMonthlyPayrollRoutes = require("./routes/employeeMonthlyPayroll.ro
 
 
 require("./cron/attendance.cron");
+require("./cron/absentAttendance.cron");
+require("./cron/halfDayAttendanceCron");
+require("./cron/missingPunchAttendance.cron");
+require("./cron/lateEarlyAttendance.cron");
 
 // ==========================================
 // APP CONFIGURATION
@@ -199,6 +207,7 @@ app.use("/api/degrees", degreeRoutes);
 app.use("/api/bank-account-types", bankAccountTypeRoutes);
 
 app.use("/api/leave-types", leaveTypeRoutes);
+app.use(["/api/leave", "/api/leaves", "/api/attendance-regularization"], relinkAbsent);
 app.use("/api/leave-status", leaveStatusRoutes);
 app.use("/api/leave", leaveProcessRoutes);
 app.use("/api/leaves/types", leavesRoutes);
@@ -232,6 +241,10 @@ app.use("/api/shifts", empshiftRoutes);
 app.use("/api/shift-roster", shiftRosterRoutes);
 
 app.use("/api/attendance", missingPunchRoutes);
+app.use("/api/absent-attendance", absentAttendanceRoutes);
+app.use("/api/half-day-attendance", halfDayAttendanceRoutes);
+app.use("/api/missing-punch-attendance", missingPunchAttendanceRoutes);
+app.use("/api/late-early-attendance", lateEarlyAttendanceRoutes);
 app.use("/api/employees", empTaxDetailsRoutes);
 /* ---------- Payroll ---------- */
 app.use("/api/payroll/component-types", payrollComponentTypeRoutes);

@@ -1,4 +1,5 @@
 const db = require("../models");
+const { supersedeAndInsert } = require("./attendanceVersioning");
 
 const STATUS_NAME = {
   PRESENT: "present",
@@ -112,24 +113,32 @@ function serializeAttendance(row) {
   return row.toJSON ? row.toJSON() : { ...row };
 }
 
+/**
+ * Loads (and locks) the CURRENT daily / weekly / monthly row of the day.
+ * The models' defaultScope ({ where: { is_current: true } }) makes findOne
+ * return the current version only, never a superseded one.
+ */
 async function getBaseAttendance(empId, attendanceDate, transaction) {
-  const [daily, weekly, monthly] = await Promise.all([
-    db.DailyAttendance.findOne({
-      where: { emp_id: empId, attendance_date: attendanceDate },
-      transaction,
-      lock: transaction.LOCK.UPDATE,
-    }),
-    db.WeeklyAttendance.findOne({
-      where: { emp_id: empId, attendance_date: attendanceDate },
-      transaction,
-      lock: transaction.LOCK.UPDATE,
-    }),
-    db.MonthlyAttendance.findOne({
-      where: { emp_id: empId, attendance_date: attendanceDate },
-      transaction,
-      lock: transaction.LOCK.UPDATE,
-    }),
-  ]);
+  // sequential on purpose: one transaction = one connection, and pg does not
+  // allow several queries in flight on the same connection (Promise.all here
+  // triggers a deprecation warning)
+  const daily = await db.DailyAttendance.findOne({
+    where: { emp_id: empId, attendance_date: attendanceDate },
+    transaction,
+    lock: transaction.LOCK.UPDATE,
+  });
+
+  const weekly = await db.WeeklyAttendance.findOne({
+    where: { emp_id: empId, attendance_date: attendanceDate },
+    transaction,
+    lock: transaction.LOCK.UPDATE,
+  });
+
+  const monthly = await db.MonthlyAttendance.findOne({
+    where: { emp_id: empId, attendance_date: attendanceDate },
+    transaction,
+    lock: transaction.LOCK.UPDATE,
+  });
 
   const base =
     serializeAttendance(daily) ||
@@ -280,7 +289,127 @@ async function getStatusIds(transaction) {
   };
 }
 
+/**
+ * Punch in / punch out / worked time of a regularized day, calculated the same
+ * way as the attendance cron: the day's active punches plus the HR times,
+ * double scans dropped, paired IN-OUT, unpaid shift breaks deducted.
+ * Keep in sync with the attendance engine.
+ */
+const PUNCH_DEBOUNCE_SECONDS = 60;
+
+async function calculateSessions({
+  prId, empId, attendanceDate, items, base, punchIn, punchOut, transaction,
+}) {
+  const has = (type) =>
+    (items || []).some(
+      (i) => String(i.ari_type_code || i.typeCode || "").trim().toUpperCase() === type
+    );
+
+  const hrIn = has("PUNCH_IN") ? punchIn : null;
+  const hrOut = has("PUNCH_OUT") ? punchOut : null;
+  const baseIn = base.punch_in ? normalizeTimestampString(base.punch_in) : null;
+  const baseOut = base.punch_out ? normalizeTimestampString(base.punch_out) : null;
+
+  // punches that HR replaced. A lone punch (no punch out yet) is NOT replaced
+  // by a punch in: it is usually the real punch out.
+  const replacedIn = hrIn && baseOut && baseIn !== hrIn ? baseIn : null;
+  const replacedOut = hrOut && baseOut && baseOut !== hrOut ? baseOut : null;
+
+  const [rows] = await db.sequelize.query(
+    `
+    WITH existing AS (
+      SELECT punch_time AT TIME ZONE 'Asia/Kolkata' AS t
+      FROM public.attendance_logs
+      WHERE TRIM(emp_id) = :empId
+        AND COALESCE(is_active, TRUE) = TRUE
+        AND (punch_time AT TIME ZONE 'Asia/Kolkata')::date = CAST(:day AS date)
+    ),
+    /* even number of punches = the day was complete, so HR is correcting a time.
+       odd = a punch is missing, so HR is adding one and nothing is replaced */
+    day_state AS (
+      SELECT COUNT(*) % 2 = 0 AS complete
+      FROM (SELECT t, LAG(t) OVER (ORDER BY t) AS prev FROM existing) x
+      WHERE prev IS NULL OR t - prev >= :debounce * INTERVAL '1 second'
+    ),
+    raw AS (
+      SELECT t FROM existing
+      UNION SELECT CAST(:hrIn AS timestamp)
+      UNION SELECT CAST(:hrOut AS timestamp)
+    ),
+    kept AS (
+      SELECT t FROM raw
+      WHERE t IS NOT NULL
+        AND NOT (
+          (SELECT complete FROM day_state)
+          AND (t IS NOT DISTINCT FROM CAST(:replacedIn AS timestamp)
+            OR t IS NOT DISTINCT FROM CAST(:replacedOut AS timestamp))
+        )
+        AND (CAST(:hrIn AS timestamp) IS NULL OR t >= CAST(:hrIn AS timestamp))
+        AND (CAST(:hrOut AS timestamp) IS NULL OR t <= CAST(:hrOut AS timestamp))
+    ),
+    debounced AS (
+      SELECT t FROM (SELECT t, LAG(t) OVER (ORDER BY t) AS prev FROM kept) x
+      WHERE prev IS NULL OR t - prev >= :debounce * INTERVAL '1 second'
+    ),
+    numbered AS (
+      SELECT t, ROW_NUMBER() OVER (ORDER BY t) AS rn FROM debounced
+    ),
+    sessions AS (
+      SELECT i.t AS s_in, o.t AS s_out
+      FROM numbered i LEFT JOIN numbered o ON o.rn = i.rn + 1
+      WHERE i.rn % 2 = 1
+    ),
+    shift AS (
+      SELECT sm.sm_shift_id AS id
+      FROM (
+        SELECT esr_shift_id
+        FROM public.employee_shift_roster
+        WHERE esr_pr_id = :prId
+          AND esr_isactive = TRUE
+          AND esr_effective_from <= CAST(:day AS date)
+          AND (esr_effective_to IS NULL OR esr_effective_to >= CAST(:day AS date))
+        ORDER BY esr_effective_from DESC, esr_roster_id DESC
+        LIMIT 1
+      ) r
+      JOIN public.shift_master sm
+        ON sm.sm_shift_id = r.esr_shift_id AND sm.sm_isactive = TRUE
+    )
+    SELECT
+      CAST(MIN(s_in) AS text) AS punch_in,
+      CAST(MAX(s_out) AS text) AS punch_out,
+      COALESCE(SUM(
+        CASE WHEN s_out IS NULL THEN 0 ELSE GREATEST(0,
+          EXTRACT(EPOCH FROM (s_out - s_in)) - COALESCE((
+            SELECT SUM(GREATEST(0, EXTRACT(EPOCH FROM (
+              LEAST(s_out, CAST(:day AS date) + b.smb_end_time)
+              - GREATEST(s_in, CAST(:day AS date) + b.smb_start_time)))))
+            FROM public.shift_master_breaks b
+            JOIN shift ON shift.id = b.smb_shift_id
+            WHERE COALESCE(b.smb_isactive, TRUE) = TRUE
+              AND COALESCE(b.smb_is_paid, TRUE) = FALSE
+          ), 0))
+        END
+      ), 0)::int AS worked_seconds
+    FROM sessions
+    `,
+    {
+      replacements: {
+        prId: Number(prId), empId: String(empId).trim(), day: attendanceDate,
+        hrIn, hrOut, replacedIn, replacedOut, debounce: PUNCH_DEBOUNCE_SECONDS,
+      },
+      transaction,
+    }
+  );
+
+  return {
+    punchIn: rows[0].punch_in || punchIn,
+    punchOut: hrOut || rows[0].punch_out,
+    workedSeconds: Number(rows[0].worked_seconds),
+  };
+}
+
 function computeAttendance({
+  workedSeconds = null,
   attendanceDate,
   punchIn,
   punchOut,
@@ -295,7 +424,10 @@ function computeAttendance({
 
   const isNonWorking = Boolean(holiday) || !dayRule.is_working_day;
 
-  const totalHours = calculateTotalHours(punchIn, punchOut);
+  const totalHours =
+    workedSeconds === null
+      ? calculateTotalHours(punchIn, punchOut)
+      : secondsToTime(workedSeconds);
 
   const expectedHours = isNonWorking
     ? "00:00:00"
@@ -352,8 +484,9 @@ function computeAttendance({
     statusId = statusIds.working;
   } else if (
     dayRule.half_day_hours &&
-    timestampStringToEpochSeconds(punchOut) -
-      timestampStringToEpochSeconds(punchIn) <
+    (workedSeconds ??
+      timestampStringToEpochSeconds(punchOut) -
+        timestampStringToEpochSeconds(punchIn)) <
       Number(dayRule.half_day_hours) * 3600
   ) {
     statusId = statusIds.half_day;
@@ -374,6 +507,13 @@ function computeAttendance({
   };
 }
 
+/**
+ * IN-PLACE upsert. Only used by applyPunchOnRaise() below.
+ *
+ * Approving a regularization does NOT use this any more: it inserts a new
+ * version of the row instead (see recalculateAttendanceForRegularization and
+ * services/attendanceVersioning.js).
+ */
 async function upsertAttendanceRow(Model, empId, attendanceDate, values, transaction) {
   const now = new Date();
 
@@ -416,12 +556,21 @@ async function upsertAttendanceRow(Model, empId, attendanceDate, values, transac
   );
 }
 
+/**
+ * HR approved a regularization: for the daily, weekly and monthly tables the
+ * current row is marked superseded (kept as history) and a NEW current row is
+ * inserted with is_regularized = TRUE. The attendance cron never overwrites it.
+ *
+ * Reverting is done by revertVersionedRow() in attendanceVersioning.js plus
+ * deactivateRegularizationLogs() below.
+ */
 async function recalculateAttendanceForRegularization({
   transaction,
   prId,
   empId,
   attendanceDate,
   requestId,
+  hrPrId,
   items,
 }) {
   if (!empId) {
@@ -432,13 +581,24 @@ async function recalculateAttendanceForRegularization({
     throw createError("attendanceDate is required");
   }
 
+  if (!requestId) {
+    throw createError("requestId is required");
+  }
+
   const setting = await getActiveSetting(transaction);
   const dayRule = await getDayRule(attendanceDate, setting, transaction);
   const holiday = await getHoliday(attendanceDate, transaction);
   const leave = await getLeave(prId, attendanceDate, transaction);
   const statusIds = await getStatusIds(transaction);
 
-  const { base } = await getBaseAttendance(empId, attendanceDate, transaction);
+  // the CURRENT rows (locked): they are the base for the new punches and the
+  // rows that get superseded
+  const {
+    base,
+    daily: currentDaily,
+    weekly: currentWeekly,
+    monthly: currentMonthly,
+  } = await getBaseAttendance(empId, attendanceDate, transaction);
 
   const { punchIn, punchOut, onDuty } = applyItemsToPunches(items || [], base);
 
@@ -467,10 +627,25 @@ async function recalculateAttendanceForRegularization({
     }
   }
 
+  // same IN/OUT pairing as the cron (ON_DUTY keeps the full span)
+  let workedSeconds = null;
+
+  if (!onDuty) {
+    const sessions = await calculateSessions({
+      prId, empId, attendanceDate, items, base,
+      punchIn: finalPunchIn, punchOut: finalPunchOut, transaction,
+    });
+
+    finalPunchIn = sessions.punchIn;
+    finalPunchOut = sessions.punchOut;
+    workedSeconds = sessions.workedSeconds;
+  }
+
   const values = computeAttendance({
     attendanceDate,
     punchIn: finalPunchIn,
     punchOut: finalPunchOut,
+    workedSeconds,
     onDuty,
     dayRule,
     holiday,
@@ -478,47 +653,53 @@ async function recalculateAttendanceForRegularization({
     statusIds,
   });
 
-  values.regularization_id = requestId;
-  values.regularized_at = new Date();
-  values.regularized_by = null;
+  const newRowValues = {
+    emp_id: empId,
+    attendance_date: attendanceDate,
+    punch_in: values.punch_in || null,
+    punch_out: values.punch_out || null,
+    total_hours: values.total_hours,
+    expected_hours: values.expected_hours,
+    late_arrival: values.late_arrival,
+    is_late_arrived: values.is_late_arrived,
+    early_go: values.early_go,
+    is_early_gone: values.is_early_gone,
+    status_id: values.status_id,
+  };
 
-  const daily = await upsertAttendanceRow(
-    db.DailyAttendance,
-    empId,
-    attendanceDate,
-    values,
-    transaction
-  );
+  const daily = await supersedeAndInsert({
+    Model: db.DailyAttendance,
+    current: currentDaily,
+    values: newRowValues,
+    requestId,
+    hrPrId,
+    transaction,
+  });
 
-  const weekly = await upsertAttendanceRow(
-    db.WeeklyAttendance,
-    empId,
-    attendanceDate,
-    values,
-    transaction
-  );
+  const weekly = await supersedeAndInsert({
+    Model: db.WeeklyAttendance,
+    current: currentWeekly,
+    values: newRowValues,
+    requestId,
+    hrPrId,
+    transaction,
+  });
 
-  const monthly = await upsertAttendanceRow(
-    db.MonthlyAttendance,
-    empId,
-    attendanceDate,
-    values,
-    transaction
-  );
-
-  await daily.update(
-    {
-      regularization_id: requestId,
-      regularized_at: new Date(),
-    },
-    { transaction }
-  );
+  const monthly = await supersedeAndInsert({
+    Model: db.MonthlyAttendance,
+    current: currentMonthly,
+    values: newRowValues,
+    requestId,
+    hrPrId,
+    transaction,
+  });
 
   await insertAttendanceLogs({
     transaction,
     empId,
     attendanceDate,
     items,
+    requestId,
   });
 
   return {
@@ -609,17 +790,32 @@ async function applyPunchOnRaise({ transaction, prId, empId, attendanceDate, ite
     monthly: monthly.toJSON ? monthly.toJSON() : monthly,
   };
 }
+
+/**
+ * Writes the PUNCH_IN / PUNCH_OUT times of an approved regularization into
+ * attendance_logs.
+ *
+ * attendance_logs has a UNIQUE index on (emp_id, punch_time), so a plain insert
+ * fails ("Validation error") in two situations:
+ *   1. the request is approved again after a revert: its earlier punch is still
+ *      there (deactivated by the revert);
+ *   2. a real device punch already exists at exactly that time.
+ *
+ * So per punch:
+ *   - our own earlier regularization punch  -> reactivate it (is_active = TRUE)
+ *   - otherwise insert it, and silently skip when a punch with the same
+ *     (emp_id, punch_time) already exists (a real punch is never touched).
+ */
 async function insertAttendanceLogs({
   transaction,
   empId,
   attendanceDate,
   items,
+  requestId = null,
 }) {
   if (!empId || !attendanceDate || !items || !items.length) {
     return;
   }
-
-  const logs = [];
 
   for (const item of items) {
     const typeCode = String(
@@ -640,35 +836,87 @@ async function insertAttendanceLogs({
 
     const normalizedPunchTime = normalizeTimestampString(punchTime);
 
-    logs.push({
-      emp_id: empId,
-      punch_time: new Date(
+    const replacements = {
+      empId: String(empId).trim(),
+      punchTime: new Date(
         `${normalizedPunchTime.replace(" ", "T")}+05:30`
-      ),
-      device_ip: "ATTENDANCE_REGULARIZATION",
-      device_sn: "ATTENDANCE_REGULARIZATION",
-      created_at: new Date(),
-      raw_log: {
+      ).toISOString(),
+      createdAt: new Date().toISOString(),
+      rawLog: JSON.stringify({
         source: "ATTENDANCE_REGULARIZATION",
         type: typeCode,
         attendance_date: attendanceDate,
+        request_id: requestId,
         regularized: true,
         punch_time: normalizedPunchTime,
-      },
-    });
-  }
+      }),
+    };
 
-  if (!logs.length) {
+    // 1) our own earlier punch (deactivated by a revert): bring it back
+    await db.sequelize.query(
+      `UPDATE public.attendance_logs
+          SET is_active = TRUE,
+              raw_log = :rawLog
+        WHERE emp_id = :empId
+          AND punch_time = :punchTime
+          AND device_sn = 'ATTENDANCE_REGULARIZATION'`,
+      { replacements, transaction }
+    );
+
+    // 2) insert it; skip if a punch at this exact time already exists
+    await db.sequelize.query(
+      `INSERT INTO public.attendance_logs
+         (emp_id, punch_time, device_ip, device_sn, created_at, raw_log)
+       VALUES
+         (:empId, :punchTime, 'ATTENDANCE_REGULARIZATION',
+          'ATTENDANCE_REGULARIZATION', :createdAt, :rawLog)
+       ON CONFLICT DO NOTHING`,
+      { replacements, transaction }
+    );
+  }
+}
+
+/**
+ * Call this when a regularization is REVERTED.
+ *
+ * Approving a request inserts its PUNCH_IN / PUNCH_OUT times into
+ * attendance_logs. If they stayed active after a revert, the attendance cron
+ * would see that the restored original row no longer matches the punches,
+ * recalculate it from them, and quietly re-apply the regularization.
+ *
+ * At most one regularization per employee and date can be active at a time, so
+ * matching on employee + date is enough; this also covers requests approved
+ * before request_id was stored in raw_log.
+ */
+async function deactivateRegularizationLogs({
+  transaction,
+  empId,
+  attendanceDate,
+}) {
+  if (!empId || !attendanceDate) {
     return;
   }
 
-  await db.AttendanceLog.bulkCreate(logs, {
-    transaction,
-  });
+  await db.sequelize.query(
+    `UPDATE public.attendance_logs
+        SET is_active = FALSE
+      WHERE TRIM(emp_id) = :empId
+        AND device_sn = 'ATTENDANCE_REGULARIZATION'
+        AND (raw_log::jsonb ->> 'attendance_date') = :attendanceDate
+        AND COALESCE(is_active, TRUE) = TRUE`,
+    {
+      replacements: {
+        empId: String(empId).trim(),
+        attendanceDate: String(attendanceDate),
+      },
+      transaction,
+    }
+  );
 }
 
 
 module.exports = {
   recalculateAttendanceForRegularization,
   applyPunchOnRaise,
+  deactivateRegularizationLogs,
 };
