@@ -188,10 +188,22 @@ const withHint = (error) =>
  */
 const decideCalculation = (input, defaults) => {
   if (hasVal(input.override_amount)) {
-    if (isNaN(Number(input.override_amount))) {
+    const overrideAmount = Number(input.override_amount);
+
+    if (isNaN(overrideAmount)) {
       throw new ApiError(400, "override_amount must be a number");
     }
-    return { calcType: "FIXED", base: null, value: input.override_amount, note: null };
+    if (overrideAmount < 0) {
+      throw new ApiError(400, "override_amount cannot be negative");
+    }
+
+    
+    const rule = decideCalculation(
+      { ...input, override_amount: undefined },
+      defaults
+    );
+
+    return { ...rule, overrideAmount };
   }
 
   const calcType = hasVal(input.calculation_type)
