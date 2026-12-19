@@ -29,7 +29,10 @@ module.exports = (sequelize, DataTypes) => {
         allowNull: true,
         defaultValue: "00:00:00",
       },
-
+        shift_id: {
+        type: DataTypes.INTEGER,
+        allowNull: true,
+      },
       expected_hours: {
         type: DataTypes.STRING,
         allowNull: true,

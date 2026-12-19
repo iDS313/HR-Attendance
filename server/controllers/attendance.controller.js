@@ -1199,7 +1199,21 @@ exports.getTodayOrganizationAttendance = async (req, res) => {
         COALESCE(
           EXTRACT(EPOCH FROM da.total_hours),
           0
-        ) AS total_seconds
+        ) AS total_seconds,
+
+        /*
+         * SHIFT (stored on the attendance row for that date)
+         */
+        da.shift_id,
+        sm.sm_shift_code                      AS shift_code,
+        sm.sm_shift_name                      AS shift_name,
+        TO_CHAR(sm.sm_start_time, 'HH24:MI')  AS shift_start_time,
+        TO_CHAR(sm.sm_end_time,   'HH24:MI')  AS shift_end_time,
+        sm.sm_expected_hours                  AS shift_expected_hours,
+        sm.sm_half_day_hours                  AS shift_half_day_hours,
+        sm.sm_grace_in_minutes                AS shift_grace_in_minutes,
+        sm.sm_grace_out_minutes               AS shift_grace_out_minutes,
+        sm.sm_is_overnight                    AS shift_is_overnight
 
       FROM public.organizations o
 
@@ -1217,6 +1231,9 @@ exports.getTodayOrganizationAttendance = async (req, res) => {
       LEFT JOIN public.attendence_status ast
         ON ast.id = da.status_id
         AND COALESCE(ast.is_active, TRUE) = TRUE
+
+      LEFT JOIN public.shift_master sm
+        ON sm.sm_shift_id = da.shift_id
 
       WHERE ${commonWhere}
 
@@ -1291,6 +1308,25 @@ exports.getTodayOrganizationAttendance = async (req, res) => {
         role: row.role,
         status_id: row.status_id || null,
         status: row.status || "Absent",
+
+        /*
+         * SHIFT DETAILS
+         */
+        shift_id: row.shift_id || null,
+        shift: row.shift_id
+          ? {
+              shift_id: row.shift_id,
+              code: row.shift_code,
+              name: row.shift_name,
+              start_time: row.shift_start_time,
+              end_time: row.shift_end_time,
+              expected_hours: Number(row.shift_expected_hours),
+              half_day_hours: Number(row.shift_half_day_hours),
+              grace_in_minutes: row.shift_grace_in_minutes,
+              grace_out_minutes: row.shift_grace_out_minutes,
+              is_overnight: row.shift_is_overnight,
+            }
+          : null,
 
         /*
          * API STATUS COLORS

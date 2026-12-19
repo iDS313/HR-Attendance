@@ -191,11 +191,11 @@ function buildAttendanceQuery({ table, notify = false }) {
   const T = `public.${table}`;
 
   const upsert = `
-  INSERT INTO ${T}
+    INSERT INTO ${T}
   (
     attendance_date, punch_in, punch_out, total_hours, expected_hours,
     created_at, updated_at, emp_id,
-    late_arrival, is_late_arrived, early_go, is_early_gone, status_id,
+    late_arrival, is_late_arrived, early_go, is_early_gone, status_id, shift_id,
     is_regularized, regularization_id, regularized_at, regularized_by
   )
   SELECT
@@ -203,7 +203,7 @@ function buildAttendanceQuery({ table, notify = false }) {
     CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata',
     CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata',
     emp_id,
-    late_arrival, is_late_arrived, early_go, is_early_gone, status_id,
+    late_arrival, is_late_arrived, early_go, is_early_gone, status_id, shift_id,
     FALSE, NULL, NULL, NULL
   FROM calculated
   ON CONFLICT (emp_id, attendance_date) WHERE is_current = TRUE
@@ -217,6 +217,7 @@ function buildAttendanceQuery({ table, notify = false }) {
     early_go = EXCLUDED.early_go,
     is_early_gone = EXCLUDED.is_early_gone,
     status_id = EXCLUDED.status_id,
+     shift_id = EXCLUDED.shift_id,
     updated_at = CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata'
   /* HR-regularized rows are not overwritten, except to fill in the punch out
      when HR only regularized the punch in */
@@ -826,7 +827,9 @@ calculated AS
            COALESCE(sr.sm_half_day_hours, sr.sm_expected_hours / 2.0)
         THEN sid.half_day_id
       ELSE sid.short_attendance_id
-    END AS status_id
+        END AS status_id,
+
+    sr.esr_shift_id AS shift_id
 
   FROM work_duration p
   LEFT JOIN shift_rule sr
