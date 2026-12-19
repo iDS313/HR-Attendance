@@ -614,10 +614,10 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
     const totalItems = parseInt(countResult.rows[0].total, 10);
 
     /*
-   * =========================================================
-   * ATTENDANCE SUMMARY (for the selected end date)
-   * =========================================================
-   */
+     * =========================================================
+     * ATTENDANCE SUMMARY (for the selected end date)
+     * =========================================================
+     */
 
     const todayAttendanceQuery = `
       WITH active_employees AS (
@@ -682,7 +682,7 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
     `;
 
     const todayAttendanceResult = await db.query(todayAttendanceQuery, [today]);
-
+    
 
     const todaySummary = {
       totalEmployees: parseInt(
@@ -899,7 +899,21 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
             ''
           ),
           '#FFFFFF'
-        ) AS font_color
+        ) AS font_color,
+
+        /*
+         * SHIFT (stored on the attendance row for that date)
+         */
+        wa.shift_id,
+        sm.sm_shift_code                      AS shift_code,
+        sm.sm_shift_name                      AS shift_name,
+        TO_CHAR(sm.sm_start_time, 'HH24:MI')  AS shift_start_time,
+        TO_CHAR(sm.sm_end_time,   'HH24:MI')  AS shift_end_time,
+        sm.sm_expected_hours                  AS shift_expected_hours,
+        sm.sm_half_day_hours                  AS shift_half_day_hours,
+        sm.sm_grace_in_minutes                AS shift_grace_in_minutes,
+        sm.sm_grace_out_minutes               AS shift_grace_out_minutes,
+        sm.sm_is_overnight                    AS shift_is_overnight
 
       FROM employees e
 
@@ -924,6 +938,12 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
           ast.is_active,
           TRUE
         ) = TRUE
+
+      /*
+       * Shift assigned for that date
+       */
+      LEFT JOIN public.shift_master sm
+        ON sm.sm_shift_id = wa.shift_id
 
       WHERE
       (
@@ -1014,6 +1034,25 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
     }
 
     /*
+     * Build the shift object (null when no shift was assigned that day)
+     */
+    const buildShift = (row) =>
+      row.shift_id
+        ? {
+            shift_id: row.shift_id,
+            code: row.shift_code,
+            name: row.shift_name,
+            start_time: row.shift_start_time,
+            end_time: row.shift_end_time,
+            expected_hours: Number(row.shift_expected_hours),
+            half_day_hours: Number(row.shift_half_day_hours),
+            grace_in_minutes: row.shift_grace_in_minutes,
+            grace_out_minutes: row.shift_grace_out_minutes,
+            is_overnight: row.shift_is_overnight,
+          }
+        : null;
+
+    /*
      * =========================================================
      * FORMAT ROWS
      * =========================================================
@@ -1071,6 +1110,11 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
         status_id: row.status_id,
 
         status: row.status,
+
+        // shift
+        shift_id: row.shift_id || null,
+
+        shift: buildShift(row),
 
         /*
          * Colors returned from attendance status master
@@ -1130,6 +1174,11 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
         status_id: row.status_id,
 
         status: row.status,
+
+        // shift
+        shift_id: row.shift_id,
+
+        shift: row.shift,
 
         /*
          * Return status colors
