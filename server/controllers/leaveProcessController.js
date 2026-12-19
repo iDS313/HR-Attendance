@@ -13,6 +13,7 @@ const { getPaginationParams } = require("../utils/pagination");
 const { Op, literal, QueryTypes, Sequelize } = require("sequelize");
 const models = require("../models");
 const { sequelize } = require("../db/SequelizeDB");
+const approvalService = require("../services/approvalService");
 
 const {
   Personal,
@@ -57,6 +58,21 @@ function getLoggedInPrId(req) {
   return parsedPrId;
 }
 
+function hasAdminRole(req) {
+  const roles = Array.isArray(req.user?.role) ? req.user.role : [req.user?.role];
+  return roles.some((role) =>
+    ["HR-ADMIN", "SUPER-ADMIN"].includes(String(role || "").trim().toUpperCase())
+  );
+}
+
+function assertSelfOrAdmin(req, targetPrId) {
+  if (Number(targetPrId) !== getLoggedInPrId(req) && !hasAdminRole(req)) {
+    const error = new Error("You are not authorized to access this employee's leave data.");
+    error.statusCode = 403;
+    throw error;
+  }
+}
+
 function isValidDate(dateString) {
   if (
     !dateString ||
@@ -92,6 +108,24 @@ async function withTransaction(callback) {
   } finally {
     client.release();
   }
+}
+
+async function withApprovalTransaction(callback) {
+  return sequelize.transaction(async (transaction) => {
+    const client = {
+      query: async (sql, values = []) => {
+        const [rows, metadata] = await sequelize.query(sql, {
+          bind: values,
+          transaction,
+        });
+        return {
+          rows,
+          rowCount: metadata.rowCount ?? rows.length,
+        };
+      },
+    };
+    return callback(client, transaction);
+  });
 }
 
 async function getLeaveStatusId(client, statusName) {
@@ -237,6 +271,7 @@ exports.getMyLeaveSummary = async (req, res) => {
     if (!Number.isInteger(prId) || prId <= 0) {
       return errorResponse(res, "Valid pr_id is required.", 400);
     }
+    assertSelfOrAdmin(req, prId);
 
     const year = validateYear(req.query.year) || new Date().getFullYear();
 
@@ -250,12 +285,16 @@ exports.getMyLeaveSummary = async (req, res) => {
 
     return successResponse(res, 200, result.rows[0], "Leave summary fetched successfully.");
   } catch (error) {
+    if (error.statusCode) return errorResponse(res, error.statusCode, error.message, error.code);
     return handleDbError(res, error);
   }
 };
 
 exports.getAllEmployeesLeaveSummary = async (req, res) => {
   try {
+    if (!hasAdminRole(req)) {
+      return errorResponse(res, 403, "Administrator access is required.");
+    }
     const year = validateYear(req.query.year) || new Date().getFullYear();
     const page = Math.max(Number(req.query.page) || 1, 1);
     const limit = Math.max(Number(req.query.limit) || 10, 1);
@@ -308,6 +347,7 @@ exports.getAllEmployeesLeaveSummary = async (req, res) => {
       "Employees leave summary fetched successfully."
     );
   } catch (error) {
+    if (error.statusCode) return errorResponse(res, error.statusCode, error.message, error.code);
     return handleDbError(res, error);
   }
 };
@@ -439,7 +479,7 @@ exports.applyLeave = async (req, res) => {
 
     const year = Number(from_date.substring(0, 4));
 
-    const result = await withTransaction(async (client) => {
+    const result = await withApprovalTransaction(async (client, transaction) => {
       const employee = await getEmployee(client, prId);
 
        const employeeResult = await client.query(
@@ -454,35 +494,20 @@ exports.applyLeave = async (req, res) => {
       }
 
       const employeeDetails = employeeResult.rows[0];
-      const reportingTo = employeeDetails.or_reporting_to_id;
-
-      if (!reportingTo) {
-        const error = new Error("Reporting manager is not assigned to this employee.");
-        error.statusCode = 400;
-        throw error;
-      }
-
-      const managerResult = await client.query(
-        `SELECT o.or_id, o.pr_id, o.or_emp_id, o.or_organization_name, o.or_official_email, p.pr_first_name, p.pr_last_name, p.pr_email FROM public.organizations o LEFT JOIN public.personal p ON p.pr_id = o.pr_id WHERE o.pr_id = $1 AND o.or_is_active = TRUE LIMIT 1`,
-        [reportingTo]
-      );
-
-      if (managerResult.rows.length === 0) {
-        const error = new Error("Reporting manager details not found.");
-        error.statusCode = 400;
-        throw error;
-      }
-
-      const manager = managerResult.rows[0];
-
-      if (!manager.or_official_email) {
-        const error = new Error("Reporting manager email is not configured.");
-        error.statusCode = 400;
-        throw error;
-      }
+      const reportingOrgId = employeeDetails.or_reporting_to_id;
+      const managerResult = reportingOrgId
+        ? await client.query(
+            `SELECT o.or_id, o.pr_id, o.or_emp_id, o.or_organization_name, o.or_official_email, p.pr_first_name, p.pr_last_name, p.pr_email FROM public.organizations o LEFT JOIN public.personal p ON p.pr_id = o.pr_id WHERE o.or_id = $1 AND o.or_is_active = TRUE LIMIT 1`,
+            [reportingOrgId]
+          )
+        : { rows: [] };
+      const manager = managerResult.rows[0] || null;
+      const reportingTo = manager?.pr_id || null;
 
       const employeeName = [employeeDetails.pr_first_name, employeeDetails.pr_last_name].filter(Boolean).join(" ").trim();
-      const managerName = [manager.pr_first_name, manager.pr_last_name].filter(Boolean).join(" ").trim();
+      const managerName = manager
+        ? [manager.pr_first_name, manager.pr_last_name].filter(Boolean).join(" ").trim()
+        : "Approver";
       const employeeEmail = employeeDetails.or_official_email || employeeDetails.pr_email || null;
 
       const leaveType = await getApplicableLeaveType(client, prId, leaveTypeId, from_date, to_date);
@@ -610,6 +635,13 @@ const quotaResult = await client.query(
    reportingTo, requestId, half.isHalfDay, half.halfDay, half.fromTime, half.toTime]
 );
 
+      const approval = await approvalService.submitForApproval({
+        requestTypeCode: "LEAVE",
+        requestId: insertResult.rows[0].lr_leave_request_id,
+        employeePrId: prId,
+        transaction,
+      });
+
       await client.query(
         `UPDATE public.leave_quota SET lq_pending_days = COALESCE(lq_pending_days, 0) + $1, lq_updated_at = CURRENT_TIMESTAMP, lq_updated_by = $2 WHERE lq_id = $3`,
         [totalDays, prId, quota.lq_id]
@@ -623,14 +655,17 @@ const quotaResult = await client.query(
      name: employeeName || employeeDetails.or_emp_id || "Employee",
           email: employeeEmail,
         },
-        reporting_manager: {
-          pr_id: manager.pr_id,
-          emp_id: manager.or_emp_id,
-          name: managerName || manager.or_emp_id || "Manager",
-          email: manager.or_official_email || manager.pr_email || null,
-        },
+        reporting_manager: manager
+          ? {
+              pr_id: manager.pr_id,
+              emp_id: manager.or_emp_id,
+              name: managerName || manager.or_emp_id || "Manager",
+              email: manager.or_official_email || manager.pr_email || null,
+            }
+          : null,
         employee_type_id: employee.employee_type_id,
         reporting_to: reportingTo,
+        approval,
         leave_type: leaveType,
         total_days: totalDays,
         is_paid: isPaid,
@@ -643,10 +678,6 @@ const quotaResult = await client.query(
       const request = result.request;
       const employee = result.employee;
       const manager = result.reporting_manager;
-
-      if (!manager.email) {
-        throw new Error("Reporting manager email is not configured.");
-      }
 
       const appliedAt = (() => {
         const date = new Date(request.lr_applied_at);
@@ -663,8 +694,8 @@ const quotaResult = await client.query(
       })();
 
       const emailData = {
-        manager_name: manager.name || "Manager",
-        manager_id: manager.emp_id || manager.pr_id,
+        manager_name: manager?.name || "Approver",
+        manager_id: manager?.emp_id || manager?.pr_id || "-",
         employee_name: employee.name || "Employee",
         employee_id: employee.emp_id || employee.pr_id,
         employee_email: employee.email || "-",
@@ -679,7 +710,14 @@ const quotaResult = await client.query(
         applied_at: appliedAt,
       };
 
-      await sendEmail(manager.email, `Leave Request - ${request.request_id || employee.emp_id}`, "leave_request", emailData);
+      if (manager?.email) {
+        await sendEmail(
+          manager.email,
+          `Leave Request - ${request.request_id || employee.emp_id}`,
+          "leave_request",
+          emailData
+        );
+      }
 
       if (employee.email) {
         await sendEmail(employee.email, `Leave Request Submitted - ${request.request_id || employee.emp_id}`, "leave_request_employee", emailData);
@@ -747,20 +785,25 @@ const quotaResult = await client.query(
         [request.lr_leave_request_id]
       );
 
-console.log(`[LEAVE EMAIL SENT] Request=${request.request_id} Manager=${manager.email} Employee=${employee.email || "N/A"}`);
+console.log(`[LEAVE EMAIL SENT] Request=${request.request_id} Manager=${manager?.email || "No direct manager email"} Employee=${employee.email || "N/A"}`);
     } catch (emailError) {
       console.error(`[LEAVE EMAIL ERROR] Request=${result.request.request_id}`, emailError);
     }
 
     return successResponse(res, 200, result, "Leave applied successfully.");
   } catch (error) {
+    if (error.statusCode) return errorResponse(res, error.statusCode, error.message, error.code);
     return handleDbError(res, error);
   }
 };
 
 exports.getMyLeaveRequests = async (req, res) => {
   try {
-    const prId = Number(req.query.pr_id);
+    const prId = req.query.pr_id ? Number(req.query.pr_id) : getLoggedInPrId(req);
+    if (!Number.isInteger(prId) || prId <= 0) {
+      return errorResponse(res, 400, "Valid pr_id is required.");
+    }
+    assertSelfOrAdmin(req, prId);
 
     const { page, limit, offset } = getPaginationParams(req);
 
@@ -900,6 +943,15 @@ exports.getLeaveRequestById = async (req, res) => {
     }
 
     const lr = result.toJSON();
+    if (Number(lr.lr_pr_id) !== prId && !hasAdminRole(req)) {
+      const history = await approvalService.getApprovalHistory("LEAVE", requestId);
+      const wasApprover = history.some((instance) =>
+        instance.steps.some((step) => Number(step.approver_pr_id) === prId)
+      );
+      if (!wasApprover) {
+        return errorResponse(res, 403, "You are not authorized to view this leave request.");
+      }
+    }
 
     const [employeePersonal, reportingPersonal, employeeOrg, reportingOrg] = await Promise.all([
       Personal.findOne({ where: { pr_id: lr.lr_pr_id } }),
@@ -973,7 +1025,7 @@ exports.cancelLeave = async (req, res) => {
             );
         }
 
-        const result = await withTransaction(async (client) => {
+        const result = await withApprovalTransaction(async (client, transaction) => {
             const cancelledStatusId =
                 await getLeaveStatusId(client, "Cancelled");
 
@@ -1063,6 +1115,22 @@ exports.cancelLeave = async (req, res) => {
 
                 error.statusCode = 400;
                 throw error;
+            }
+
+            if (currentStatus === "pending") {
+                const approvalInstance = await approvalService.getCurrentInstance(
+                    "LEAVE",
+                    requestId,
+                    { transaction }
+                );
+                if (approvalInstance?.status === approvalService.INSTANCE_STATUS.PENDING) {
+                    await approvalService.cancelWorkflow({
+                        requestTypeCode: "LEAVE",
+                        requestId,
+                        remarks: reason || "Leave request cancelled",
+                        transaction,
+                    });
+                }
             }
 
             const today = new Date()
@@ -1560,6 +1628,7 @@ exports.getPendingApprovals = async (req, res) => {
 
 return res.status(200).json({ success: true, message: mapped, data: total, pagination: limit });
   } catch (error) {
+    if (error.statusCode) return errorResponse(res, error.statusCode, error.message, error.code);
     return handleDbError(res, error);
   }
 };
@@ -1850,7 +1919,7 @@ try {
 
     const newYear = fromYear;
 
-    const result = await withTransaction(async (client) => {
+    const result = await withApprovalTransaction(async (client, transaction) => {
       const pendingStatusId = await getLeaveStatusId(client, "Pending");
 
       if (!Number.isInteger(Number(pendingStatusId)) || Number(pendingStatusId) <= 0) {
@@ -2179,7 +2248,7 @@ try {
      lr_updated_at = CURRENT_TIMESTAMP, lr_updated_by = $12
    WHERE lr_leave_request_id = $13 RETURNING *`,
   [newLeaveTypeId, from_date, to_date, requestedDays, reason || null, Number(pendingStatusId),
-   reportingToId, half.isHalfDay, half.halfDay, half.fromTime, half.toTime, prId, requestId]
+   manager.pr_id, half.isHalfDay, half.halfDay, half.fromTime, half.toTime, prId, requestId]
 );
 
       if (updateResult.rows.length === 0) {
@@ -2188,8 +2257,28 @@ try {
         throw error;
       }
 
+      const currentInstance = await approvalService.getCurrentInstance(
+        "LEAVE",
+        requestId,
+        { transaction }
+      );
+      const approval = currentInstance
+        ? await approvalService.resubmitForApproval({
+            requestTypeCode: "LEAVE",
+            requestId,
+            employeePrId: prId,
+            transaction,
+          })
+        : await approvalService.submitForApproval({
+            requestTypeCode: "LEAVE",
+            requestId,
+            employeePrId: prId,
+            transaction,
+          });
+
       return {
         request: updateResult.rows[0],
+        approval,
         employee: {
           pr_id: employee.pr_id,
           name: employee.employee_name || employee.or_emp_id || "Employee",
@@ -2309,6 +2398,7 @@ try {
     return successResponse(res, 200, result, "Leave request edited successfully and sent for approval again.");
   } catch (error) {
     console.error("[EDIT LEAVE ERROR]", error);
+    if (error.statusCode) return errorResponse(res, error.statusCode, error.message, error.code);
     return handleDbError(res, error);
   }
 };
@@ -2544,6 +2634,9 @@ exports.rejectLeave = async (req, res) => {
 
 exports.getAllLeaveRequests = async (req, res) => {
   try {
+    if (!hasAdminRole(req)) {
+      return errorResponse(res, 403, "Administrator access is required.");
+    }
     const { page, limit, offset } = getPaginationParams(req);
     const year = req.query.year ? validateYear(req.query.year) : null;
     const status = req.query.status || null;
@@ -2591,6 +2684,7 @@ exports.getEmployeeLeaveBalance = async (req, res) => {
     if (!Number.isInteger(employeePrId) || employeePrId <= 0) {
       return errorResponse(res, "Valid employee pr_id is required.", 400);
     }
+    assertSelfOrAdmin(req, employeePrId);
     const year = validateYear(req.query.year) || new Date().getFullYear();
 
     const result = await withTransaction(async (client) => {
@@ -2621,6 +2715,7 @@ exports.getEmployeeLeaveRequests = async (req, res) => {
     if (!Number.isInteger(employeePrId) || employeePrId <= 0) {
       return errorResponse(res, "Valid employee pr_id is required.", 400);
     }
+    assertSelfOrAdmin(req, employeePrId);
     const { page, limit, offset } = getPaginationParams(req);
     const year = req.query.year ? validateYear(req.query.year) : null;
 
@@ -3160,11 +3255,12 @@ exports.getLeaveRequestsByReportingToId = async (req, res) => {
 
 exports.getMyReportingDetails = async (req, res) => {
   try {
-    const prId = Number(req.query.pr_id);
+    const prId = req.query.pr_id ? Number(req.query.pr_id) : getLoggedInPrId(req);
 
     if (!Number.isInteger(prId) || prId <= 0) {
       return errorResponse(res, "Valid pr_id is required.", 400);
     }
+    assertSelfOrAdmin(req, prId);
 
     const result = await db.query(
       `SELECT o.Pr_Id AS employee_pr_id, p.Pr_First_Name AS employee_first_name, p.Pr_Last_Name AS employee_last_name, p.Pr_Email AS employee_email, p.Pr_Contact AS employee_contact, o.Or_Emp_Id AS employee_id, o.Or_Official_Email AS employee_official_email, o.Or_Official_Contact AS employee_official_contact, o.Or_Organization_Name AS employee_organization_name, o.Or_Organization_Location AS employee_organization_location, o.Or_Joining_Date AS employee_joining_date, o.Or_Department_Id AS employee_department_id, o.Or_Designation_Id AS employee_designation_id, o.Or_Employee_Type_Id AS employee_type_id,
@@ -3188,8 +3284,9 @@ exports.getReportingLeaveStatusCounts = async (req, res) => {
     const reportingTo = Number(req.params.id);
 
     if (!Number.isInteger(reportingTo) || reportingTo <= 0) {
-      return errorResponse(res, 400, null, "Invalid reporting user ID");
+      return errorResponse(res, 400, "Invalid reporting user ID");
     }
+    assertSelfOrAdmin(req, reportingTo);
 
     const result = await db.query(
       `SELECT ls.ls_leave_status_id AS status_id, ls.ls_leave_status_name AS status, COUNT(lr.lr_leave_request_id) AS total_count FROM public.leave_status ls LEFT JOIN public.leave_requests lr ON lr.lr_status_id = ls.ls_leave_status_id AND lr.lr_reporting_to = $1 GROUP BY ls.ls_leave_status_id, ls.ls_leave_status_name ORDER BY ls.ls_leave_status_id`,
@@ -3205,3 +3302,110 @@ exports.getReportingLeaveStatusCounts = async (req, res) => {
 module.exports.getLoggedInPrId = getLoggedInPrId;
 module.exports.calculateTotalDays = calculateTotalDays;
 module.exports.validateYear = validateYear;
+
+exports.getPendingApprovals = async (req, res) => {
+  try {
+    const approverPrId = getLoggedInPrId(req);
+    const { page, limit } = getPaginationParams(req);
+    const result = await approvalService.getPendingApprovals({
+      approverPrId,
+      requestType: "LEAVE",
+      page,
+      limit,
+    });
+    const mapped = await Promise.all(
+      result.items.map(async (item) => {
+        const rows = await sequelize.query(
+          `SELECT lr.lr_leave_request_id AS request_id, lr.lr_pr_id, lr.lr_leave_type_id,
+                  lr.lr_from_date, lr.lr_to_date, lr.lr_total_days, lr.lr_reason,
+                  lr.lr_applied_at, ls.ls_leave_status_name AS request_status,
+                  lt.lt_leave_type_name, lt.lt_leave_type_code,
+                  o.or_emp_id AS employee_id, o.or_organization_name AS employee_name
+             FROM public.leave_requests lr
+             JOIN public.leave_status ls ON ls.ls_leave_status_id = lr.lr_status_id
+             JOIN public.leave_types lt ON lt.lt_leave_type_id = lr.lr_leave_type_id
+             LEFT JOIN public.organizations o ON o.pr_id = lr.lr_pr_id
+            WHERE lr.lr_leave_request_id = $1`,
+          { bind: [item.request_id], type: QueryTypes.SELECT }
+        );
+        return { ...item, request: rows[0] || null };
+      })
+    );
+    return res.status(200).json({
+      success: true,
+      message: mapped,
+      data: result.total,
+      pagination: limit,
+    });
+  } catch (error) {
+    if (error.statusCode) return errorResponse(res, error.statusCode, error.message, error.code);
+    return handleDbError(res, error);
+  }
+};
+
+async function processLeaveApprovalAction(req, res, action) {
+  try {
+    const approverPrId = getLoggedInPrId(req);
+    const requestId = Number(req.params.id);
+    if (!Number.isInteger(requestId) || requestId <= 0) {
+      return errorResponse(res, 400, "Valid leave request ID is required.");
+    }
+
+    const remarks = req.body?.remark ?? req.body?.remarks ?? null;
+    const result = await sequelize.transaction(async (transaction) => {
+      const rows = await sequelize.query(
+        `SELECT lr.lr_leave_request_id, ls.ls_leave_status_name
+           FROM public.leave_requests lr
+           JOIN public.leave_status ls ON ls.ls_leave_status_id = lr.lr_status_id
+          WHERE lr.lr_leave_request_id = $1
+          FOR UPDATE OF lr`,
+        { bind: [requestId], transaction, type: QueryTypes.SELECT }
+      );
+      if (!rows.length) {
+        const error = new Error("Leave request not found.");
+        error.statusCode = 404;
+        throw error;
+      }
+      if (!["pending", "in review"].includes(String(rows[0].ls_leave_status_name).toLowerCase())) {
+        const error = new Error(`Leave request is not pending (status: ${rows[0].ls_leave_status_name}).`);
+        error.statusCode = 409;
+        throw error;
+      }
+
+      const approvalResult = action === "approve"
+        ? await approvalService.processApproval({
+            requestTypeCode: "LEAVE",
+            requestId,
+            approverPrId,
+            remarks,
+            transaction,
+          })
+        : await approvalService.processRejection({
+            requestTypeCode: "LEAVE",
+            requestId,
+            approverPrId,
+            remarks,
+            transaction,
+          });
+      return approvalResult;
+    });
+
+    const final = action === "approve" ? result.finalApproved : result.outcome === "REJECTED";
+    return successResponse(
+      res,
+      200,
+      action === "reject"
+        ? "Leave request rejected."
+        : final
+          ? "Leave approved successfully."
+          : "Approval recorded; workflow continues.",
+      result
+    );
+  } catch (error) {
+    if (error.statusCode) return errorResponse(res, error.statusCode, error.message, error.code);
+    return handleDbError(res, error);
+  }
+}
+
+exports.approveLeave = (req, res) => processLeaveApprovalAction(req, res, "approve");
+exports.rejectLeave = (req, res) => processLeaveApprovalAction(req, res, "reject");

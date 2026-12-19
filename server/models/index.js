@@ -35,6 +35,12 @@ db.Experience = require("./experience")(sequelize, DataTypes);
 db.Nominee = require("./nominee")(sequelize, DataTypes);
 db.VendorMaster = require("./vendorMaster")(sequelize, DataTypes);
 db.ActivityLogMobile = require("./activityLogMobile")(sequelize,DataTypes);
+db.ApprovalRequestType = require("./approvalRequestType")(sequelize, DataTypes);
+db.ApprovalApproverType = require("./approvalApproverType")(sequelize, DataTypes);
+db.ApprovalWorkflow = require("./approvalWorkflow")(sequelize, DataTypes);
+db.ApprovalWorkflowStep = require("./approvalWorkflowStep")(sequelize, DataTypes);
+db.ApprovalInstance = require("./approvalInstance")(sequelize, DataTypes);
+db.ApprovalInstanceStep = require("./approvalInstanceStep")(sequelize, DataTypes);
 
 /* ---------- Attendance & Holiday Models ---------- */
 db.ActivityLog       = require("./activityLog")(sequelize, DataTypes);
@@ -1179,6 +1185,41 @@ db.MonthlyPayrollDetail.belongsTo(db.EmployeeSalaryAdjustment, {
   constraints: false,
 });
 
+
+db.ApprovalRequestType.hasMany(db.ApprovalWorkflow, { foreignKey: "request_type_id", as: "workflows" });
+db.ApprovalWorkflow.belongsTo(db.ApprovalRequestType, { foreignKey: "request_type_id", as: "requestType" });
+
+db.ApprovalApproverType.hasMany(db.ApprovalWorkflowStep, { foreignKey: "approver_type_id", as: "steps" });
+db.ApprovalWorkflowStep.belongsTo(db.ApprovalApproverType, { foreignKey: "approver_type_id", as: "approverType" });
+
+db.ApprovalWorkflow.hasMany(db.ApprovalWorkflowStep, { foreignKey: "workflow_id", as: "steps" });
+db.ApprovalWorkflowStep.belongsTo(db.ApprovalWorkflow, { foreignKey: "workflow_id", as: "workflow" });
+
+db.ApprovalWorkflow.hasMany(db.ApprovalInstance, { foreignKey: "workflow_id", as: "instances" });
+db.ApprovalInstance.belongsTo(db.ApprovalWorkflow, { foreignKey: "workflow_id", as: "workflow" });
+
+db.ApprovalRequestType.hasMany(db.ApprovalInstance, { foreignKey: "request_type_id", as: "instances" });
+db.ApprovalInstance.belongsTo(db.ApprovalRequestType, { foreignKey: "request_type_id", as: "requestType" });
+
+db.ApprovalInstance.hasMany(db.ApprovalInstanceStep, { foreignKey: "instance_id", as: "steps" });
+db.ApprovalInstanceStep.belongsTo(db.ApprovalInstance, { foreignKey: "instance_id", as: "instance" });
+
+db.ApprovalWorkflowStep.hasMany(db.ApprovalInstanceStep, { foreignKey: "workflow_step_id", as: "instanceSteps" });
+db.ApprovalInstanceStep.belongsTo(db.ApprovalWorkflowStep, { foreignKey: "workflow_step_id", as: "workflowStep" });
+
+// who raised the request / who has to approve (no DB constraint, display only)
+db.ApprovalInstance.belongsTo(db.Personal, {
+  foreignKey: "employee_pr_id",
+  targetKey: "pr_id",
+  as: "employee",
+  constraints: false,
+});
+db.ApprovalInstanceStep.belongsTo(db.Personal, {
+  foreignKey: "approver_pr_id",
+  targetKey: "pr_id",
+  as: "approver",
+  constraints: false,
+});
 
 
 module.exports = db;

@@ -73,6 +73,9 @@ const leaveTypeRoutes = require("./routes/leaveTypeRoutes");
 const leaveStatusRoutes = require("./routes/LeaveStatusRoutes");
 const leaveProcessRoutes = require("./routes/leaveProcessRoutes");
 const leaveQuotaRoutes = require("./routes/LeaveQuotaRoutes");
+const approvalWorkflowRoutes = require("./routes/approvalWorkflowRoutes");
+const approvalRoutes = require("./routes/approvalRoutes");
+require("./services/approvalRequestHandlers");
 const salarySlipRoutes = require("./routes/salarySlip.routes");
 const bulkEmployeeUploadRoutes = require("./routes/bulkEmployeeUpload.routes");
 const hrSupportRoutes = require("./routes/hrSupport.routes");
@@ -212,6 +215,8 @@ app.use("/api/leave-status", leaveStatusRoutes);
 app.use("/api/leave", leaveProcessRoutes);
 app.use("/api/leaves/types", leavesRoutes);
 app.use("/api/leave-quota", leaveQuotaRoutes);
+app.use("/api/approval-workflows", approvalWorkflowRoutes);
+app.use("/api/approvals", approvalRoutes);
 
 app.use("/api/settings", settingsRoutes);
 app.use("/api/dashboard", dashboardRoutes);

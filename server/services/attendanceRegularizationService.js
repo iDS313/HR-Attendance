@@ -1,6 +1,7 @@
 const db = require("../models");
 const { Op, Sequelize } = require("sequelize");
 const sendEmail = require("../utils/mailer");
+const approvalService = require("./approvalService");
 const {
   recalculateAttendanceForRegularization,
   deactivateRegularizationLogs,
@@ -703,11 +704,12 @@ async function raiseRequest(payload) {
       lock: t.LOCK.UPDATE,
     });
 
-    // if (existing) {
-    //   throw createError(
-    //     "An active regularization request already exists for this attendance date"
-    //   );
-    // }
+    if (existing) {
+      throw createError(
+        "An active regularization request already exists for this attendance date",
+        409
+      );
+    }
 
     let managerId = null;
 
@@ -717,13 +719,35 @@ async function raiseRequest(payload) {
     });
 
     if (organization && organization.or_reporting_to_id) {
-      managerId = organization.or_reporting_to_id;
+      const manager = await db.Organizations.findOne({
+        where: { or_id: organization.or_reporting_to_id },
+        transaction: t,
+      });
+      managerId = manager ? Number(manager.pr_id) : null;
     }
 
     await db.sequelize.query(
       `SELECT pg_advisory_xact_lock(987654321)`,
       { transaction: t }
     );
+
+    const duplicateAfterLock = await db.AttendanceRegularization.findOne({
+      where: {
+        ar_pr_id: Number(prId),
+        ar_attendance_date: normalizedDate,
+        ar_status: {
+          [Op.in]: ["PENDING_MANAGER", "PENDING_HR", "APPROVED"],
+        },
+      },
+      transaction: t,
+      lock: t.LOCK.UPDATE,
+    });
+    if (duplicateAfterLock) {
+      throw createError(
+        "An active regularization request already exists for this attendance date",
+        409
+      );
+    }
 
     const istNow = new Date(
       Date.now() + 5.5 * 60 * 60 * 1000 // UTC + 5:30
@@ -799,6 +823,13 @@ async function raiseRequest(payload) {
       { transaction: t }
     );
 
+    const approval = await approvalService.submitForApproval({
+      requestTypeCode: "REGULARIZATION",
+      requestId: request.ar_id,
+      employeePrId: Number(prId),
+      transaction: t,
+    });
+
     await t.commit();
 
     await sendRegularizationEmails(
@@ -812,6 +843,7 @@ async function raiseRequest(payload) {
       ar_attendance_date: request.ar_attendance_date,
       ar_status: request.ar_status,
       ar_manager_id: request.ar_manager_id,
+      approval_instance_id: Number(approval.instance.id),
       items: normalizedItems.map((item) => ({
         typeCode: item.typeCode,
         punchTime: item.punchTime,
@@ -1139,6 +1171,22 @@ async function cancelRequest(arId, empPrId) {
       );
     }
 
+    const currentInstance = await approvalService.getCurrentInstance(
+      "REGULARIZATION",
+      arId,
+      { transaction: t }
+    );
+    if (currentInstance?.status === approvalService.INSTANCE_STATUS.PENDING) {
+      await approvalService.cancelWorkflow({
+        requestTypeCode: "REGULARIZATION",
+        requestId: arId,
+        remarks: "Request cancelled by employee",
+        transaction: t,
+      });
+    } else if (currentInstance) {
+      throw createError("Approval request is no longer pending", 409);
+    }
+
     await request.update(
       {
         ar_status: "CANCELLED",
@@ -1176,6 +1224,154 @@ async function cancelRequest(arId, empPrId) {
     await t.rollback();
     throw err;
   }
+}
+
+async function finalizeWorkflowApproval({ transaction, requestId, actorPrId, remarks }) {
+  const request = await db.AttendanceRegularization.findByPk(Number(requestId), {
+    transaction,
+    lock: transaction.LOCK.UPDATE,
+  });
+  if (!request) throw createError("Regularization request not found", 404);
+  if (!["PENDING_MANAGER", "PENDING_HR", "PENDING_APPROVAL"].includes(request.ar_status)) {
+    throw createError("Regularization request is not pending", 409);
+  }
+
+  const items = await db.AttendanceRegularizationItem.findAll({
+    where: { ar_id: requestId },
+    order: [["ari_id", "ASC"]],
+    transaction,
+  });
+  const employee = await db.Personal.findByPk(Number(request.ar_pr_id), {
+    transaction,
+    lock: transaction.LOCK.UPDATE,
+  });
+  if (!employee) throw createError("Employee not found", 404);
+
+  const organization = await db.Organizations.findOne({
+    where: { pr_id: Number(request.ar_pr_id), or_is_active: true },
+    transaction,
+    lock: transaction.LOCK.UPDATE,
+  });
+  if (!organization) throw createError("Employee organization record not found", 404);
+
+  const empId = String(organization.or_emp_id || "").trim();
+  if (!empId) throw createError("Attendance employee ID is not configured for this employee");
+
+  const attendanceDate = normalizeAttendanceDate(request.ar_attendance_date);
+  await db.AttendanceRegularizationBackup.destroy({
+    where: { ar_id: requestId },
+    transaction,
+  });
+
+  const attendance = await recalculateAttendanceForRegularization({
+    transaction,
+    prId: Number(request.ar_pr_id),
+    empId,
+    attendanceDate,
+    requestId: Number(requestId),
+    hrPrId: Number(actorPrId),
+    items,
+  });
+
+  await request.update(
+    {
+      ar_status: "APPROVED",
+      ar_hr_id: Number(actorPrId),
+      ar_hr_action_at: NOW_IST,
+      ar_hr_remarks: remarks || null,
+      ar_updated_by: Number(actorPrId),
+      ar_updated_at: NOW_IST,
+    },
+    { transaction }
+  );
+  await db.AttendanceRegularizationLog.create(
+    {
+      ar_id: Number(requestId),
+      action_by: Number(actorPrId),
+      action_role: "APPROVER",
+      action: "APPROVED",
+      remarks: remarks || null,
+      action_at: NOW_IST,
+    },
+    { transaction }
+  );
+
+  return {
+    ar_id: Number(requestId),
+    status: "APPROVED",
+    emp_id: empId,
+    attendance_date: attendanceDate,
+    attendance,
+    regularized: true,
+  };
+}
+
+async function workflowAction(arId, approverPrId, action, remarks) {
+  const t = await db.sequelize.transaction();
+  try {
+    const request = await db.AttendanceRegularization.findByPk(arId, {
+      transaction: t,
+      lock: t.LOCK.UPDATE,
+    });
+    if (!request) throw createError("Regularization request not found", 404);
+    if (!["PENDING_MANAGER", "PENDING_HR", "PENDING_APPROVAL"].includes(request.ar_status)) {
+      throw createError("Regularization request is not pending", 409);
+    }
+
+    const normalizedAction = String(action || "").trim().toUpperCase();
+    if (!["APPROVED", "REJECTED"].includes(normalizedAction)) {
+      throw createError("Action must be APPROVED or REJECTED");
+    }
+
+    const result = normalizedAction === "APPROVED"
+      ? await approvalService.processApproval({
+          requestTypeCode: "REGULARIZATION",
+          requestId: arId,
+          approverPrId,
+          remarks: remarks || null,
+          transaction: t,
+        })
+      : await approvalService.processRejection({
+          requestTypeCode: "REGULARIZATION",
+          requestId: arId,
+          approverPrId,
+          remarks: remarks || null,
+          transaction: t,
+        });
+
+    await t.commit();
+    const event = normalizedAction === "REJECTED"
+      ? "HR_REJECTED"
+      : result.finalApproved
+        ? "HR_APPROVED"
+        : "MANAGER_APPROVED";
+    await sendRegularizationEmails(arId, event, {
+      remarks: remarks || "",
+      manager_remarks: remarks || "",
+      hr_remarks: remarks || "",
+    });
+
+    return {
+      ar_id: Number(arId),
+      status: result.finalApproved
+        ? "APPROVED"
+        : normalizedAction === "REJECTED"
+          ? "REJECTED"
+          : request.ar_status,
+      approval: result,
+    };
+  } catch (err) {
+    if (!t.finished) await t.rollback();
+    throw err;
+  }
+}
+
+async function notifyWorkflowAction(arId, action, remarks) {
+  await sendRegularizationEmails(arId, action, {
+    remarks: remarks || "",
+    manager_remarks: remarks || "",
+    hr_remarks: remarks || "",
+  });
 }
 
 async function getPendingForManager(managerPrId, options = {}) {
@@ -1844,4 +2040,7 @@ module.exports = {
   getPendingForHR,
   hrAction,
   cancelHrAction,
+  finalizeWorkflowApproval,
+  workflowAction,
+  notifyWorkflowAction,
 };
