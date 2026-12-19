@@ -1049,6 +1049,12 @@ db.MissingPunchAttendance.belongsTo(db.ActionStatus, {
   as: "actionStatus",
   constraints: false,
 });
+db.MissingPunchAttendance.belongsTo(db.DailyAttendance, {
+  foreignKey: "missing_punch_attendance_daily_attendance_id",
+  targetKey: "id",
+  as: "dailyAttendance",
+  constraints: false,
+});
 
 /* ---------- LATE / EARLY ATTENDANCE ASSOCIATIONS ---------- */
 db.LateEarlyAttendance.belongsTo(db.Personal, {
