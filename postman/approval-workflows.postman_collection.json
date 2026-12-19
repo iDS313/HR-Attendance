@@ -1,0 +1,582 @@
+{
+  "info": {
+    "_postman_id": "c0b70a65-1c22-4f4b-8c28-9b96aace",
+    "name": "HR Attendance - Leave and Regularization Approvals",
+    "description": "Manual end-to-end checks for the existing approval workflows. Set the collection variables before running. Use a real employee token to submit, an assigned approver token to act, and an HR-ADMIN token for workflow administration and the legacy Regularization HR action route. Existing active workflows are listed first; do not activate or edit production workflows just for testing.",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "auth": {
+    "type": "bearer",
+    "bearer": [
+      {
+        "key": "token",
+        "value": "{{employeeToken}}",
+        "type": "string"
+      }
+    ]
+  },
+  "variable": [
+    { "key": "baseUrl", "value": "http://localhost:5500", "type": "string" },
+    { "key": "employeeToken", "value": "", "type": "string" },
+    { "key": "approverToken", "value": "", "type": "string" },
+    { "key": "adminToken", "value": "", "type": "string" },
+    { "key": "leaveTypeId", "value": "", "type": "string" },
+    { "key": "requestTypeId", "value": "", "type": "string" },
+    { "key": "reportingLevelApproverTypeId", "value": "", "type": "string" },
+    { "key": "requestType", "value": "LEAVE", "type": "string" },
+    { "key": "requestId", "value": "", "type": "string" },
+    { "key": "leaveFromDate", "value": "2027-01-11", "type": "string" },
+    { "key": "leaveToDate", "value": "2027-01-11", "type": "string" },
+    { "key": "regularizationDate", "value": "2026-12-18", "type": "string" },
+    { "key": "regularizationPunchIn", "value": "09:00", "type": "string" },
+    { "key": "leaveRequestId", "value": "", "type": "string" },
+    { "key": "regularizationId", "value": "", "type": "string" },
+    { "key": "approvalInstanceId", "value": "", "type": "string" },
+    { "key": "workflowId", "value": "", "type": "string" },
+    { "key": "stepId", "value": "", "type": "string" }
+  ],
+  "item": [
+    {
+      "name": "Workflow Configuration (HR-ADMIN)",
+      "description": "Read the configured request and approver types and existing versions. Optional CRUD calls are provided for safe non-production configuration testing.",
+      "item": [
+        {
+          "name": "List request types and active workflows",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/approval-workflows",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "approval-workflows"]
+            }
+          }
+        },
+        {
+          "name": "List approver types",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/approval-workflows/approver-types",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "approval-workflows", "approver-types"]
+            }
+          }
+        },
+        {
+          "name": "Get workflow details",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/approval-workflows/{{workflowId}}",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "approval-workflows", "{{workflowId}}"]
+            }
+          }
+        },
+        {
+          "name": "Create test workflow (inactive)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"request_type_id\": \"{{requestTypeId}}\",\n  \"workflow_name\": \"Postman test workflow\",\n  \"description\": \"Use only in a non-production environment\",\n  \"steps\": [\n    {\n      \"step_name\": \"Reporting manager\",\n      \"step_order\": 1,\n      \"approver_type_id\": \"{{reportingLevelApproverTypeId}}\",\n      \"hierarchy_level\": 1,\n      \"approval_mode\": \"ANY_ONE\",\n      \"is_mandatory\": true\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/approval-workflows",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "approval-workflows"]
+            },
+            "description": "Set requestTypeId and reportingLevelApproverTypeId to real IDs before sending. Get the approver type ID from List approver types; obtain request type IDs from your database or existing workflow details. Creation remains inactive until explicitly activated."
+          }
+        },
+        {
+          "name": "Activate workflow",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/approval-workflows/{{workflowId}}/activate",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "approval-workflows", "{{workflowId}}", "activate"]
+            },
+            "description": "Activates this version and deactivates another version for the same request type. Only activate a test workflow in a non-production database."
+          }
+        }
+      ],
+      "auth": {
+        "type": "bearer",
+        "bearer": [{ "key": "token", "value": "{{adminToken}}", "type": "string" }]
+      }
+    },
+    {
+      "name": "Leave Workflow",
+      "item": [
+        {
+          "name": "Get my leave balance",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/leave/my-balance",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "leave", "my-balance"]
+            }
+          },
+          "auth": {
+            "type": "bearer",
+            "bearer": [{ "key": "token", "value": "{{employeeToken}}", "type": "string" }]
+          }
+        },
+        {
+          "name": "Apply for leave",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "try {",
+                  "  const body = pm.response.json();",
+                  "  const data = body.message && typeof body.message === 'object' ? body.message : (body.data && typeof body.data === 'object' ? body.data : body);",
+                  "  const request = data.request || data;",
+                  "  const id = request.lr_leave_request_id || request.leave_request_id || body.leave_request_id;",
+                  "  if (id) pm.collectionVariables.set('leaveRequestId', String(id));",
+                  "  const approval = data.approval || {};",
+                  "  if (approval.instance && approval.instance.id) pm.collectionVariables.set('approvalInstanceId', String(approval.instance.id));",
+                  "} catch (e) { console.log('Response was not JSON:', e.message); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"leave_type_id\": \"{{leaveTypeId}}\",\n  \"from_date\": \"{{leaveFromDate}}\",\n  \"to_date\": \"{{leaveToDate}}\",\n  \"reason\": \"Postman approval workflow test\",\n  \"is_half_day\": false\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/leave/apply",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "leave", "apply"]
+            },
+            "description": "Uses the logged-in employee from the token; the controller ignores any client-supplied employee ID. Ensure the selected leave type has quota and dates do not overlap an existing request."
+          },
+          "auth": {
+            "type": "bearer",
+            "bearer": [{ "key": "token", "value": "{{employeeToken}}", "type": "string" }]
+          }
+        },
+        {
+          "name": "List pending approvals assigned to me",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/leave/approvals/pending?page=1&limit=20",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "leave", "approvals", "pending"],
+              "query": [
+                { "key": "page", "value": "1" },
+                { "key": "limit", "value": "20" }
+              ]
+            },
+            "description": "Run with an approver token. It only returns currently assigned pending steps."
+          },
+          "auth": {
+            "type": "bearer",
+            "bearer": [{ "key": "token", "value": "{{approverToken}}", "type": "string" }]
+          }
+        },
+        {
+          "name": "List pending regularization approvals (HR-ADMIN)",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/attendance-regularization/hr/pending?page=1&limit=20",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "attendance-regularization", "hr", "pending"],
+              "query": [
+                { "key": "page", "value": "1" },
+                { "key": "limit", "value": "20" }
+              ]
+            },
+            "description": "This existing route lists engine-assigned pending requests for the logged-in user; use an HR-ADMIN token."
+          },
+          "auth": {
+            "type": "bearer",
+            "bearer": [{ "key": "token", "value": "{{adminToken}}", "type": "string" }]
+          }
+        },
+        {
+          "name": "Approve leave request",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"remarks\": \"Approved in Postman test\"\n}" },
+            "url": {
+              "raw": "{{baseUrl}}/api/leave/request/{{leaveRequestId}}/approve",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "leave", "request", "{{leaveRequestId}}", "approve"]
+            },
+            "description": "Run as the currently assigned approver. For multi-step workflows, repeat with the next assigned approver after checking pending approvals."
+          },
+          "auth": {
+            "type": "bearer",
+            "bearer": [{ "key": "token", "value": "{{approverToken}}", "type": "string" }]
+          }
+        },
+        {
+          "name": "Approve or reject regularization as HR-ADMIN",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"action\": \"APPROVED\",\n  \"remarks\": \"HR final approval test\"\n}" },
+            "url": {
+              "raw": "{{baseUrl}}/api/attendance-regularization/hr/{{regularizationId}}/action",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "attendance-regularization", "hr", "{{regularizationId}}", "action"]
+            },
+            "description": "Use only if the current workflow step is assigned to this HR-ADMIN. Change action to REJECTED to test rejection, preferably on another request."
+          },
+          "auth": {
+            "type": "bearer",
+            "bearer": [{ "key": "token", "value": "{{adminToken}}", "type": "string" }]
+          }
+        },
+        {
+          "name": "Reject leave request",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"remark\": \"Rejected in Postman test\"\n}" },
+            "url": {
+              "raw": "{{baseUrl}}/api/leave/request/{{leaveRequestId}}/reject",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "leave", "request", "{{leaveRequestId}}", "reject"]
+            },
+            "description": "Alternative to the approve request; test on a separate leave request."
+          },
+          "auth": {
+            "type": "bearer",
+            "bearer": [{ "key": "token", "value": "{{approverToken}}", "type": "string" }]
+          }
+        },
+        {
+          "name": "Get leave request and approval history",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/approvals/LEAVE/{{leaveRequestId}}",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "approvals", "LEAVE", "{{leaveRequestId}}"]
+            },
+            "description": "Allowed to the request owner, an assigned approver, or an authorized administrator."
+          }
+        },
+        {
+          "name": "Get full leave approval attempt history",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/approvals/LEAVE/{{leaveRequestId}}/history",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "approvals", "LEAVE", "{{leaveRequestId}}", "history"]
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "Regularization Workflow",
+      "item": [
+        {
+          "name": "Get regularization masters",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/attendance-regularization/masters",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "attendance-regularization", "masters"]
+            }
+          },
+          "auth": {
+            "type": "bearer",
+            "bearer": [{ "key": "token", "value": "{{employeeToken}}", "type": "string" }]
+          }
+        },
+        {
+          "name": "Raise regularization request",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "try {",
+                  "  const body = pm.response.json();",
+                  "  const data = body.data && typeof body.data === 'object' ? body.data : body;",
+                  "  const id = data.ar_id || data.id;",
+                  "  if (id) pm.collectionVariables.set('regularizationId', String(id));",
+                  "  const approval = data.approval || {};",
+                  "  const instanceId = data.approval_instance_id || (approval.instance && approval.instance.id);",
+                  "  if (instanceId) pm.collectionVariables.set('approvalInstanceId', String(instanceId));",
+                  "} catch (e) { console.log('Response was not JSON:', e.message); }"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"attendanceDate\": \"{{regularizationDate}}\",\n  \"reason\": \"Postman approval workflow test\",\n  \"items\": [\n    {\n      \"typeCode\": \"PUNCH_IN\",\n      \"punchTime\": \"{{regularizationPunchIn}}\",\n      \"remarks\": \"Correct missing punch\"\n    }\n  ]\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/api/attendance-regularization/raise",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "attendance-regularization", "raise"]
+            },
+            "description": "Run as the employee. Confirm the attendance date has not already got an active request. Supported item type codes include PUNCH_IN, PUNCH_OUT, and ON_DUTY."
+          },
+          "auth": {
+            "type": "bearer",
+            "bearer": [{ "key": "token", "value": "{{employeeToken}}", "type": "string" }]
+          }
+        },
+        {
+          "name": "List my regularization requests",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/attendance-regularization/me?page=1&limit=20",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "attendance-regularization", "me"],
+              "query": [
+                { "key": "page", "value": "1" },
+                { "key": "limit", "value": "20" }
+              ]
+            }
+          },
+          "auth": {
+            "type": "bearer",
+            "bearer": [{ "key": "token", "value": "{{employeeToken}}", "type": "string" }]
+          }
+        },
+        {
+          "name": "List pending regularization approvals",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/attendance-regularization/manager/pending?page=1&limit=20",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "attendance-regularization", "manager", "pending"],
+              "query": [
+                { "key": "page", "value": "1" },
+                { "key": "limit", "value": "20" }
+              ]
+            },
+            "description": "Run as the approver token for whichever step is currently pending (manager or the next assigned approver)."
+          },
+          "auth": {
+            "type": "bearer",
+            "bearer": [{ "key": "token", "value": "{{approverToken}}", "type": "string" }]
+          }
+        },
+        {
+          "name": "Approve or reject regularization step",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"action\": \"APPROVED\",\n  \"remarks\": \"Approved in Postman test\"\n}" },
+            "url": {
+              "raw": "{{baseUrl}}/api/attendance-regularization/manager/{{regularizationId}}/action",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "attendance-regularization", "manager", "{{regularizationId}}", "action"]
+            },
+            "description": "Set action to REJECTED to test rejection. Repeat approval with the next assigned approver for multi-step workflows. Attendance changes only when all mandatory steps complete."
+          },
+          "auth": {
+            "type": "bearer",
+            "bearer": [{ "key": "token", "value": "{{approverToken}}", "type": "string" }]
+          }
+        },
+        {
+          "name": "Get regularization request",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/attendance-regularization/{{regularizationId}}",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "attendance-regularization", "{{regularizationId}}"]
+            }
+          }
+        },
+        {
+          "name": "Get regularization approval details",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/approvals/REGULARIZATION/{{regularizationId}}",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "approvals", "REGULARIZATION", "{{regularizationId}}"]
+            }
+          }
+        },
+        {
+          "name": "Cancel pending regularization",
+          "request": {
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/attendance-regularization/{{regularizationId}}/cancel",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "attendance-regularization", "{{regularizationId}}", "cancel"]
+            },
+            "description": "Run as the employee who submitted the request; only use while its status is pending."
+          },
+          "auth": {
+            "type": "bearer",
+            "bearer": [{ "key": "token", "value": "{{employeeToken}}", "type": "string" }]
+          }
+        },
+        {
+          "name": "Revert approved regularization (HR-ADMIN)",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"remarks\": \"Revert test approval\"\n}" },
+            "url": {
+              "raw": "{{baseUrl}}/api/attendance-regularization/hr/{{regularizationId}}/cancel",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "attendance-regularization", "hr", "{{regularizationId}}", "cancel"]
+            },
+            "description": "This intentionally reverts already-approved attendance. Use only in a test environment."
+          },
+          "auth": {
+            "type": "bearer",
+            "bearer": [{ "key": "token", "value": "{{adminToken}}", "type": "string" }]
+          }
+        }
+      ]
+    },
+    {
+      "name": "Common Approval Queries",
+      "item": [
+        {
+          "name": "Pending approvals across request types",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/approvals/pending?page=1&limit=20",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "approvals", "pending"],
+              "query": [
+                { "key": "page", "value": "1" },
+                { "key": "limit", "value": "20" }
+              ]
+            }
+          },
+          "auth": {
+            "type": "bearer",
+            "bearer": [{ "key": "token", "value": "{{approverToken}}", "type": "string" }]
+          }
+        },
+        {
+          "name": "Submitted requests",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/approvals/submitted?page=1&limit=20",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "approvals", "submitted"],
+              "query": [
+                { "key": "page", "value": "1" },
+                { "key": "limit", "value": "20" }
+              ]
+            }
+          },
+          "auth": {
+            "type": "bearer",
+            "bearer": [{ "key": "token", "value": "{{employeeToken}}", "type": "string" }]
+          }
+        },
+        {
+          "name": "Filter submitted requests by status",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/approvals/status/PENDING",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "approvals", "status", "PENDING"]
+            }
+          }
+        },
+        {
+          "name": "Approval instance details",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/api/approvals/instances/{{approvalInstanceId}}",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "approvals", "instances", "{{approvalInstanceId}}"]
+            }
+          }
+        },
+        {
+          "name": "Common approve action",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"remarks\": \"Approved through common API\"\n}" },
+            "url": {
+              "raw": "{{baseUrl}}/api/approvals/{{requestType}}/{{requestId}}/approve",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "approvals", "{{requestType}}", "{{requestId}}", "approve"]
+            },
+            "description": "Set collection variables requestType to LEAVE or REGULARIZATION and requestId to the business request ID; use the assigned approver token."
+          },
+          "auth": {
+            "type": "bearer",
+            "bearer": [{ "key": "token", "value": "{{approverToken}}", "type": "string" }]
+          }
+        },
+        {
+          "name": "Common reject action",
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": { "mode": "raw", "raw": "{\n  \"remarks\": \"Rejected through common API\"\n}" },
+            "url": {
+              "raw": "{{baseUrl}}/api/approvals/{{requestType}}/{{requestId}}/reject",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "approvals", "{{requestType}}", "{{requestId}}", "reject"]
+            },
+            "description": "Use a separate pending request from the approve test."
+          },
+          "auth": {
+            "type": "bearer",
+            "bearer": [{ "key": "token", "value": "{{approverToken}}", "type": "string" }]
+          }
+        }
+      ]
+    }
+  ]
+}
