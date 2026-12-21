@@ -40,6 +40,9 @@ const userRoutes = require("./routes/user.routes");
 const employRoutes = require("./routes/employ.routes");
 const profileRoutes = require("./routes/profile.routes");
 const attendanceRoutes = require("./routes/attendance.routes");
+const attendanceController = require("./controllers/attendance.controller");
+const authMiddleware = require("./middlewares/authMiddleware");
+const { isAdmin } = require("./middlewares/roleMiddleware");
 const shiftRoutes = require("./routes/shifts.routes");
 const reportingRoutes = require("./routes/reporting.routes");
 const leavesRoutes = require("./routes/leave.routes");
@@ -184,6 +187,12 @@ app.use("/api/employee/attendance", employRoutes);
 app.use("/api/employee/profile", profileRoutes);
 
 app.use("/api/admin/attendance", attendanceRoutes);
+app.get(
+  "/api/attendance/organization/today",
+  authMiddleware,
+  isAdmin,
+  attendanceController.getTodayOrganizationAttendance,
+);
 app.use("/api/admin/shifts", shiftRoutes);
 
 app.use("/api", reportingRoutes);
