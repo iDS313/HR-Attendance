@@ -11,7 +11,7 @@ const { Client } = require("pg");
 
 const { connectDB, sequelize } = require("./db/SequelizeDB");
 const db = require("./models");
-
+const { initAudit, auditContext } = require("./audit");
 // ==========================================
 // VERIFY SHIFT ROSTER MODELS
 // ==========================================
@@ -158,6 +158,7 @@ app.use((req, res, next) => {
 
 app.use(express.json({ limit: "10mb" }));
 app.use(express.urlencoded({ extended: true }));
+app.use(auditContext)
 
 app.use(
   cors({
@@ -255,6 +256,7 @@ app.use("/api/payroll/monthly-payroll", monthlyPayrollRoutes);
 app.get("/api/payroll/employee-payroll-summary", monthlyPayrollController.employeePayrollSummary);
 app.use("/api/payroll/salary-adjustments", employeeSalaryAdjustmentRoutes); 
 app.use("/api/employee-monthly-payroll", employeeMonthlyPayrollRoutes);
+app.use("/api/audit", require("./routes/audit.routes"));
 
 app.get("/health", async (req, res) => {
   try {
@@ -316,6 +318,7 @@ app.use((err, req, res, next) => {
 server.listen(PORT, async () => {
   try {
     await connectDB();
+     await initAudit(); 
     console.log(`✅ Server Running on PORT ${PORT}`);
   } catch (err) {
     console.error("Database connection failed:", err);
