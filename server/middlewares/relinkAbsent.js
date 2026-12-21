@@ -12,6 +12,7 @@ module.exports = (req, res, next) => {
                 linkHalfDayRecords().catch((e) => console.error('Half day link failed:', e.message));
                 linkMissingPunchRecords().catch((e) => console.error('Missing punch link failed:', e.message));
                 linkLateEarlyRecords().catch((e) => console.error('Late/early link failed:', e.message));
+                linkUnpaidLeaveRecords().catch((e) => console.error('Unpaid leave link failed:', e.message));
             }
         });
     }
