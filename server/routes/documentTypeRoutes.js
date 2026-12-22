@@ -1,5 +1,6 @@
 const express = require('express');
 const router = express.Router();
+const auth = require('../middlewares/authMiddleware');
 const {
   createDocumentType,
   getDocumentTypeById,
@@ -9,11 +10,11 @@ const {
   deleteDocumentType,
 } = require('../controllers/documentTypeController');
 
-router.post('/', createDocumentType);
+router.post('/', auth, createDocumentType);
 router.get('/paginated', getPaginatedDocumentTypes);
 router.get('/:id', getDocumentTypeById);
 router.get('/', getAllDocumentTypes);
-router.put('/:id', updateDocumentType);
-router.delete('/:id', deleteDocumentType);
+router.put('/:id', auth, updateDocumentType);
+router.delete('/:id', auth, deleteDocumentType);
 
 module.exports = router;

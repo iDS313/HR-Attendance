@@ -29,17 +29,17 @@ const createCompany = async (req, res) => {
       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, CURRENT_TIMESTAMP, TRUE)
       RETURNING *
     `;
-    const result = await db.query(query, [
-      cpt_name,
-      cpt_email || null,
-      cpt_contact_number || null,
-      cpt_website || null,
-      cpt_logopath || null,
-      cpt_city_id || null,
-      cpt_state_id || null,
-      cpt_country_id || null,
-      cpt_created_by || null
-    ]);
+    const result = await audited("CompaniesMaster", null, query, [
+  cpt_name,
+  cpt_email || null,
+  cpt_contact_number || null,
+  cpt_website || null,
+  cpt_logopath || null,
+  cpt_city_id || null,
+  cpt_state_id || null,
+  cpt_country_id || null,
+  cpt_created_by || null
+]);
     return successResponse(res, 201, 'Company created successfully', result.rows[0]);
   } catch (error) {
     return handleDbError(res, error, 'Failed to create company');
@@ -216,7 +216,7 @@ const updateCompany = async (req, res) => {
       id,
     ];
 
-    const result = await db.query(query, values);
+    const result = await audited("CompaniesMaster", id, query, values);
     return successResponse(res, 200, 'Company updated successfully', result.rows[0]);
   } catch (error) {
     return handleDbError(res, error, 'Failed to update company');
@@ -245,7 +245,7 @@ const deleteCompany = async (req, res) => {
       WHERE cpt_id = $2
       RETURNING *
     `;
-    const result = await db.query(query, [cpt_updated_by || null, id]);
+    const result = await audited("CompaniesMaster", id, query, [cpt_updated_by || null, id]);
     return successResponse(res, 200, 'Company deleted successfully', result.rows[0]);
   } catch (error) {
     return handleDbError(res, error, 'Failed to delete company');

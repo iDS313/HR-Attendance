@@ -1,5 +1,5 @@
 const { db } = require("../db/SequelizeDB");
-
+const { audited } = require("../audit");
 const {
   successResponse,
   errorResponse,
@@ -163,7 +163,7 @@ const createBranch = async (req, res) => {
       created_by || null,
     ];
 
-    const result = await db.query(query, values);
+    const result = await audited("BranchMaster", null, query, values);
 
     return successResponse(
       res,
@@ -615,7 +615,7 @@ const updateBranch = async (req, res) => {
       id,
     ];
 
-    const result = await db.query(query, values);
+    const result = await audited("BranchMaster", id, query, values);
 
     return successResponse(
       res,
@@ -668,7 +668,7 @@ const deleteBranch = async (req, res) => {
       RETURNING *
     `;
 
-    const result = await db.query(query, [updated_by || null, id]);
+    const result = await audited("BranchMaster", id, query, [updated_by || null, id]);
 
     return successResponse(
       res,

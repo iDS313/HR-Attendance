@@ -1,6 +1,7 @@
 const { db } = require("../db/SequelizeDB");
 const { successResponse, errorResponse, paginatedResponse, handleDbError } = require('../utils/response');
 const { getPaginationParams, buildIsActiveClause } = require('../utils/pagination');
+const { audited } = require("../audit");
 
 // CREATE
 const createDepartment = async (req, res) => {
@@ -18,7 +19,7 @@ const createDepartment = async (req, res) => {
     `;
     const values = [DepartmentName, CreatedBy || null];
 
-    const result = await db.query(query, values);
+    const result = await audited("DepartmentMaster", null, query, values);
     return successResponse(res, 201, 'Department created successfully', result.rows[0]);
   } catch (error) {
     return handleDbError(res, error, 'Failed to create department');
@@ -128,7 +129,7 @@ const updateDepartment = async (req, res) => {
       id,
     ];
 
-    const result = await db.query(query, values);
+    const result = await audited("DepartmentMaster", id, query, values);
     return successResponse(res, 200, 'Department updated successfully', result.rows[0]);
   } catch (error) {
     return handleDbError(res, error, 'Failed to update department');
@@ -174,11 +175,11 @@ const deleteDepartment = async (req, res) => {
       RETURNING *
     `;
 
-    const result = await db.query(query, [
-      IsActive,
-      UpdatedBy || null,
-      id
-    ]);
+   const result = await audited("DepartmentMaster", id, query, [
+  IsActive,
+  UpdatedBy || null,
+  id
+]);
 
     return successResponse(
       res,

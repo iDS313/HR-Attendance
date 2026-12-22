@@ -1,7 +1,7 @@
 const express = require("express");
 const auth = require("../middlewares/authMiddleware");
 const { isAdmin } = require("../middlewares/roleMiddleware");
-const logModels = require("../auditModels");
+const  { logModels } = require("../auditModels");
 const db = require("../models");
 
 const router = express.Router();
@@ -69,13 +69,23 @@ router.get("/:model", auth, isAdmin, async (req, res, next) => {
       return res.status(404).json({ success: false, message: "Unknown log name" });
     }
 
-    const where = {};
+       const where = {};
     if (req.query.employee_id) {
       const id = Number(req.query.employee_id);
       if (!Number.isInteger(id)) {
         return res.status(400).json({ success: false, message: "Invalid employee_id" });
       }
       where.pr_id = id;
+    }
+
+    // logs of one record, e.g. ?record_id=9
+    if (req.query.record_id) {
+      where.record_id = String(req.query.record_id);
+    }
+
+    // optional: ?action=UPDATE (CREATE, UPDATE, ACTIVE, INACTIVE, DELETE)
+    if (req.query.action) {
+      where.action = String(req.query.action).toUpperCase();
     }
 
     const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
