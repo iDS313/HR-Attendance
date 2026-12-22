@@ -1170,7 +1170,7 @@ const getAllActiveRoles = async (req, res) => {
 
 const assignEmployeeRoles = async (req, res) => {
   const transaction = await db.sequelize.transaction();
-
+console.log('--------------------------');
   try {
     const employeeId = Number(req.params.pr_id);
     const { role_ids } = req.body;
