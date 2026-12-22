@@ -10,6 +10,7 @@ const STATUS_NAME = {
   ABSENT: "absent",
   LEAVE: "leave",
   IRREGULAR_PUNCH: "irregular punch",
+  UNPAID_LEAVE: "unpaid leave",
 };
 
 // First punch this many minutes BEFORE shift start, or last punch this many
@@ -258,16 +259,23 @@ async function getHoliday(attendanceDate, transaction) {
   });
 }
 
+// Approved leave of the day, with its leave type code (LWP = unpaid leave).
 async function getLeave(prId, attendanceDate, transaction) {
-  return db.LeaveRequests.findOne({
-    where: {
-      lr_pr_id: prId,
-      lr_status_id: 2,
-      lr_from_date: { [db.Sequelize.Op.lte]: attendanceDate },
-      lr_to_date: { [db.Sequelize.Op.gte]: attendanceDate },
-    },
-    transaction,
-  });
+  const [rows] = await db.sequelize.query(
+    `SELECT lr.lr_leave_request_id, lt.lt_leave_type_code
+     FROM public.leave_requests lr
+     LEFT JOIN public.leave_types lt
+       ON lt.lt_leave_type_id = lr.lr_leave_type_id
+     WHERE lr.lr_pr_id = :prId
+       AND lr.lr_status_id = 2
+       AND CAST(:day AS date) BETWEEN lr.lr_from_date AND lr.lr_to_date
+     ORDER BY (UPPER(TRIM(lt.lt_leave_type_code)) = 'LWP') ASC,
+              lr.lr_leave_request_id DESC
+     LIMIT 1`,
+    { replacements: { prId: Number(prId), day: attendanceDate }, transaction }
+  );
+
+  return rows && rows.length ? rows[0] : null;
 }
 
 async function getStatusIds(transaction) {
@@ -292,6 +300,7 @@ async function getStatusIds(transaction) {
     absent: map[STATUS_NAME.ABSENT],
     leave: map[STATUS_NAME.LEAVE],
     irregular_punch: map[STATUS_NAME.IRREGULAR_PUNCH],
+    unpaid_leave: map[STATUS_NAME.UNPAID_LEAVE],
   };
 }
 
@@ -498,7 +507,13 @@ function computeAttendance({
   } else if (!dayRule.is_working_day) {
     statusId = statusIds.weekly_off;
   } else if (leave) {
-    statusId = statusIds.leave;
+    // leave type code LWP = Unpaid Leave, any other leave = Leave
+    const isLwp =
+      String(leave.lt_leave_type_code || "").trim().toUpperCase() === "LWP";
+
+    statusId = isLwp
+      ? statusIds.unpaid_leave || statusIds.leave
+      : statusIds.leave;
   } else if (onDuty) {
     statusId = statusIds.present;
   } else if (!punchIn) {
@@ -959,7 +974,6 @@ async function deactivateRegularizationLogs({
     }
   );
 }
-
 
 module.exports = {
   recalculateAttendanceForRegularization,

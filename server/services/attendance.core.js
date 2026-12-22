@@ -710,16 +710,17 @@ work_duration AS
    AND sw.attendance_date = p.attendance_date
 ),
 
-/* approved leave split by paid / unpaid (missing leave type counts as paid) */
+/* approved leave: leave type code LWP = Unpaid Leave, any other = Leave */
 leave_info AS
 (
   SELECT
     e.emp_id,
     e.attendance_date,
-    MAX(lr.lr_leave_request_id) FILTER (WHERE COALESCE(lt.lt_is_paid, TRUE) = TRUE AND COALESCE(lr.lr_is_half_day, FALSE) = FALSE
+    MAX(lr.lr_leave_request_id) FILTER (
+      WHERE COALESCE(UPPER(TRIM(lt.lt_leave_type_code)), '') <> 'LWP' AND COALESCE(lr.lr_is_half_day, FALSE) = FALSE
     ) AS paid_leave_request_id,
     MAX(lr.lr_leave_request_id) FILTER (
-      WHERE COALESCE(lt.lt_is_paid, TRUE) = FALSE AND COALESCE(lr.lr_is_half_day, FALSE) = FALSE
+      WHERE UPPER(TRIM(lt.lt_leave_type_code)) = 'LWP' AND COALESCE(lr.lr_is_half_day, FALSE) = FALSE
     ) AS unpaid_leave_request_id,
     BOOL_OR(COALESCE(lr.lr_is_half_day, FALSE)) AS is_half_day_leave,
     MAX(lr.lr_half_day) FILTER (WHERE lr.lr_is_half_day = TRUE) AS half_day_part
@@ -874,5 +875,6 @@ calculated AS
 ${tail};
 `;
 }
+
 
 module.exports = { buildAttendanceQuery, BACKFILL_START_DATE };
