@@ -2,7 +2,7 @@ const fs = require("fs");
 const path = require("path");
 const bcrypt = require("bcrypt");
 const { Op, literal, Transaction } = require("sequelize");
-
+const { audited } = require("../audit");
 const db = require("../models");
 const { sequelize } = require("../db/SequelizeDB");
 
@@ -2932,48 +2932,65 @@ exports.deleteDocument = async (req, res) => {
 /* ============================================================
    PROFILE IMAGE — ADD / UPDATE
 ============================================================ */
+
 exports.addProfileImage = async (req, res) => {
+  const t = await sequelize.transaction();
+
   try {
     const { emp_id } = req.params;
 
     const employeeId = parseInt(emp_id, 10);
     const createdBy = req.user?.id || null;
 
+    // Validate employee ID
     if (!emp_id || isNaN(employeeId)) {
+      await t.rollback();
+
       return res.status(400).json({
         success: false,
         message: "Valid employee ID is required"
       });
     }
 
+    // Validate uploaded image
     if (!req.file) {
+      await t.rollback();
+
       return res.status(400).json({
         success: false,
         message: "Profile image is required"
       });
     }
 
+    // Check employee exists
     const employeeCheck = await Personal.findOne({
       where: { pr_id: employeeId },
-      attributes: ["pr_id"]
+      attributes: ["pr_id"],
+      transaction: t
     });
 
     if (!employeeCheck) {
+      await t.rollback();
+
       return res.status(404).json({
         success: false,
         message: `Employee with ID ${employeeId} not found`
       });
     }
 
+    // Get employee code
     const orgRow = await Organizations.findOne({
       where: { pr_id: employeeId },
       attributes: ["or_emp_id"],
-      order: [["or_id", "DESC"]]
+      order: [["or_id", "DESC"]],
+      transaction: t
     });
 
     const employeeCode = orgRow?.or_emp_id;
 
     if (!employeeCode) {
+      await t.rollback();
+
       return res.status(400).json({
         success: false,
         message: "Employee code not found"
@@ -2982,28 +2999,45 @@ exports.addProfileImage = async (req, res) => {
 
     const imagePath = `/IHRDocument/${employeeCode}/${req.file.filename}`;
 
-     const query = `INSERT INTO user_image
-    (pr_id, ui_imagepath, ui_created_by, ui_created_at)
-  VALUES ($1, $2, $3, CURRENT_TIMESTAMP)
-  RETURNING *
-`;
+    // Check previous image only to determine response message
+    // Do not delete previous image or database record
+    const oldImage = await UserImage.findOne({
+      where: { pr_id: employeeId },
+      order: [["ui_id", "DESC"]],
+      transaction: t
+    });
 
-const result = await audited("UserImage", null, query, [
-  employeeId,
-  imagePath,
-  createdBy
-]);
+    // Insert new profile image
+    // Sequelize afterCreate hook automatically generates audit log
+    const result = await UserImage.create(
+      {
+        pr_id: employeeId,
+        ui_imagepath: imagePath,
+        ui_created_by: createdBy,
+        ui_created_at: new Date()
+      },
+      { transaction: t }
+    );
+
+    await t.commit();
 
     return res.status(200).json({
       success: true,
-      message: "Profile image added successfully",
+      message: oldImage
+        ? "Profile image updated successfully"
+        : "Profile image added successfully",
       employee_id: employeeId,
       employee_code: employeeCode,
       profile_image: imagePath,
-      data: result.rows[0]
+      data: result.toJSON()
     });
 
   } catch (error) {
+
+    if (!t.finished) {
+      await t.rollback();
+    }
+
     console.error("Add Profile Image Error:", error);
 
     return res.status(500).json({
@@ -3013,6 +3047,7 @@ const result = await audited("UserImage", null, query, [
     });
   }
 };
+
 
 
 

@@ -31,6 +31,7 @@ const MASTERS = {
   State: ["state_master", "state_id"],
   VendorMaster: ["vendor_master", "id"],
   VendorDetails: ["vendor_details", "vendor_id"],
+  UserImage: ["user_image", "ui_id"],
 };
 
 const defineLog = (table) => sequelize.define(`Log_${table}`, {

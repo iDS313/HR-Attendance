@@ -61,7 +61,7 @@ const save = (action, row, options, oldData, newData) =>
   });
 
 const onCreate = (row, options) =>
-  save("CREATE", row, options, null, row.get({ plain: true }));
+  save("ADDED", row, options, null, row.get({ plain: true }));
 
 const onUpdate = (row, options) => {
   const change = diff(row.changed() || [], (k) => row.previous(k), (k) => row.get(k));
@@ -69,7 +69,7 @@ const onUpdate = (row, options) => {
 };
 
 const onDelete = (row, options) =>
-  save("DELETE", row, options, row.get({ plain: true }), null);
+  save("UPDATED", row, options, row.get({ plain: true }), null);
 
 // makes destroy({ where }) and Model.update() log each row too
 const perRow = (options) => { options.individualHooks = true; };
@@ -98,8 +98,13 @@ const audited = (name, id, sql, values) => {
         : { action: "CREATE", oldData: null, newData: after };
 
       if (change) {
-        await write(logModels[name], { recordId: after[pk], transaction, ...change });
-      }
+  await write(logModels[name], {
+    recordId: after[pk],
+    prId: after.pr_id,
+    transaction,
+    ...change
+  });
+}
     }
     return { rows }; // same shape as db.query
   });
