@@ -1,5 +1,6 @@
 const express = require('express');
 const router = express.Router();
+const auth = require('../middlewares/authMiddleware');
 const {
   createVendorType,
   getVendorTypeById,
@@ -9,11 +10,11 @@ const {
   deleteVendorType,
 } = require('../controllers/vendorMasterController');
 
-router.post('/', createVendorType);
+router.post('/', auth, createVendorType);
 router.get('/paginated', getPaginatedVendorTypes); // must precede '/:id'
 router.get('/:id', getVendorTypeById);
 router.get('/', getAllVendorTypes);
-router.put('/:id', updateVendorType);
-router.delete('/:id', deleteVendorType);
+router.put('/:id', auth, updateVendorType);
+router.delete('/:id', auth, deleteVendorType);
 
 module.exports = router;

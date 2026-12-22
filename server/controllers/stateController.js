@@ -1,4 +1,6 @@
 const { db } = require("../db/SequelizeDB");
+const { audited } = require("../audit");
+
 const { successResponse, errorResponse, paginatedResponse, handleDbError } = require('../utils/response');
 const { getPaginationParams, buildIsActiveClause } = require('../utils/pagination');
 
@@ -17,7 +19,7 @@ const createState = async (req, res) => {
       VALUES ($1, $2, $3, CURRENT_TIMESTAMP, TRUE)
       RETURNING *
     `;
-    const result = await db.query(query, [state_name, country_id || null, created_by || null]);
+    const result = await audited("State", null, query, [state_name, country_id || null, created_by || null]);
     return successResponse(res, 201, 'State created successfully', result.rows[0]);
   } catch (error) {
     return handleDbError(res, error, 'Failed to create state');
@@ -129,7 +131,7 @@ const updateState = async (req, res) => {
       id,
     ];
 
-    const result = await db.query(query, values);
+    const result = await audited("State", id, query, values);
     return successResponse(res, 200, 'State updated successfully', result.rows[0]);
   } catch (error) {
     return handleDbError(res, error, 'Failed to update state');
@@ -155,7 +157,7 @@ const deleteState = async (req, res) => {
       WHERE state_id = $2
       RETURNING *
     `;
-    const result = await db.query(query, [updated_by || null, id]);
+    const result = await audited("State", id, query, [updated_by || null, id]);
     return successResponse(res, 200, 'State deleted successfully', result.rows[0]);
   } catch (error) {
     return handleDbError(res, error, 'Failed to delete state');

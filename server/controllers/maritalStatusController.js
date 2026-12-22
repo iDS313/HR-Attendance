@@ -1,4 +1,6 @@
 const { db } = require("../db/SequelizeDB");
+const { audited } = require("../audit");
+
 const { successResponse, errorResponse, paginatedResponse, handleDbError } = require('../utils/response');
 const { getPaginationParams, buildIsActiveClause } = require('../utils/pagination');
 
@@ -15,7 +17,7 @@ const createMaritalStatus = async (req, res) => {
       VALUES ($1, $2, CURRENT_TIMESTAMP, TRUE)
       RETURNING *
     `;
-    const result = await db.query(query, [marital_status_name, created_by || null]);
+    const result = await audited("MaritalStatus", null, query, [marital_status_name, created_by || null]);
     return successResponse(res, 201, 'Marital status created successfully', result.rows[0]);
   } catch (error) {
     return handleDbError(res, error, 'Failed to create marital status');
@@ -114,7 +116,7 @@ const updateMaritalStatus = async (req, res) => {
       id,
     ];
 
-    const result = await db.query(query, values);
+    const result = await audited("MaritalStatus", id, query, values);
     return successResponse(res, 200, 'Marital status updated successfully', result.rows[0]);
   } catch (error) {
     return handleDbError(res, error, 'Failed to update marital status');
@@ -175,11 +177,11 @@ const deleteMaritalStatus = async (req, res) => {
       RETURNING *
     `;
 
-    const result = await db.query(query, [
-      is_active,
-      updated_by || null,
-      id
-    ]);
+  const result = await audited("MaritalStatus", id, query, [
+  is_active,
+  updated_by || null,
+  id
+]);
 
     return successResponse(
       res,

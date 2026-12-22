@@ -1,5 +1,6 @@
 const express = require('express');
 const router = express.Router();
+const auth = require('../middlewares/authMiddleware');
 const {
   createNationality,
   getNationalityById,
@@ -9,11 +10,11 @@ const {
   deleteNationality,
 } = require('../controllers/nationalityController');
 
-router.post('/', createNationality);
+router.post('/', auth, createNationality);
 router.get('/paginated', getPaginatedNationalities);
 router.get('/:id', getNationalityById);
 router.get('/', getAllNationalities);
-router.put('/:id', updateNationality);
-router.delete('/:id', deleteNationality);
+router.put('/:id', auth, updateNationality);
+router.delete('/:id', auth, deleteNationality);
 
 module.exports = router;

@@ -1,6 +1,7 @@
 const { db } = require("../db/SequelizeDB");
 const { successResponse, errorResponse, paginatedResponse, handleDbError } = require('../utils/response');
 const { getPaginationParams, buildIsActiveClause } = require('../utils/pagination');
+const { audited } = require("../audit");
 
 const createBloodGroup = async (req, res) => {
   try {
@@ -15,7 +16,7 @@ const createBloodGroup = async (req, res) => {
       VALUES ($1, $2, CURRENT_TIMESTAMP, TRUE)
       RETURNING *
     `;
-    const result = await db.query(query, [blood_group_name, created_by || null]);
+    const result = await audited("BloodGroup", null, query, [blood_group_name, created_by || null]);
     return successResponse(res, 201, 'Blood group created successfully', result.rows[0]);
   } catch (error) {
     return handleDbError(res, error, 'Failed to create blood group');
@@ -114,7 +115,7 @@ const updateBloodGroup = async (req, res) => {
       id,
     ];
 
-    const result = await db.query(query, values);
+    const result = await audited("BloodGroup", id, query, values);
     return successResponse(res, 200, 'Blood group updated successfully', result.rows[0]);
   } catch (error) {
     return handleDbError(res, error, 'Failed to update blood group');
@@ -140,7 +141,7 @@ const deleteBloodGroup = async (req, res) => {
       WHERE blood_group_id = $2
       RETURNING *
     `;
-    const result = await db.query(query, [updated_by || null, id]);
+    const result = await audited("BloodGroup", id, query, [updated_by || null, id]);
     return successResponse(res, 200, 'Blood group deleted successfully', result.rows[0]);
   } catch (error) {
     return handleDbError(res, error, 'Failed to delete blood group');

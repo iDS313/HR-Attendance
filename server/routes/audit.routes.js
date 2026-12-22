@@ -78,6 +78,16 @@ router.get("/:model", auth, isAuditAdmin, async (req, res, next) => {
       where.pr_id = id;
     }
 
+    // logs of one record, e.g. ?record_id=9
+    if (req.query.record_id) {
+      where.record_id = String(req.query.record_id);
+    }
+
+    // optional: ?action=UPDATE (CREATE, UPDATE, ACTIVE, INACTIVE, DELETE)
+    if (req.query.action) {
+      where.action = String(req.query.action).toUpperCase();
+    }
+
     const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
     const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 20, 1), 100);
 
@@ -90,14 +100,16 @@ router.get("/:model", auth, isAuditAdmin, async (req, res, next) => {
 
     const users = await getUsers([...new Set(rows.flatMap((r) => [r.changed_by, r.pr_id]).filter(Boolean))]);
 
+    // ids in old_data / new_data are replaced by their names
+    const logs = await addNames(rows.map((row) => row.get({ plain: true })));
+
     res.json({
       success: true,
       total: count,
       page,
       limit,
       total_pages: Math.ceil(count / limit),
-      data: rows.map((row) => {
-        const log = row.get({ plain: true });
+      data: logs.map((log) => {
         const owner = users[log.pr_id];
 
         return toIST({

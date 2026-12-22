@@ -1,4 +1,6 @@
 const { db } = require("../db/SequelizeDB");
+const { audited } = require("../audit");
+
 const { successResponse, errorResponse, paginatedResponse, handleDbError } = require('../utils/response');
 const { getPaginationParams, buildIsActiveClause } = require('../utils/pagination');
 
@@ -22,7 +24,7 @@ const createVendorType = async (req, res) => {
     `;
     const values = [vendor_code, vendor_name, vendor_email || null, vendor_number || null, description || null, created_by || null];
 
-    const result = await db.query(query, values);
+    const result = await audited("VendorMaster", null, query, values);
     return successResponse(res, 201, 'Vendor type created successfully', result.rows[0]);
   } catch (error) {
     return handleDbError(res, error, 'Failed to create vendor type');
@@ -139,7 +141,7 @@ const updateVendorType = async (req, res) => {
       id,
     ];
 
-    const result = await db.query(query, values);
+    const result = await audited("VendorMaster", id, query, values);
     return successResponse(res, 200, 'Vendor type updated successfully', result.rows[0]);
   } catch (error) {
     return handleDbError(res, error, 'Failed to update vendor type');
@@ -166,7 +168,7 @@ const deleteVendorType = async (req, res) => {
       WHERE id = $2
       RETURNING *
     `;
-    const result = await db.query(query, [updated_by || null, id]);
+    const result = await audited("VendorMaster", id, query, [updated_by || null, id]);
     return successResponse(res, 200, 'Vendor type deleted successfully', result.rows[0]);
   } catch (error) {
     return handleDbError(res, error, 'Failed to delete vendor type');
