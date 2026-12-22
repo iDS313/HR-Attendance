@@ -1,6 +1,6 @@
 const express = require("express");
 const auth = require("../middlewares/authMiddleware");
-const { isAdmin } = require("../middlewares/roleMiddleware");
+const { isAuditAdmin } = require("../middlewares/roleMiddleware");
 const logModels = require("../auditModels");
 const db = require("../models");
 
@@ -62,7 +62,7 @@ const getUsers = async (ids) => {
 };
 
 // GET /api/audit/Personal?employee_id=25&page=1&limit=20
-router.get("/:model", auth, isAdmin, async (req, res, next) => {
+router.get("/:model", auth, isAuditAdmin, async (req, res, next) => {
   try {
     const { model } = req.params;
     if (!Object.hasOwn(logModels, model)) {
