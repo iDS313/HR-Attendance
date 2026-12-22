@@ -87,6 +87,7 @@ const empshiftRoutes = require("./routes/shiftRoutes");
 const shiftRosterRoutes = require("./routes/shiftRosterRoutes");
 const missingPunchRoutes = require("./routes/missingPunch.routes");
 const absentAttendanceRoutes = require("./routes/absentAttendanceRoutes");
+const employeeAttendanceReportRoutes = require("./routes/employeeAttendanceReportRoutes");
 const relinkAbsent = require("./middlewares/relinkAbsent");
 const halfDayAttendanceRoutes = require("./routes/halfDayAttendanceRoutes");
 const missingPunchAttendanceRoutes = require("./routes/missingPunchAttendanceRoutes");
@@ -253,6 +254,7 @@ app.use("/api/shift-roster", shiftRosterRoutes);
 
 app.use("/api/attendance", missingPunchRoutes);
 app.use("/api/absent-attendance", absentAttendanceRoutes);
+app.use("/api/employee/attendance/my-reports", employeeAttendanceReportRoutes);
 app.use("/api/half-day-attendance", halfDayAttendanceRoutes);
 app.use("/api/missing-punch-attendance", missingPunchAttendanceRoutes);
 app.use("/api/late-early-attendance", lateEarlyAttendanceRoutes);
