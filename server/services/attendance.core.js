@@ -67,6 +67,10 @@ if (!/^\d{4}-\d{2}-\d{2}$/.test(BACKFILL_START_DATE)) {
 
 const EARLY_GO_THRESHOLD_MINUTES = 60;
 
+// First punch this many minutes BEFORE shift start, or last punch this many
+// minutes AFTER shift end, makes the day's status "Irregular Punch".
+const IRREGULAR_PUNCH_MINUTES = 100;
+
 // A punch closer than this to the previous punch is treated as a double scan.
 const PUNCH_DEBOUNCE_SECONDS = 60;
 
@@ -342,6 +346,20 @@ debounced_punches AS
      OR x.punch_local - x.prev_punch >= ${PUNCH_DEBOUNCE_SECONDS} * INTERVAL '1 second'
 ),
 
+/* FIRST / LAST PUNCH: first punch = IN, last punch = OUT (a single punch has
+   no OUT). The old IN/OUT pairing is disabled below. */
+punch_sessions AS
+(
+  SELECT
+    emp_id,
+    attendance_date,
+    MIN(punch_local) AS session_in,
+    CASE WHEN COUNT(*) > 1 THEN MAX(punch_local) END AS session_out
+  FROM debounced_punches
+  GROUP BY emp_id, attendance_date
+),
+
+/* ---- OLD IN / OUT pairing (disabled) ----
 numbered_punches AS
 (
   SELECT
@@ -370,6 +388,7 @@ punch_sessions AS
    AND pout.rn = pin.rn + 1
   WHERE pin.rn % 2 = 1
 ),
+*/
 
 /* ---------- which (employee, date) rows need recalculation ---------- */
 stale_pairs AS
@@ -609,7 +628,8 @@ statuses AS
     MAX(id) FILTER (WHERE LOWER(TRIM(status_name)) = 'absent')         AS absent_id,
     MAX(id) FILTER (WHERE LOWER(TRIM(status_name)) = 'leave')          AS leave_id,
     MAX(id) FILTER (WHERE LOWER(TRIM(status_name)) = 'unpaid leave')   AS unpaid_leave_id,
-    MAX(id) FILTER (WHERE LOWER(TRIM(status_name)) = 'half day leave') AS half_day_leave_id
+    MAX(id) FILTER (WHERE LOWER(TRIM(status_name)) = 'half day leave') AS half_day_leave_id,
+    MAX(id) FILTER (WHERE LOWER(TRIM(status_name)) = 'irregular punch') AS irregular_punch_id
   FROM public.attendence_status
   WHERE is_active = TRUE
 ),
@@ -813,6 +833,17 @@ calculated AS
       WHEN dk.is_unpaid_leave THEN COALESCE(sid.unpaid_leave_id, sid.leave_id)
       WHEN dk.is_half_day_leave THEN sid.half_day_leave_id
       WHEN p.punch_in IS NULL THEN sid.absent_id
+      /* irregular punch: first punch > 100 min before shift start, or last
+         punch > 100 min after shift end (also when there is only a punch in).
+         Skipped if the "Irregular Punch" status row does not exist. */
+      WHEN sid.irregular_punch_id IS NOT NULL
+       AND (
+         (sr.expected_start IS NOT NULL
+           AND p.punch_in < sr.expected_start - MAKE_INTERVAL(mins => ${IRREGULAR_PUNCH_MINUTES}))
+         OR (p.punch_out IS NOT NULL AND sr.expected_end IS NOT NULL
+           AND p.punch_out > sr.expected_end + MAKE_INTERVAL(mins => ${IRREGULAR_PUNCH_MINUTES}))
+       )
+        THEN sid.irregular_punch_id
       /* no completed IN -> OUT session yet (only one punch) */
       WHEN p.punch_out IS NULL THEN sid.single_punch_id
       /* at least one completed session: worked hours decide */
