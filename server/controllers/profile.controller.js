@@ -2982,31 +2982,29 @@ exports.addProfileImage = async (req, res) => {
 
     const imagePath = `/IHRDocument/${employeeCode}/${req.file.filename}`;
 
-    const oldImage = await UserImage.findOne({
-      where: { pr_id: employeeId },
-      order: [["ui_id", "DESC"]]
-    });
-
-    const result = await UserImage.create({
+     const result = await UserImage.create({
       pr_id: employeeId,
       ui_imagepath: imagePath,
       ui_created_by: createdBy,
       ui_created_at: new Date()
     });
 
-    // Delete only the old database record.
-    // Do not delete the old physical image file.
-    if (oldImage?.ui_id) {
-      await UserImage.destroy({
-        where: { ui_id: oldImage.ui_id }
-      });
-    }
+    // Only CREATE audit log
+    await insertProfileImageAuditLog({
+      imageId: result.ui_id,
+      employeeId,
+      action: "Update",
+      oldData: null,
+      newData: {
+        ui_id: result.ui_id,
+        ui_imagepath: imagePath
+      },
+      req
+    });
 
     return res.status(200).json({
       success: true,
-      message: oldImage
-        ? "Profile image updated successfully"
-        : "Profile image added successfully",
+      message: "Profile image added successfully",
       employee_id: employeeId,
       employee_code: employeeCode,
       profile_image: imagePath,
@@ -3023,6 +3021,7 @@ exports.addProfileImage = async (req, res) => {
     });
   }
 };
+
 
 
 /* ============================================================

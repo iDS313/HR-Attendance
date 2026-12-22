@@ -16,6 +16,7 @@ const insertPasswordAuditLog = async ({
   lg_id,
   action,
   api,
+  created_by,
 }) => {
   try {
     await logModels.Login.create({
@@ -24,7 +25,7 @@ const insertPasswordAuditLog = async ({
       action,
       old_data: { password_status: "EXISTING" },
       new_data: { password_status: "UPDATED" },
-      changed_by: pr_id,
+      changed_by: created_by,
       changed_at: new Date(),
       api,
     });
@@ -378,11 +379,12 @@ const resetPassword = async (req, res) => {
       });
     }
 
-    await insertPasswordAuditLog({
+ await insertPasswordAuditLog({
   pr_id: user.pr_id,
   lg_id: updateResult.rows[0].lg_id,
   action: "PASSWORD_RESET",
   api: req.originalUrl,
+  created_by: null,
 });
 
     // --------------------------------------------------
@@ -455,7 +457,9 @@ const resetPassword = async (req, res) => {
 // ======================================================
 const changeMyPassword = async (req, res) => {
   try {
-    const { pr_id, newPassword } = req.body;
+    const pr_id = req.user?.id;
+const { newPassword } = req.body;
+const created_by = req.user?.id;
 
     // Validate pr_id
     if (!pr_id) {
@@ -515,11 +519,12 @@ const changeMyPassword = async (req, res) => {
       [hashedPassword, pr_id],
     );
 
-    await insertPasswordAuditLog({
+await insertPasswordAuditLog({
   pr_id,
   lg_id: loginResult.rows[0].lg_id,
   action: "PASSWORD_CHANGED",
   api: req.originalUrl,
+  created_by,
 });
     return res.status(200).json({
       success: true,

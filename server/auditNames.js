@@ -92,11 +92,11 @@ const addNames = async (logs, model) => {
     for (const [key, value] of Object.entries(data)) {
       if (HIDDEN.test(key)) continue;
       const name = names[key] && value !== null ? names[key][String(value)] : null;
-      if (name === null || name === undefined) {
-        out[key] = value; // no name found, so keep the id
-      } else {
-        out[labelKey(key)] = name; // the id is replaced by its name
-      }
+    if (name !== null && name !== undefined) {
+  out[labelKey(key)] = name;
+} else if (!/(^id$|_id$|^record_id$)/i.test(key)) {
+  out[key] = value;
+}
     }
     return out;
   };
