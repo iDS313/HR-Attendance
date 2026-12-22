@@ -2994,30 +2994,8 @@ exports.addProfileImage = async (req, res) => {
       ui_created_at: new Date()
     });
 
-    if (oldImage?.ui_imagepath) {
-      const oldRelativePath = oldImage.ui_imagepath.replace(
-        /^\/+/,
-        ""
-      );
-
-      const oldFilePath = path.join(
-        __dirname,
-        "..",
-        oldRelativePath
-      );
-
-      if (fs.existsSync(oldFilePath)) {
-        fs.unlink(oldFilePath, (err) => {
-          if (err) {
-            console.error(
-              "Failed to delete old profile image:",
-              err
-            );
-          }
-        });
-      }
-    }
-
+    // Delete only the old database record.
+    // Do not delete the old physical image file.
     if (oldImage?.ui_id) {
       await UserImage.destroy({
         where: { ui_id: oldImage.ui_id }
@@ -3045,6 +3023,7 @@ exports.addProfileImage = async (req, res) => {
     });
   }
 };
+
 
 /* ============================================================
    PROFILE IMAGE — GET

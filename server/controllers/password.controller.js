@@ -1,6 +1,6 @@
 const bcrypt = require("bcryptjs");
 const crypto = require("crypto");
-
+const { logModels } = require("../auditModels");
 const { db } = require("../db/SequelizeDB");
 const sendEmail = require("../utils/mailer");
 
@@ -11,6 +11,27 @@ const generateOTP = () => {
   return crypto.randomInt(100000, 1000000).toString();
 };
 
+const insertPasswordAuditLog = async ({
+  pr_id,
+  lg_id,
+  action,
+  api,
+}) => {
+  try {
+    await logModels.Login.create({
+      record_id: String(lg_id),
+      pr_id,
+      action,
+      old_data: { password_status: "EXISTING" },
+      new_data: { password_status: "UPDATED" },
+      changed_by: pr_id,
+      changed_at: new Date(),
+      api,
+    });
+  } catch (error) {
+    console.error("Password audit log error:", error);
+  }
+};
 // ======================================================
 // SEND PASSWORD RESET OTP
 //
@@ -357,6 +378,13 @@ const resetPassword = async (req, res) => {
       });
     }
 
+    await insertPasswordAuditLog({
+  pr_id: user.pr_id,
+  lg_id: updateResult.rows[0].lg_id,
+  action: "PASSWORD_RESET",
+  api: req.originalUrl,
+});
+
     // --------------------------------------------------
     // Delete OTP after successful reset
     // --------------------------------------------------
@@ -487,6 +515,12 @@ const changeMyPassword = async (req, res) => {
       [hashedPassword, pr_id],
     );
 
+    await insertPasswordAuditLog({
+  pr_id,
+  lg_id: loginResult.rows[0].lg_id,
+  action: "PASSWORD_CHANGED",
+  api: req.originalUrl,
+});
     return res.status(200).json({
       success: true,
       message: "Password changed successfully",

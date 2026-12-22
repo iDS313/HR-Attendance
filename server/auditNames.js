@@ -36,6 +36,7 @@ const FIELDS = {
   ct_contact_type_id: lookup("contact_type_master", "contact_type_id", "contact_type_name"),
   ba_account_type_id: lookup("bank_account_types", "id", "account_type_name"),
   dc_document_type_id: lookup("document_type_master", "document_type_id", "document_type_name"),
+  rl_role_id: lookup("usr_role_master", "rm_role_id", "rm_role_name"), 
 
   // Masters
   country_id: lookup("country_master", "country_id", "country_name"),
