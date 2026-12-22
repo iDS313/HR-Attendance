@@ -1,7 +1,8 @@
 const express = require("express");
 const auth = require("../middlewares/authMiddleware");
 const { isAdmin } = require("../middlewares/roleMiddleware");
-const  { logModels } = require("../auditModels");
+const { logModels } = require("../auditModels");
+const { addNames } = require("../auditNames");
 const db = require("../models");
 
 const router = express.Router();
@@ -61,7 +62,7 @@ const getUsers = async (ids) => {
   }));
 };
 
-// GET /api/audit/Personal?employee_id=25&page=1&limit=20
+// GET /api/audit/Personal?employee_id=25&record_id=9&action=UPDATE&page=1&limit=20
 router.get("/:model", auth, isAdmin, async (req, res, next) => {
   try {
     const { model } = req.params;
@@ -69,7 +70,7 @@ router.get("/:model", auth, isAdmin, async (req, res, next) => {
       return res.status(404).json({ success: false, message: "Unknown log name" });
     }
 
-       const where = {};
+    const where = {};
     if (req.query.employee_id) {
       const id = Number(req.query.employee_id);
       if (!Number.isInteger(id)) {
@@ -100,14 +101,16 @@ router.get("/:model", auth, isAdmin, async (req, res, next) => {
 
     const users = await getUsers([...new Set(rows.flatMap((r) => [r.changed_by, r.pr_id]).filter(Boolean))]);
 
+    // ids in old_data / new_data are replaced by their names
+    const logs = await addNames(rows.map((row) => row.get({ plain: true })));
+
     res.json({
       success: true,
       total: count,
       page,
       limit,
       total_pages: Math.ceil(count / limit),
-      data: rows.map((row) => {
-        const log = row.get({ plain: true });
+      data: logs.map((log) => {
         const owner = users[log.pr_id];
 
         return toIST({
