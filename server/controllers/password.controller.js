@@ -457,11 +457,9 @@ const resetPassword = async (req, res) => {
 // ======================================================
 const changeMyPassword = async (req, res) => {
   try {
-    const pr_id = req.user?.id;
-const { newPassword } = req.body;
-const created_by = req.user?.id;
+    const { pr_id, newPassword } = req.body;
+    const created_by = req.user?.id;
 
-    // Validate pr_id
     if (!pr_id) {
       return res.status(400).json({
         success: false,
@@ -469,7 +467,13 @@ const created_by = req.user?.id;
       });
     }
 
-    // Validate new password
+    if (!created_by) {
+      return res.status(401).json({
+        success: false,
+        message: "User ID not found in authentication token",
+      });
+    }
+
     if (!newPassword) {
       return res.status(400).json({
         success: false,
@@ -483,7 +487,6 @@ const created_by = req.user?.id;
         message: "New password must be at least 8 characters long",
       });
     }
-
     // Check login account using pr_id
     const loginResult = await db.query(
       `

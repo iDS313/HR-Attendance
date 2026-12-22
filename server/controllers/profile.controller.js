@@ -2982,25 +2982,17 @@ exports.addProfileImage = async (req, res) => {
 
     const imagePath = `/IHRDocument/${employeeCode}/${req.file.filename}`;
 
-     const result = await UserImage.create({
-      pr_id: employeeId,
-      ui_imagepath: imagePath,
-      ui_created_by: createdBy,
-      ui_created_at: new Date()
-    });
+     const query = `INSERT INTO user_image
+    (pr_id, ui_imagepath, ui_created_by, ui_created_at)
+  VALUES ($1, $2, $3, CURRENT_TIMESTAMP)
+  RETURNING *
+`;
 
-    // Only CREATE audit log
-    await insertProfileImageAuditLog({
-      imageId: result.ui_id,
-      employeeId,
-      action: "Update",
-      oldData: null,
-      newData: {
-        ui_id: result.ui_id,
-        ui_imagepath: imagePath
-      },
-      req
-    });
+const result = await audited("UserImage", null, query, [
+  employeeId,
+  imagePath,
+  createdBy
+]);
 
     return res.status(200).json({
       success: true,
@@ -3008,7 +3000,7 @@ exports.addProfileImage = async (req, res) => {
       employee_id: employeeId,
       employee_code: employeeCode,
       profile_image: imagePath,
-      data: result.toJSON()
+      data: result.rows[0]
     });
 
   } catch (error) {
