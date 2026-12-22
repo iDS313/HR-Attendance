@@ -10,6 +10,10 @@ const ORG_PERSON = `SELECT o.or_id AS id, CONCAT(p.pr_first_name, ' ', p.pr_last
                     FROM organizations o JOIN personal p ON p.pr_id = o.pr_id
                     WHERE o.or_id = ANY($1::int[])`;
 
+const HIDDEN = /(created|updated)_?by$/i;
+
+const OWN_ID = { City: "city_id", State: "state_id", Country: "country_id" };
+
 // column name in the log -> query that returns { id, name }
 const FIELDS = {
   // Personal
@@ -26,7 +30,8 @@ const FIELDS = {
   or_vendor_id: lookup("vendor_master", "id", "vendor_name"),
   or_reporting_to_id: ORG_PERSON,
 
-  // Experience, Contact, Bank, Document
+  // Education, Experience, Contact, Bank, Document
+  ed_degree_id: lookup("degree_master", "degree_id", "degree_name"),
   ex_designation_id: lookup("designation_master", "designation_id", "designation_name"),
   ct_contact_type_id: lookup("contact_type_master", "contact_type_id", "contact_type_name"),
   ba_account_type_id: lookup("bank_account_types", "id", "account_type_name"),
@@ -45,20 +50,16 @@ const FIELDS = {
   vendor_type_id: lookup("vendor_master", "id", "vendor_name"),
   employee_id: PERSON,
 
-  // Add more here:
-  // ed_degree_id: lookup("<degree table>", "<id column>", "<name column>"),
-  // or_reporting_location_id: lookup("<location table>", "<id column>", "<name column>"),
 };
 
-// logs = plain log objects. Adds <field>_name next to every known id field.
-const addNames = async (logs) => {
+const addNames = async (logs, model) => {
   const wanted = {};
   for (const log of logs) {
     for (const data of [log.old_data, log.new_data]) {
       if (!data) continue;
       for (const [field, value] of Object.entries(data)) {
         const id = Number(value);
-        if (FIELDS[field] && value !== null && Number.isInteger(id)) {
+        if (FIELDS[field] && field !== OWN_ID[model] && value !== null && Number.isInteger(id)) {
           (wanted[field] ??= new Set()).add(id);
         }
       }
@@ -88,6 +89,7 @@ const addNames = async (logs) => {
     if (!data) return data;
     const out = {};
     for (const [key, value] of Object.entries(data)) {
+      if (HIDDEN.test(key)) continue;
       const name = names[key] && value !== null ? names[key][String(value)] : null;
       if (name === null || name === undefined) {
         out[key] = value; // no name found, so keep the id
