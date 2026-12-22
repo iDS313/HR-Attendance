@@ -52,6 +52,11 @@ db.SalarySlipFiles = require("./salarySlipFiles")(sequelize, DataTypes);
 db.BranchMaster = require("./BranchMaster")(sequelize, DataTypes);
 /* ---------- Attendance Regularization Models ---------- */
 
+db.UnpaidLeaveAttendance = require('./unpaidLeaveAttendance')(
+    sequelize,
+    DataTypes
+);
+
 db.RegularizationType = require("./RegularizationType")(
   sequelize,
   DataTypes
@@ -1184,7 +1189,33 @@ db.MonthlyPayrollDetail.belongsTo(db.EmployeeSalaryAdjustment, {
   as: "adjustment",
   constraints: false,
 });
+// Unpaid Leave Attendance -> Action Status
+db.UnpaidLeaveAttendance.belongsTo(db.ActionStatus, {
+    foreignKey: 'unpaid_leave_attendance_action_status',
+    targetKey: 'action_status_record_id',
+    as: 'actionStatus'
+});
 
+// Unpaid Leave Attendance -> Employee
+db.UnpaidLeaveAttendance.belongsTo(db.Personal, {
+    foreignKey: 'unpaid_leave_attendance_pr_id',
+    targetKey: 'pr_id',
+    as: 'employee'
+});
+
+// Unpaid Leave Attendance -> Organization
+db.UnpaidLeaveAttendance.belongsTo(db.Organizations, {
+    foreignKey: 'unpaid_leave_attendance_pr_id',
+    targetKey: 'pr_id',
+    as: 'organization'
+});
+
+// Unpaid Leave Attendance -> Leave Request
+db.UnpaidLeaveAttendance.belongsTo(db.LeaveRequests, {
+    foreignKey: 'unpaid_leave_attendance_leave_request_id',
+    targetKey: 'lr_leave_request_id',
+    as: 'leaveRequest'
+});
 
 
 module.exports = db;

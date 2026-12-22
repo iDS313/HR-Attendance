@@ -5,6 +5,7 @@ const { db } = require("../db/SequelizeDB");
 const {
   add,
   loginController,
+  logoutController,
   getAllEmployees,
   getAllEmployeesPaginated,
   getCountOfEmployees,
@@ -12,6 +13,7 @@ const {
   getEmployeesWithRoles,
   getAllActiveRoles,
   assignEmployeeRoles,
+  getLoginActivityLogs,
 } = require("../controllers/user.controllers");
 const authMiddleware = require('../middlewares/authMiddleware');
 require("dotenv").config();
@@ -23,6 +25,9 @@ const router = express.Router();
 
 router.post("/login", loginController);
 
+router.post("/logout", authMiddleware, logoutController);
+
+router.get("/login-activity",authMiddleware,getLoginActivityLogs);
 
 router.get("/employees", authMiddleware, getAllEmployeesPaginated);
 
