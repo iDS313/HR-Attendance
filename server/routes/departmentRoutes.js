@@ -1,20 +1,21 @@
 const express = require('express');
 const router = express.Router();
 const auth = require('../middlewares/authMiddleware');
-const {
-  createDegree,
-  getDegreeById,
-  getAllDegrees,
-  getPaginatedDegrees,
-  updateDegree,
-  deleteDegree,
-} = require('../controllers/degreeController');
 
-router.post('/', auth, createDegree);
-router.get('/paginated', getPaginatedDegrees);
-router.get('/:id', getDegreeById);
-router.get('/', getAllDegrees);
-router.put('/:id', auth, updateDegree);
-router.delete('/:id', auth, deleteDegree);
+const {
+  createDepartment,
+  getDepartmentById,
+  getAllDepartments,
+  getPaginatedDepartments,
+  updateDepartment,
+  deleteDepartment,
+} = require('../controllers/departmentController');
+
+router.post('/', auth, createDepartment);
+router.get('/paginated', getPaginatedDepartments);
+router.get('/:id', getDepartmentById);
+router.get('/', getAllDepartments);
+router.put('/:id', auth, updateDepartment);
+router.delete('/:id', auth, deleteDepartment);
 
 module.exports = router;
