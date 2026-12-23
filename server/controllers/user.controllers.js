@@ -1,7 +1,7 @@
 const jwt = require("jsonwebtoken");
 const bcrypt = require("bcrypt");
 const { Op, literal, fn, col } = require("sequelize");
-
+const { logModels } = require("../auditModels");
 const db = require("../models");
 const { sequelize } = require("../db/SequelizeDB");
 const crypto = require("crypto");
@@ -1167,12 +1167,25 @@ const getAllActiveRoles = async (req, res) => {
    - Automatically fixes PostgreSQL auto-increment sequence.
 ============================================================ */
 
+
 const assignEmployeeRoles = async (req, res) => {
   const transaction = await db.sequelize.transaction();
-
+console.log('--------------------------');
   try {
     const employeeId = Number(req.params.pr_id);
     const { role_ids } = req.body;
+
+    // GET LOGGED-IN USER ID
+    const updatedBy = Number(req.user?.id);
+
+    if (!Number.isInteger(updatedBy) || updatedBy <= 0) {
+      await transaction.rollback();
+
+      return res.status(401).json({
+        success: false,
+        message: "Invalid authentication token",
+      });
+    }
 
     // VALIDATE EMPLOYEE ID
     if (!Number.isInteger(employeeId) || employeeId <= 0) {
@@ -1187,7 +1200,9 @@ const assignEmployeeRoles = async (req, res) => {
     // VALIDATE ROLE IDS
     if (
       !Array.isArray(role_ids) ||
-      role_ids.some((id) => !Number.isInteger(id) || id <= 0)
+      role_ids.some(
+        (id) => !Number.isInteger(id) || id <= 0
+      )
     ) {
       await transaction.rollback();
 
@@ -1228,7 +1243,7 @@ const assignEmployeeRoles = async (req, res) => {
       });
     }
 
-    // VALIDATE ROLE IDS
+    // VALIDATE REQUESTED ROLES
     const roles = uniqueRoleIds.length
       ? await UsrRoleMaster.findAll({
           where: {
@@ -1250,18 +1265,90 @@ const assignEmployeeRoles = async (req, res) => {
       });
     }
 
-    // DELETE OLD ROLE ASSIGNMENTS
-    await UserRoleRelation.destroy({
+    // ==================================================
+    // 1. GET EXISTING ROLE ASSIGNMENTS
+    // ==================================================
+    const existingAssignments = await UserRoleRelation.findAll({
       where: {
         pr_id: employeeId,
       },
       transaction,
+      lock: transaction.LOCK.UPDATE,
     });
 
-    // INSERT NEW ROLE ASSIGNMENTS
-    if (uniqueRoleIds.length > 0) {
+    const existingRoleIds = [
+      ...new Set(
+        existingAssignments.map((item) => Number(item.rl_role_id))
+      ),
+    ];
+
+    // ==================================================
+    // 2. COMPARE EXISTING AND REQUESTED ROLES
+    // ==================================================
+    const rolesToAdd = uniqueRoleIds.filter(
+      (id) => !existingRoleIds.includes(id)
+    );
+
+    const rolesToRemove = existingRoleIds.filter(
+      (id) => !uniqueRoleIds.includes(id)
+    );
+
+    // ==================================================
+    // 3. IF NO CHANGES, RETURN WITHOUT AUDIT LOG
+    // ==================================================
+    if (rolesToAdd.length === 0 && rolesToRemove.length === 0) {
+      await transaction.commit();
+
+      return res.status(200).json({
+        success: true,
+        message: "Employee roles are already up to date",
+        employee_id: employeeId,
+        total_roles: roles.length,
+        roles: roles.map((role) => ({
+          role_id: role.rm_role_id,
+          role_name: role.rm_role_name,
+        })),
+      });
+    }
+
+    // ==================================================
+    // 4. GET OLD ROLE NAMES
+    // ==================================================
+    const oldRoles = existingRoleIds.length
+      ? await UsrRoleMaster.findAll({
+          where: {
+            rm_role_id: {
+              [Op.in]: existingRoleIds,
+            },
+          },
+          attributes: ["rm_role_name"],
+          transaction,
+        })
+      : [];
+
+    // ==================================================
+    // 5. DELETE ONLY REMOVED ROLES
+    // Disable audit hooks to prevent separate DELETE logs.
+    // ==================================================
+    if (rolesToRemove.length > 0) {
+      await UserRoleRelation.destroy({
+        where: {
+          pr_id: employeeId,
+          rl_role_id: {
+            [Op.in]: rolesToRemove,
+          },
+        },
+        transaction,
+        hooks: false,
+      });
+    }
+
+    // ==================================================
+    // 6. INSERT ONLY NEW ROLES
+    // Disable audit hooks to prevent separate CREATE logs.
+    // ==================================================
+    if (rolesToAdd.length > 0) {
       const now = new Date();
-      const updatedBy = req.user?.id || null;
 
       // FIX POSTGRESQL AUTO-INCREMENT SEQUENCE
       await db.sequelize.query(
@@ -1280,9 +1367,8 @@ const assignEmployeeRoles = async (req, res) => {
         }
       );
 
-      // INSERT NEW ROLES
       await UserRoleRelation.bulkCreate(
-        uniqueRoleIds.map((roleId) => ({
+        rolesToAdd.map((roleId) => ({
           pr_id: employeeId,
           rl_role_id: roleId,
           rl_created_by: updatedBy,
@@ -1292,11 +1378,42 @@ const assignEmployeeRoles = async (req, res) => {
         })),
         {
           transaction,
+          hooks: false,
         }
       );
     }
 
-    // COMMIT TRANSACTION
+    // ==================================================
+    // 7. CREATE ONLY ONE AUDIT LOG
+    // ==================================================
+    const LogUserRoleRelation = logModels.UserRoleRelation;
+
+    await LogUserRoleRelation.create(
+      {
+        record_id: String(employeeId),
+        pr_id: employeeId,
+        action: "UPDATE",
+
+        old_data: {
+          roles: oldRoles.map((role) => role.rm_role_name),
+        },
+
+        new_data: {
+          roles: roles.map((role) => role.rm_role_name),
+        },
+
+        changed_by: updatedBy,
+        changed_at: new Date(),
+        api: `${req.method} ${req.originalUrl}`,
+      },
+      {
+        transaction,
+      }
+    );
+
+    // ==================================================
+    // 8. COMMIT TRANSACTION
+    // ==================================================
     await transaction.commit();
 
     return res.status(200).json({
@@ -1309,6 +1426,7 @@ const assignEmployeeRoles = async (req, res) => {
         role_name: role.rm_role_name,
       })),
     });
+
   } catch (error) {
     if (!transaction.finished) {
       await transaction.rollback();
@@ -1323,6 +1441,7 @@ const assignEmployeeRoles = async (req, res) => {
     });
   }
 };
+
 
 /* ============================================================
    RESET PASSWORD

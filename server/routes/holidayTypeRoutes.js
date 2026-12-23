@@ -1,4 +1,5 @@
 const express = require("express");
+const auth = require("../middlewares/authMiddleware");
 
 const {
   createHolidayType,
@@ -11,18 +12,16 @@ const {
 
 const router = express.Router();
 
-router.post("/", createHolidayType);
-
+router.post("/", auth, createHolidayType);
 
 router.get("/", getAllHolidayTypes);
-
 
 router.get("/paginated", getPaginatedHolidayTypes);
 
 router.get("/:id", getHolidayTypeById);
 
-router.put("/:id", updateHolidayType);
+router.put("/:id", auth, updateHolidayType);
 
-router.delete("/:id", deleteHolidayType);
+router.delete("/:id", auth, deleteHolidayType);
 
 module.exports = router;

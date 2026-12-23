@@ -1,6 +1,6 @@
 const bcrypt = require("bcryptjs");
 const crypto = require("crypto");
-
+const { logModels } = require("../auditModels");
 const { db } = require("../db/SequelizeDB");
 const sendEmail = require("../utils/mailer");
 
@@ -11,6 +11,28 @@ const generateOTP = () => {
   return crypto.randomInt(100000, 1000000).toString();
 };
 
+const insertPasswordAuditLog = async ({
+  pr_id,
+  lg_id,
+  action,
+  api,
+  created_by,
+}) => {
+  try {
+    await logModels.Login.create({
+      record_id: String(lg_id),
+      pr_id,
+      action,
+      old_data: { password_status: "EXISTING" },
+      new_data: { password_status: "UPDATED" },
+      changed_by: created_by,
+      changed_at: new Date(),
+      api,
+    });
+  } catch (error) {
+    console.error("Password audit log error:", error);
+  }
+};
 // ======================================================
 // SEND PASSWORD RESET OTP
 //
@@ -357,6 +379,14 @@ const resetPassword = async (req, res) => {
       });
     }
 
+ await insertPasswordAuditLog({
+  pr_id: user.pr_id,
+  lg_id: updateResult.rows[0].lg_id,
+  action: "PASSWORD_RESET",
+  api: req.originalUrl,
+  created_by: null,
+});
+
     // --------------------------------------------------
     // Delete OTP after successful reset
     // --------------------------------------------------
@@ -428,8 +458,8 @@ const resetPassword = async (req, res) => {
 const changeMyPassword = async (req, res) => {
   try {
     const { pr_id, newPassword } = req.body;
+    const created_by = req.user?.id;
 
-    // Validate pr_id
     if (!pr_id) {
       return res.status(400).json({
         success: false,
@@ -437,7 +467,13 @@ const changeMyPassword = async (req, res) => {
       });
     }
 
-    // Validate new password
+    if (!created_by) {
+      return res.status(401).json({
+        success: false,
+        message: "User ID not found in authentication token",
+      });
+    }
+
     if (!newPassword) {
       return res.status(400).json({
         success: false,
@@ -451,7 +487,6 @@ const changeMyPassword = async (req, res) => {
         message: "New password must be at least 8 characters long",
       });
     }
-
     // Check login account using pr_id
     const loginResult = await db.query(
       `
@@ -487,6 +522,13 @@ const changeMyPassword = async (req, res) => {
       [hashedPassword, pr_id],
     );
 
+await insertPasswordAuditLog({
+  pr_id,
+  lg_id: loginResult.rows[0].lg_id,
+  action: "PASSWORD_CHANGED",
+  api: req.originalUrl,
+  created_by,
+});
     return res.status(200).json({
       success: true,
       message: "Password changed successfully",

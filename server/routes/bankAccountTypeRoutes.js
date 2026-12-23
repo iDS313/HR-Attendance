@@ -1,5 +1,6 @@
 const express = require('express');
 const router = express.Router();
+const auth = require('../middlewares/authMiddleware');
 const {
   createBankAccountType,
   getBankAccountTypeById,
@@ -9,11 +10,11 @@ const {
   deleteBankAccountType,
 } = require('../controllers/bankAccountTypeController');
 
-router.post('/', createBankAccountType);
+router.post('/', auth, createBankAccountType);
 router.get('/paginated', getPaginatedBankAccountTypes);
 router.get('/:id', getBankAccountTypeById);
 router.get('/', getAllBankAccountTypes);
-router.put('/:id', updateBankAccountType);
-router.delete('/:id', deleteBankAccountType);
+router.put('/:id', auth, updateBankAccountType);
+router.delete('/:id', auth, deleteBankAccountType);
 
 module.exports = router;

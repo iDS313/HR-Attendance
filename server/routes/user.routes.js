@@ -43,12 +43,20 @@ router.get("/roles/employees", getEmployeesWithRoles);
 
 router.get("/roles", getAllActiveRoles);
 
-router.put("/roles/employee/:pr_id", assignEmployeeRoles);
+router.put(
+  "/roles/employee/:pr_id",
+  authMiddleware,
+  assignEmployeeRoles
+);
 
 router.post("/forgot-password", sendPasswordResetOtp);
 router.post("/reset-password", resetPassword);
 
-router.post("/change-password", changeMyPassword);
+router.post(
+  "/change-password",
+  authMiddleware,
+  changeMyPassword
+);
 
 
 module.exports = router;

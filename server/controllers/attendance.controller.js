@@ -1220,8 +1220,14 @@ exports.getTodayOrganizationAttendance = async (req, res) => {
       INNER JOIN public.personal p
         ON p.pr_id = o.pr_id
 
-      LEFT JOIN public.User_Image ui
-        ON ui.pr_id = p.pr_id
+      LEFT JOIN LATERAL (
+    SELECT
+        ui.ui_imagepath
+    FROM public.User_Image ui
+    WHERE ui.pr_id = p.pr_id
+    ORDER BY ui.ui_id DESC
+    LIMIT 1
+) ui ON TRUE
 
       LEFT JOIN public.daily_attendance da
         ON TRIM(da.emp_id) = TRIM(o.or_emp_id)

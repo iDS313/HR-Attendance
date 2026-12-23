@@ -1,4 +1,6 @@
 const { db } = require("../db/SequelizeDB");
+const { audited } = require("../audit");
+
 const {
   successResponse,
   errorResponse,
@@ -23,10 +25,10 @@ const createNationality = async (req, res) => {
       VALUES ($1, $2, CURRENT_TIMESTAMP, TRUE)
       RETURNING *
     `;
-    const result = await db.query(query, [
-      nationality_name,
-      created_by || null,
-    ]);
+ const result = await audited("Nationality", null, query, [
+  nationality_name,
+  created_by || null,
+]);
     return successResponse(
       res,
       201,
@@ -154,7 +156,7 @@ const updateNationality = async (req, res) => {
       id,
     ];
 
-    const result = await db.query(query, values);
+    const result = await audited("Nationality", id, query, values);
     return successResponse(
       res,
       200,
@@ -205,7 +207,7 @@ const deleteNationality = async (req, res) => {
       RETURNING *
     `;
 
-    const result = await db.query(query, [is_active, updated_by || null, id]);
+    const result = await audited("Nationality", id, query, [is_active, updated_by || null, id]);
 
     return successResponse(
       res,
