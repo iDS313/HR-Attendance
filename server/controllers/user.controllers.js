@@ -1,7 +1,7 @@
 const jwt = require("jsonwebtoken");
 const bcrypt = require("bcrypt");
 const { Op, literal, fn, col } = require("sequelize");
-const { logModels } = require("../auditModels");
+const { AuditLog } = require("../auditModels");
 const db = require("../models");
 const { sequelize } = require("../db/SequelizeDB");
 const crypto = require("crypto");
@@ -1170,203 +1170,90 @@ const getAllActiveRoles = async (req, res) => {
 
 const assignEmployeeRoles = async (req, res) => {
   const transaction = await db.sequelize.transaction();
-console.log('--------------------------');
+
+  const fail = async (status, message) => {
+    await transaction.rollback();
+    return res.status(status).json({ success: false, message });
+  };
+
   try {
     const employeeId = Number(req.params.pr_id);
+    const updatedBy = Number(req.user?.id);
     const { role_ids } = req.body;
 
-    // GET LOGGED-IN USER ID
-    const updatedBy = Number(req.user?.id);
-
     if (!Number.isInteger(updatedBy) || updatedBy <= 0) {
-      await transaction.rollback();
-
-      return res.status(401).json({
-        success: false,
-        message: "Invalid authentication token",
-      });
+      return await fail(401, "Invalid authentication token");
     }
-
-    // VALIDATE EMPLOYEE ID
     if (!Number.isInteger(employeeId) || employeeId <= 0) {
-      await transaction.rollback();
-
-      return res.status(400).json({
-        success: false,
-        message: "Valid employee ID is required",
-      });
+      return await fail(400, "Valid employee ID is required");
+    }
+    if (!Array.isArray(role_ids) || role_ids.some((id) => !Number.isInteger(id) || id <= 0)) {
+      return await fail(400, "role_ids must be an array of valid role IDs");
     }
 
-    // VALIDATE ROLE IDS
-    if (
-      !Array.isArray(role_ids) ||
-      role_ids.some(
-        (id) => !Number.isInteger(id) || id <= 0
-      )
-    ) {
-      await transaction.rollback();
-
-      return res.status(400).json({
-        success: false,
-        message: "role_ids must be an array of valid role IDs",
-      });
-    }
-
-    // REMOVE DUPLICATE ROLE IDS
     const uniqueRoleIds = [...new Set(role_ids)];
 
-    // CHECK EMPLOYEE AND ACTIVE ORGANIZATION
+    // Employee must exist with an active organization
     const employee = await Personal.findOne({
-      where: {
-        pr_id: employeeId,
-      },
+      where: { pr_id: employeeId },
       include: [
         {
           model: Organizations,
           as: "organizations",
           required: true,
-          where: {
-            or_is_active: true,
-          },
+          where: { or_is_active: true },
           attributes: ["pr_id", "or_is_active"],
         },
       ],
       transaction,
     });
-
     if (!employee) {
-      await transaction.rollback();
-
-      return res.status(404).json({
-        success: false,
-        message: "Employee not found or organization is inactive",
-      });
+      return await fail(404, "Employee not found or organization is inactive");
     }
 
-    // VALIDATE REQUESTED ROLES
     const roles = uniqueRoleIds.length
       ? await UsrRoleMaster.findAll({
-          where: {
-            rm_role_id: {
-              [Op.in]: uniqueRoleIds,
-            },
-          },
+          where: { rm_role_id: { [Op.in]: uniqueRoleIds } },
           attributes: ["rm_role_id", "rm_role_name"],
           transaction,
         })
       : [];
-
     if (roles.length !== uniqueRoleIds.length) {
-      await transaction.rollback();
-
-      return res.status(400).json({
-        success: false,
-        message: "One or more role IDs are invalid",
-      });
+      return await fail(400, "One or more role IDs are invalid");
     }
 
-    // ==================================================
-    // 1. GET EXISTING ROLE ASSIGNMENTS
-    // ==================================================
-    const existingAssignments = await UserRoleRelation.findAll({
-      where: {
-        pr_id: employeeId,
-      },
+    const existing = await UserRoleRelation.findAll({
+      where: { pr_id: employeeId },
       transaction,
       lock: transaction.LOCK.UPDATE,
     });
+    const existingRoleIds = [...new Set(existing.map((r) => Number(r.rl_role_id)))];
 
-    const existingRoleIds = [
-      ...new Set(
-        existingAssignments.map((item) => Number(item.rl_role_id))
-      ),
-    ];
+    const rolesToAdd = uniqueRoleIds.filter((id) => !existingRoleIds.includes(id));
+    const rolesToRemove = existingRoleIds.filter((id) => !uniqueRoleIds.includes(id));
+    const changed = rolesToAdd.length > 0 || rolesToRemove.length > 0;
 
-    // ==================================================
-    // 2. COMPARE EXISTING AND REQUESTED ROLES
-    // ==================================================
-    const rolesToAdd = uniqueRoleIds.filter(
-      (id) => !existingRoleIds.includes(id)
-    );
-
-    const rolesToRemove = existingRoleIds.filter(
-      (id) => !uniqueRoleIds.includes(id)
-    );
-
-    // ==================================================
-    // 3. IF NO CHANGES, RETURN WITHOUT AUDIT LOG
-    // ==================================================
-    if (rolesToAdd.length === 0 && rolesToRemove.length === 0) {
-      await transaction.commit();
-
-      return res.status(200).json({
-        success: true,
-        message: "Employee roles are already up to date",
-        employee_id: employeeId,
-        total_roles: roles.length,
-        roles: roles.map((role) => ({
-          role_id: role.rm_role_id,
-          role_name: role.rm_role_name,
-        })),
-      });
-    }
-
-    // ==================================================
-    // 4. GET OLD ROLE NAMES
-    // ==================================================
-    const oldRoles = existingRoleIds.length
-      ? await UsrRoleMaster.findAll({
-          where: {
-            rm_role_id: {
-              [Op.in]: existingRoleIds,
-            },
-          },
-          attributes: ["rm_role_name"],
-          transaction,
-        })
-      : [];
-
-    // ==================================================
-    // 5. DELETE ONLY REMOVED ROLES
-    // Disable audit hooks to prevent separate DELETE logs.
-    // ==================================================
-    if (rolesToRemove.length > 0) {
+    // hooks: false stops separate logs for each row
+    if (rolesToRemove.length) {
       await UserRoleRelation.destroy({
-        where: {
-          pr_id: employeeId,
-          rl_role_id: {
-            [Op.in]: rolesToRemove,
-          },
-        },
+        where: { pr_id: employeeId, rl_role_id: { [Op.in]: rolesToRemove } },
         transaction,
         hooks: false,
       });
     }
 
-    // ==================================================
-    // 6. INSERT ONLY NEW ROLES
-    // Disable audit hooks to prevent separate CREATE logs.
-    // ==================================================
-    if (rolesToAdd.length > 0) {
-      const now = new Date();
-
-      // FIX POSTGRESQL AUTO-INCREMENT SEQUENCE
+    if (rolesToAdd.length) {
+      // keep the rl_id sequence ahead of existing rows
       await db.sequelize.query(
-        `
-        SELECT setval(
-          pg_get_serial_sequence('"user_role_relation"', 'rl_id'),
-          COALESCE(
-            (SELECT MAX(rl_id) FROM "user_role_relation"),
-            0
-          ) + 1,
-          false
-        );
-        `,
-        {
-          transaction,
-        }
+        `SELECT setval(
+           pg_get_serial_sequence('"user_role_relation"', 'rl_id'),
+           COALESCE((SELECT MAX(rl_id) FROM "user_role_relation"), 0) + 1,
+           false
+         )`,
+        { transaction }
       );
 
+      const now = new Date();
       await UserRoleRelation.bulkCreate(
         rolesToAdd.map((roleId) => ({
           pr_id: employeeId,
@@ -1376,64 +1263,37 @@ console.log('--------------------------');
           rl_created_at: now,
           rl_updated_at: now,
         })),
-        {
-          transaction,
-          hooks: false,
-        }
+        { transaction, hooks: false }
       );
     }
 
-    // ==================================================
-    // 7. CREATE ONLY ONE AUDIT LOG
-    // ==================================================
-    const LogUserRoleRelation = logModels.UserRoleRelation;
-
-    await LogUserRoleRelation.create(
-      {
-        record_id: String(employeeId),
-        pr_id: employeeId,
-        action: "UPDATE",
-
-        old_data: {
-          roles: oldRoles.map((role) => role.rm_role_name),
+    // ONE audit log per role change (log_serial_id and changes_at are automatic)
+    if (changed) {
+      await AuditLog.create(
+        {
+          status: "Updated",
+          profile: "UserRole",
+          change_of_emp: employeeId,
+          change_by_emp: updatedBy,
         },
+        { transaction }
+      );
+    }
 
-        new_data: {
-          roles: roles.map((role) => role.rm_role_name),
-        },
-
-        changed_by: updatedBy,
-        changed_at: new Date(),
-        api: `${req.method} ${req.originalUrl}`,
-      },
-      {
-        transaction,
-      }
-    );
-
-    // ==================================================
-    // 8. COMMIT TRANSACTION
-    // ==================================================
     await transaction.commit();
 
     return res.status(200).json({
       success: true,
-      message: "Employee roles updated successfully",
+      message: changed
+        ? "Employee roles updated successfully"
+        : "Employee roles are already up to date",
       employee_id: employeeId,
       total_roles: roles.length,
-      roles: roles.map((role) => ({
-        role_id: role.rm_role_id,
-        role_name: role.rm_role_name,
-      })),
+      roles: roles.map((r) => ({ role_id: r.rm_role_id, role_name: r.rm_role_name })),
     });
-
   } catch (error) {
-    if (!transaction.finished) {
-      await transaction.rollback();
-    }
-
+    if (!transaction.finished) await transaction.rollback();
     console.error("Assign Employee Roles:", error);
-
     return res.status(500).json({
       success: false,
       message: "Failed to assign employee roles",
