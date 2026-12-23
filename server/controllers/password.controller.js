@@ -11,7 +11,7 @@ const sendEmail = require("../utils/mailer");
 const generateOTP = () => {
   return crypto.randomInt(100000, 1000000).toString();
 };
-
+const otpAttempts = new Map();
 const insertPasswordAuditLog = async ({
   pr_id,
   lg_id,
@@ -216,203 +216,98 @@ const sendPasswordResetOtp = async (req, res) => {
 // }
 // ======================================================
 const resetPassword = async (req, res) => {
+  const fail = (status, message) =>
+    res.status(status).json({ success: false, message });
+
   try {
-    const { email, otp, newPassword } = req.body;
+    const email = String(req.body.email || "").trim().toLowerCase();
+    const otp = String(req.body.otp || "").trim();
+    const newPassword = String(req.body.newPassword || "");
 
-    // --------------------------------------------------
-    // Validate request
-    // --------------------------------------------------
     if (!email || !otp || !newPassword) {
-      return res.status(400).json({
-        success: false,
-        message: "Email, OTP and new password are required",
-      });
+      return fail(400, "Email, OTP and new password are required");
+    }
+    if (newPassword.length < 8) {
+      return fail(400, "Password must be at least 8 characters");
     }
 
-    // --------------------------------------------------
-    // Password validation
-    // --------------------------------------------------
-    if (newPassword.length < 6) {
-      return res.status(400).json({
-        success: false,
-        message: "Password must be at least 6 characters",
-      });
-    }
-
-    const normalizedEmail = email.trim().toLowerCase();
-
-    // --------------------------------------------------
-    // Find organization + personal + reset request + login
-    //
-    // organizations.pr_id -> personal.pr_id
-    // organizations.pr_id -> resetpassword.pr_id
-    // organizations.pr_id -> login.pr_id
-    // --------------------------------------------------
     const result = await db.query(
-      `
-      SELECT
-        o.or_id,
-        o.pr_id,
-        o.or_official_email,
-        o.or_organization_name,
-
-        -- Personal information
-        p.pr_first_name,
-        p.pr_last_name,
-
-        -- Reset password information
-        r.rp_otp_hash,
-        r.rp_otp_expires_at,
-
-        -- Login information
-        l.lg_id
-
-      FROM organizations o
-
-      INNER JOIN personal p
-        ON p.pr_id = o.pr_id
-
-      INNER JOIN resetpassword r
-        ON r.pr_id = o.pr_id
-
-      INNER JOIN login l
-        ON l.pr_id = o.pr_id
-
-      WHERE LOWER(o.or_official_email) = $1
-
-      LIMIT 1
-      `,
-      [normalizedEmail],
+      `SELECT o.pr_id, o.or_official_email, p.pr_first_name, p.pr_last_name,
+              r.rp_otp_hash, r.rp_otp_expires_at
+         FROM organizations o
+         INNER JOIN personal p      ON p.pr_id = o.pr_id
+         INNER JOIN resetpassword r ON r.pr_id = o.pr_id
+         INNER JOIN login l         ON l.pr_id = o.pr_id
+        WHERE LOWER(o.or_official_email) = $1
+        LIMIT 1`,
+      [email],
     );
-
-    // --------------------------------------------------
-    // Check account
-    // --------------------------------------------------
     if (result.rows.length === 0) {
-      return res.status(404).json({
-        success: false,
-        message: "No password reset request found for this email",
-      });
+      return fail(404, "No password reset request found for this email");
     }
 
     const user = result.rows[0];
+    const deleteOtp = () =>
+      db.query(`DELETE FROM resetpassword WHERE pr_id = $1`, [user.pr_id]);
 
-    // --------------------------------------------------
-    // Create full name
-    // --------------------------------------------------
-    const fullName = [user.pr_first_name, user.pr_last_name]
-      .filter(Boolean)
-      .join(" ")
-      .trim();
-
-    const userName = fullName || "User";
-
-    // --------------------------------------------------
-    // Check OTP exists
-    // --------------------------------------------------
     if (!user.rp_otp_hash || !user.rp_otp_expires_at) {
-      return res.status(400).json({
-        success: false,
-        message: "OTP not found. Please request a new OTP",
-      });
+      return fail(400, "OTP not found. Please request a new OTP");
+    }
+    if (new Date() > new Date(user.rp_otp_expires_at)) {
+      await deleteOtp();
+      otpAttempts.delete(user.pr_id);
+      return fail(400, "OTP has expired. Please request a new OTP");
     }
 
-    // --------------------------------------------------
-    // Check OTP expiry
-    // --------------------------------------------------
-    const currentTime = new Date();
-    const expiryTime = new Date(user.rp_otp_expires_at);
+    // max 5 tries
+    const attempts = (otpAttempts.get(user.pr_id) || 0) + 1;
+    otpAttempts.set(user.pr_id, attempts);
 
-    if (currentTime > expiryTime) {
-      await db.query(
-        `
-        DELETE FROM resetpassword
-        WHERE pr_id = $1
-        `,
-        [user.pr_id],
-      );
-
-      return res.status(400).json({
-        success: false,
-        message: "OTP has expired. Please request a new OTP",
-      });
+    if (attempts > 5) {
+      await deleteOtp();
+      otpAttempts.delete(user.pr_id);
+      return fail(429, "Too many wrong attempts. Please request a new OTP");
+    }
+    if (!(await bcrypt.compare(otp, user.rp_otp_hash))) {
+      return fail(400, "Invalid OTP");
     }
 
-    // --------------------------------------------------
-    // Verify OTP
-    // --------------------------------------------------
-    const validOtp = await bcrypt.compare(otp.toString(), user.rp_otp_hash);
-
-    if (!validOtp) {
-      return res.status(400).json({
-        success: false,
-        message: "Invalid OTP",
-      });
-    }
-
-    // --------------------------------------------------
-    // Hash new password
-    // --------------------------------------------------
     const hashedPassword = await bcrypt.hash(newPassword, 12);
 
-    // --------------------------------------------------
-    // Update password
-    // --------------------------------------------------
-    const updateResult = await db.query(
-      `
-      UPDATE login
-      SET
-        lg_password = $1,
-        lg_updated_at = NOW()
-      WHERE pr_id = $2
-      RETURNING lg_id
-      `,
+    const updated = await db.query(
+      `UPDATE login SET lg_password = $1, lg_updated_at = NOW()
+        WHERE pr_id = $2 RETURNING lg_id`,
       [hashedPassword, user.pr_id],
     );
-
-    // --------------------------------------------------
-    // Check password update
-    // --------------------------------------------------
-    if (updateResult.rowCount === 0) {
-      return res.status(404).json({
-        success: false,
-        message: "Unable to update password",
-      });
+    if (updated.rowCount === 0) {
+      return fail(404, "Unable to update password");
     }
 
- await insertPasswordAuditLog({
-  pr_id: user.pr_id,
-  lg_id: updateResult.rows[0].lg_id,
-  action: "PASSWORD_RESET",
-  api: req.originalUrl,
-  created_by: null,
-});
+    await deleteOtp();
+    otpAttempts.delete(user.pr_id);
 
-    // --------------------------------------------------
-    // Delete OTP after successful reset
-    // --------------------------------------------------
-    await db.query(
-      `
-      DELETE FROM resetpassword
-      WHERE pr_id = $1
-      `,
-      [user.pr_id],
-    );
+    // Audit log: a log failure must not fail the reset
+    try {
+      await AuditLog.create({
+        status: "Updated",
+        profile: "Password",
+        change_of_emp: user.pr_id,
+        change_by_emp: user.pr_id,
+      });
+    } catch (auditError) {
+      console.error("Password audit log error:", auditError);
+    }
 
-    // --------------------------------------------------
-    // Send password reset success email
-    // --------------------------------------------------
+    // Email: a mail failure must not fail the reset
     try {
       await sendEmail(
         user.or_official_email,
         "Password Reset Successful - iDiligence Solution",
         "password_reset_success",
         {
-          // Full name from personal table
-          name: userName,
-
+          name:
+            [user.pr_first_name, user.pr_last_name].filter(Boolean).join(" ").trim() || "User",
           email: user.or_official_email,
-
           resetTime: new Date().toLocaleString("en-IN", {
             dateStyle: "medium",
             timeStyle: "short",
@@ -421,25 +316,13 @@ const resetPassword = async (req, res) => {
         },
       );
     } catch (emailError) {
-      // Password has already been changed successfully.
-      // Do not return 500 because only the email failed.
       console.error("Password reset success email error:", emailError);
     }
 
-    // --------------------------------------------------
-    // Success
-    // --------------------------------------------------
-    return res.status(200).json({
-      success: true,
-      message: "Password reset successfully",
-    });
+    return res.status(200).json({ success: true, message: "Password reset successfully" });
   } catch (error) {
     console.error("resetPassword error:", error);
-
-    return res.status(500).json({
-      success: false,
-      message: "Failed to reset password",
-    });
+    return fail(500, "Failed to reset password");
   }
 };
 // ======================================================
