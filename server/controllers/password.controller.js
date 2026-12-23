@@ -1,6 +1,7 @@
 const bcrypt = require("bcryptjs");
 const crypto = require("crypto");
 const { logModels } = require("../auditModels");
+const { AuditLog } = require("../auditModels");
 const { db } = require("../db/SequelizeDB");
 const sendEmail = require("../utils/mailer");
 
@@ -456,90 +457,46 @@ const resetPassword = async (req, res) => {
 // No old password required.
 // ======================================================
 const changeMyPassword = async (req, res) => {
+  const fail = (status, message) =>
+    res.status(status).json({ success: false, message });
+
   try {
-    const { pr_id, newPassword } = req.body;
-    const created_by = req.user?.id;
+    const changedBy = req.user?.id;
+    const employeeId = Number(req.body.pr_id);
+    const newPassword = String(req.body.newPassword || "");
 
-    if (!pr_id) {
-      return res.status(400).json({
-        success: false,
-        message: "pr_id is required",
-      });
+    if (!changedBy) return fail(401, "User ID not found in authentication token");
+    if (!Number.isInteger(employeeId) || employeeId <= 0) {
+      return fail(400, "Valid pr_id is required");
     }
-
-    if (!created_by) {
-      return res.status(401).json({
-        success: false,
-        message: "User ID not found in authentication token",
-      });
-    }
-
-    if (!newPassword) {
-      return res.status(400).json({
-        success: false,
-        message: "New password is required",
-      });
-    }
-
     if (newPassword.length < 8) {
-      return res.status(400).json({
-        success: false,
-        message: "New password must be at least 8 characters long",
-      });
-    }
-    // Check login account using pr_id
-    const loginResult = await db.query(
-      `
-      SELECT
-        lg_id,
-        pr_id
-      FROM login
-      WHERE pr_id = $1
-      LIMIT 1
-      `,
-      [pr_id],
-    );
-
-    if (loginResult.rows.length === 0) {
-      return res.status(404).json({
-        success: false,
-        message: "Login account not found",
-      });
+      return fail(400, "New password must be at least 8 characters long");
     }
 
-    // Hash new password
     const hashedPassword = await bcrypt.hash(newPassword, 12);
 
-    // Update password
-    await db.query(
-      `
-      UPDATE login
-      SET
-        lg_password = $1,
-        lg_updated_at = NOW()
-      WHERE pr_id = $2
-      `,
-      [hashedPassword, pr_id],
+    const updated = await db.query(
+      `UPDATE login SET lg_password = $1, lg_updated_at = NOW()
+        WHERE pr_id = $2 RETURNING lg_id`,
+      [hashedPassword, employeeId],
     );
+    if (updated.rowCount === 0) return fail(404, "Login account not found");
 
-await insertPasswordAuditLog({
-  pr_id,
-  lg_id: loginResult.rows[0].lg_id,
-  action: "PASSWORD_CHANGED",
-  api: req.originalUrl,
-  created_by,
-});
-    return res.status(200).json({
-      success: true,
-      message: "Password changed successfully",
-    });
+    try {
+      await AuditLog.create({
+        status: "Updated",
+        profile: "Password",
+        change_of_emp: employeeId,
+        change_by_emp: changedBy,
+      });
+    } catch (auditError) {
+      console.error("Password audit log error:", auditError);
+    }
+
+    return res.status(200).json({ success: true, message: "Password changed successfully" });
   } catch (error) {
     console.error("changeMyPassword error:", error);
-
-    return res.status(500).json({
-      success: false,
-      message: "Something went wrong while changing password",
-    });
+    return fail(500, "Something went wrong while changing password");
   }
 };
 
