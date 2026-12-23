@@ -1,6 +1,5 @@
 const { DataTypes } = require("sequelize");
 const { sequelize } = require("./db/SequelizeDB");
-const db = require("./models");
 
 const AUDITED = [
   "Personal", "Organizations", "Login", "UserRoleRelation",
@@ -34,24 +33,23 @@ const MASTERS = {
   UserImage: ["user_image", "ui_id"],
 };
 
-const defineLog = (table) => sequelize.define(`Log_${table}`, {
-  id: { type: DataTypes.BIGINT, primaryKey: true, autoIncrement: true },
-  record_id: DataTypes.STRING,
-  pr_id: DataTypes.INTEGER,      // employee
-  action: DataTypes.STRING,
-  old_data: DataTypes.JSONB,
-  new_data: DataTypes.JSONB,
-  changed_by: DataTypes.INTEGER,
-  changed_at: { type: DataTypes.DATE, defaultValue: DataTypes.NOW },
-  api: DataTypes.TEXT,
-}, { tableName: `Log_${table}`, timestamps: false });
+// Friendly names for the "profile" column; others use the log name
+const LABELS = {
+  Organizations: "Organization",
+  UserRoleRelation: "UserRole",
+  BankAccount: "Bank",
+  UserImage: "ProfileImage",
+};
+const profileOf = (name) => LABELS[name] || name;
 
-const logModels = {}; // logModels.Personal, logModels.BranchMaster...
-for (const name of AUDITED) {
-  if (db[name]) logModels[name] = defineLog(db[name].getTableName());
-}
-for (const [name, [table]] of Object.entries(MASTERS)) {
-  logModels[name] = defineLog(table);
-}
+const AuditLog = sequelize.define("AuditLog", {
+  log_no: { type: DataTypes.BIGINT, primaryKey: true, autoIncrement: true },
+  log_serial_id: DataTypes.STRING(30), // filled by the database trigger
+  status: { type: DataTypes.STRING(20), allowNull: false },
+  profile: { type: DataTypes.STRING(50), allowNull: false },
+  change_of_emp: DataTypes.INTEGER,
+  change_by_emp: DataTypes.INTEGER,
+  changes_at: { type: DataTypes.DATE, allowNull: false, defaultValue: DataTypes.NOW },
+}, { tableName: "audit_logs", timestamps: false });
 
-module.exports = { logModels, MASTERS };
+module.exports = { AuditLog, AUDITED, MASTERS, profileOf };
