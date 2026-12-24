@@ -1,9 +1,10 @@
 const jwt = require("jsonwebtoken");
 const bcrypt = require("bcrypt");
 const { Op, literal, fn, col } = require("sequelize");
-
+const { AuditLog } = require("../auditModels");
 const db = require("../models");
 const { sequelize } = require("../db/SequelizeDB");
+const crypto = require("crypto");
 
 const {
   Personal,
@@ -32,6 +33,7 @@ const loginController = async (req, res) => {
 
     if (!identifier || !password) {
       return res.status(400).json({
+        success: false,
         message: "All fields are required",
       });
     }
@@ -84,12 +86,14 @@ const loginController = async (req, res) => {
 
     if (!user) {
       return res.status(401).json({
+        success: false,
         message: "Invalid email or password",
       });
     }
 
     if (!user.pr_is_active) {
       return res.status(401).json({
+        success: false,
         message: "User account is inactive",
       });
     }
@@ -98,6 +102,7 @@ const loginController = async (req, res) => {
 
     if (!isMatch) {
       return res.status(401).json({
+        success: false,
         message: "Invalid email or password",
       });
     }
@@ -121,18 +126,20 @@ const loginController = async (req, res) => {
             attributes: ["rm_role_id", "rm_role_name"],
           },
         ],
-        order: [[{ model: UsrRoleMaster, as: "role" }, "rm_role_id", "ASC"]],
+        order: [[{ model: UsrRoleMaster, as: "role" }, "rm_role_id", "ASC"],],
       })
     ).map((r) => ({
       role_id: r.role.rm_role_id,
       role_name: r.role.rm_role_name,
     }));
 
+    const sessionId = crypto.randomUUID();
     const token = jwt.sign(
       {
         id: user.pr_id,
         emp_id: org.or_emp_id,
         role: roles.map((r) => r.role_name),
+        session_id: sessionId,
       },
       process.env.JWT_SECRET,
       { expiresIn: "1h" }
@@ -140,10 +147,54 @@ const loginController = async (req, res) => {
 
     const decoded = jwt.decode(token);
 
+    const loginIp =
+      req.headers["x-forwarded-for"]?.split(",")[0]?.trim() ||
+      req.socket?.remoteAddress ||
+      req.ip ||
+      null;
+
+    const userAgent = req.headers["user-agent"] || null;
+
+    await sequelize.query(
+      `
+      INSERT INTO login_activity_logs
+      (
+        employee_id,
+        employee_code,
+        session_id,
+        login_at,
+        login_ip,
+        user_agent,
+        status
+      )
+      VALUES
+      (
+        :employee_id,
+        :employee_code,
+        :session_id,
+        CURRENT_TIMESTAMP,
+        :login_ip,
+        :user_agent,
+        'ACTIVE'
+      )
+      `,
+      {
+        replacements: {
+          employee_id: user.pr_id,
+          employee_code: org.or_emp_id || null,
+          session_id: sessionId,
+          login_ip: loginIp,
+          user_agent: userAgent,
+        },
+      }
+    );
+
     return res.status(200).json({
+      success: true,
       message: "Login successful",
       token,
       expiresAt: decoded.exp * 1000,
+      session_id: sessionId,
       user: {
         id: user.pr_id,
         name: `${user.pr_first_name || ""} ${user.pr_last_name || ""}`.trim(),
@@ -165,11 +216,79 @@ const loginController = async (req, res) => {
     console.error("Login Error:", error);
 
     return res.status(500).json({
+      success: false,
       message: "Internal Server Error",
       error: error.message,
     });
   }
 };
+
+const logoutController = async (req, res) => {
+  try {
+    const employeeId = req.user?.id;
+    const sessionId = req.user?.session_id;
+
+    if (!employeeId || !sessionId) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid login session",
+      });
+    }
+
+    const logoutIp =
+      req.headers["x-forwarded-for"]?.split(",")[0]?.trim() ||
+      req.socket?.remoteAddress ||
+      req.ip ||
+      null;
+
+    // Update the existing login record
+    const [updatedRows] = await sequelize.query(
+      `
+      UPDATE login_activity_logs
+      SET
+        logout_at = CURRENT_TIMESTAMP,
+        logout_ip = :logout_ip,
+        status = 'LOGGED_OUT',
+        updated_at = CURRENT_TIMESTAMP
+      WHERE
+        employee_id = :employee_id
+        AND session_id = :session_id
+        AND status = 'ACTIVE'
+      RETURNING login_log_id, login_at, logout_at, status
+      `,
+      {
+        replacements: {
+          employee_id: employeeId,
+          session_id: sessionId,
+          logout_ip: logoutIp,
+        },
+      }
+    );
+
+    if (!updatedRows || updatedRows.length === 0) {
+      return res.status(404).json({
+        success: false,
+        message: "Active login session not found or already logged out",
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Logout successful",
+      activity: updatedRows[0],
+    });
+
+  } catch (error) {
+    console.error("Logout Error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Internal Server Error",
+      error: error.message,
+    });
+  }
+};
+
 
 /* ============================================================
    CHANGE MY PASSWORD
@@ -1048,122 +1167,95 @@ const getAllActiveRoles = async (req, res) => {
    - Automatically fixes PostgreSQL auto-increment sequence.
 ============================================================ */
 
+
 const assignEmployeeRoles = async (req, res) => {
   const transaction = await db.sequelize.transaction();
 
+  const fail = async (status, message) => {
+    await transaction.rollback();
+    return res.status(status).json({ success: false, message });
+  };
+
   try {
     const employeeId = Number(req.params.pr_id);
+    const updatedBy = Number(req.user?.id);
     const { role_ids } = req.body;
 
-    // VALIDATE EMPLOYEE ID
+    if (!Number.isInteger(updatedBy) || updatedBy <= 0) {
+      return await fail(401, "Invalid authentication token");
+    }
     if (!Number.isInteger(employeeId) || employeeId <= 0) {
-      await transaction.rollback();
-
-      return res.status(400).json({
-        success: false,
-        message: "Valid employee ID is required",
-      });
+      return await fail(400, "Valid employee ID is required");
+    }
+    if (!Array.isArray(role_ids) || role_ids.some((id) => !Number.isInteger(id) || id <= 0)) {
+      return await fail(400, "role_ids must be an array of valid role IDs");
     }
 
-    // VALIDATE ROLE IDS
-    if (
-      !Array.isArray(role_ids) ||
-      role_ids.some((id) => !Number.isInteger(id) || id <= 0)
-    ) {
-      await transaction.rollback();
-
-      return res.status(400).json({
-        success: false,
-        message: "role_ids must be an array of valid role IDs",
-      });
-    }
-
-    // REMOVE DUPLICATE ROLE IDS
     const uniqueRoleIds = [...new Set(role_ids)];
 
-    // CHECK EMPLOYEE AND ACTIVE ORGANIZATION
+    // Employee must exist with an active organization
     const employee = await Personal.findOne({
-      where: {
-        pr_id: employeeId,
-      },
+      where: { pr_id: employeeId },
       include: [
         {
           model: Organizations,
           as: "organizations",
           required: true,
-          where: {
-            or_is_active: true,
-          },
+          where: { or_is_active: true },
           attributes: ["pr_id", "or_is_active"],
         },
       ],
       transaction,
     });
-
     if (!employee) {
-      await transaction.rollback();
-
-      return res.status(404).json({
-        success: false,
-        message: "Employee not found or organization is inactive",
-      });
+      return await fail(404, "Employee not found or organization is inactive");
     }
 
-    // VALIDATE ROLE IDS
     const roles = uniqueRoleIds.length
       ? await UsrRoleMaster.findAll({
-          where: {
-            rm_role_id: {
-              [Op.in]: uniqueRoleIds,
-            },
-          },
+          where: { rm_role_id: { [Op.in]: uniqueRoleIds } },
           attributes: ["rm_role_id", "rm_role_name"],
           transaction,
         })
       : [];
-
     if (roles.length !== uniqueRoleIds.length) {
-      await transaction.rollback();
+      return await fail(400, "One or more role IDs are invalid");
+    }
 
-      return res.status(400).json({
-        success: false,
-        message: "One or more role IDs are invalid",
+    const existing = await UserRoleRelation.findAll({
+      where: { pr_id: employeeId },
+      transaction,
+      lock: transaction.LOCK.UPDATE,
+    });
+    const existingRoleIds = [...new Set(existing.map((r) => Number(r.rl_role_id)))];
+
+    const rolesToAdd = uniqueRoleIds.filter((id) => !existingRoleIds.includes(id));
+    const rolesToRemove = existingRoleIds.filter((id) => !uniqueRoleIds.includes(id));
+    const changed = rolesToAdd.length > 0 || rolesToRemove.length > 0;
+
+    // hooks: false stops separate logs for each row
+    if (rolesToRemove.length) {
+      await UserRoleRelation.destroy({
+        where: { pr_id: employeeId, rl_role_id: { [Op.in]: rolesToRemove } },
+        transaction,
+        hooks: false,
       });
     }
 
-    // DELETE OLD ROLE ASSIGNMENTS
-    await UserRoleRelation.destroy({
-      where: {
-        pr_id: employeeId,
-      },
-      transaction,
-    });
-
-    // INSERT NEW ROLE ASSIGNMENTS
-    if (uniqueRoleIds.length > 0) {
-      const now = new Date();
-      const updatedBy = req.user?.id || null;
-
-      // FIX POSTGRESQL AUTO-INCREMENT SEQUENCE
+    if (rolesToAdd.length) {
+      // keep the rl_id sequence ahead of existing rows
       await db.sequelize.query(
-        `
-        SELECT setval(
-          pg_get_serial_sequence('"user_role_relation"', 'rl_id'),
-          COALESCE(
-            (SELECT MAX(rl_id) FROM "user_role_relation"),
-            0
-          ) + 1,
-          false
-        );
-        `,
-        {
-          transaction,
-        }
+        `SELECT setval(
+           pg_get_serial_sequence('"user_role_relation"', 'rl_id'),
+           COALESCE((SELECT MAX(rl_id) FROM "user_role_relation"), 0) + 1,
+           false
+         )`,
+        { transaction }
       );
 
-      // INSERT NEW ROLES
+      const now = new Date();
       await UserRoleRelation.bulkCreate(
-        uniqueRoleIds.map((roleId) => ({
+        rolesToAdd.map((roleId) => ({
           pr_id: employeeId,
           rl_role_id: roleId,
           rl_created_by: updatedBy,
@@ -1171,32 +1263,37 @@ const assignEmployeeRoles = async (req, res) => {
           rl_created_at: now,
           rl_updated_at: now,
         })),
-        {
-          transaction,
-        }
+        { transaction, hooks: false }
       );
     }
 
-    // COMMIT TRANSACTION
+    // ONE audit log per role change (log_serial_id and changes_at are automatic)
+    if (changed) {
+      await AuditLog.create(
+        {
+          status: "Updated",
+          profile: "UserRole",
+          change_of_emp: employeeId,
+          change_by_emp: updatedBy,
+        },
+        { transaction }
+      );
+    }
+
     await transaction.commit();
 
     return res.status(200).json({
       success: true,
-      message: "Employee roles updated successfully",
+      message: changed
+        ? "Employee roles updated successfully"
+        : "Employee roles are already up to date",
       employee_id: employeeId,
       total_roles: roles.length,
-      roles: roles.map((role) => ({
-        role_id: role.rm_role_id,
-        role_name: role.rm_role_name,
-      })),
+      roles: roles.map((r) => ({ role_id: r.rm_role_id, role_name: r.rm_role_name })),
     });
   } catch (error) {
-    if (!transaction.finished) {
-      await transaction.rollback();
-    }
-
+    if (!transaction.finished) await transaction.rollback();
     console.error("Assign Employee Roles:", error);
-
     return res.status(500).json({
       success: false,
       message: "Failed to assign employee roles",
@@ -1204,6 +1301,7 @@ const assignEmployeeRoles = async (req, res) => {
     });
   }
 };
+
 
 /* ============================================================
    RESET PASSWORD
@@ -1215,9 +1313,252 @@ const resetPassword = async (req, res) => {};
    EXPORTS
 ============================================================ */
 
+
+const getLoginActivityLogs = async (req, res) => {
+  try {
+    const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+
+    const limit = Math.min(
+      Math.max(parseInt(req.query.limit, 10) || 10, 1),
+      100
+    );
+
+    const offset = (page - 1) * limit;
+
+    const {
+      search = "",
+      employee_id,
+      status,
+      from_date,
+      to_date,
+    } = req.query;
+
+    const conditions = [];
+    const replacements = {
+      limit,
+      offset,
+    };
+
+    // Search employee name, email, employee code
+    if (String(search).trim()) {
+      conditions.push(`
+        (
+          CONCAT_WS(
+            ' ',
+            p.pr_first_name,
+            p.pr_last_name
+          ) ILIKE :search
+          OR p.pr_email ILIKE :search
+          OR o.or_official_email ILIKE :search
+          OR COALESCE(o.or_emp_id, l.employee_code) ILIKE :search
+        )
+      `);
+
+      replacements.search = `%${String(search).trim()}%`;
+    }
+
+    // Employee ID filter
+    if (employee_id !== undefined && employee_id !== "") {
+      const empId = Number(employee_id);
+
+      if (!Number.isInteger(empId) || empId <= 0) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid employee_id",
+        });
+      }
+
+      conditions.push("l.employee_id = :employee_id");
+      replacements.employee_id = empId;
+    }
+
+    // Status filter
+    if (status) {
+      const validStatuses = ["ACTIVE", "LOGGED_OUT"];
+      const normalizedStatus = String(status).toUpperCase();
+
+      if (!validStatuses.includes(normalizedStatus)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid status. Use ACTIVE or LOGGED_OUT",
+        });
+      }
+
+      conditions.push("l.status = :status");
+      replacements.status = normalizedStatus;
+    }
+
+    // Date validation
+    const isValidDate = (value) =>
+      /^\d{4}-\d{2}-\d{2}$/.test(String(value)) &&
+      !Number.isNaN(Date.parse(`${value}T00:00:00.000Z`)) &&
+      new Date(`${value}T00:00:00.000Z`).toISOString().slice(0, 10) === value;
+
+    if (from_date) {
+      if (!isValidDate(from_date)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid from_date. Use YYYY-MM-DD",
+        });
+      }
+
+      conditions.push("l.login_at >= CAST(:from_date AS DATE)");
+      replacements.from_date = from_date;
+    }
+
+    if (to_date) {
+      if (!isValidDate(to_date)) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid to_date. Use YYYY-MM-DD",
+        });
+      }
+
+      conditions.push(
+        "l.login_at < CAST(:to_date AS DATE) + INTERVAL '1 day'"
+      );
+
+      replacements.to_date = to_date;
+    }
+
+    if (from_date && to_date && from_date > to_date) {
+      return res.status(400).json({
+        success: false,
+        message: "from_date cannot be greater than to_date",
+      });
+    }
+
+    const whereClause = conditions.length
+      ? `WHERE ${conditions.join(" AND ")}`
+      : "";
+
+    // Common employee joins
+    const joins = `
+      LEFT JOIN personal p
+        ON p.pr_id = l.employee_id
+
+      LEFT JOIN LATERAL (
+        SELECT
+          org.or_emp_id,
+          org.or_official_email
+        FROM organizations org
+        WHERE org.pr_id = l.employee_id
+        ORDER BY org.or_id DESC
+        LIMIT 1
+      ) o ON TRUE
+    `;
+
+    // TOTAL RECORD COUNT
+    const countQuery = `
+      SELECT COUNT(*)::INTEGER AS total
+      FROM login_activity_logs l
+      ${joins}
+      ${whereClause}
+    `;
+
+    const countResult = await sequelize.query(countQuery, {
+      replacements,
+      type: require("sequelize").QueryTypes.SELECT,
+    });
+
+    const totalRecords = Number(countResult[0]?.total || 0);
+
+    // PAGINATED DATA
+    const dataQuery = `
+      SELECT
+        l.login_log_id,
+        l.employee_id,
+
+        COALESCE(o.or_emp_id, l.employee_code) AS employee_code,
+
+        CONCAT_WS(
+          ' ',
+          p.pr_first_name,
+          p.pr_last_name
+        ) AS employee_name,
+
+        p.pr_email AS employee_email,
+        o.or_official_email AS official_email,
+
+        l.session_id,
+
+        l.login_at,
+        l.logout_at,
+
+        l.login_ip,
+        l.logout_ip,
+
+        l.user_agent,
+        l.status,
+
+        l.created_at,
+        l.updated_at
+
+      FROM login_activity_logs l
+
+      ${joins}
+
+      ${whereClause}
+
+      ORDER BY l.login_at DESC, l.login_log_id DESC
+
+      LIMIT :limit
+      OFFSET :offset
+    `;
+
+    const logs = await sequelize.query(dataQuery, {
+      replacements,
+      type: require("sequelize").QueryTypes.SELECT,
+    });
+
+    const totalPages = Math.ceil(totalRecords / limit);
+
+    return res.status(200).json({
+      success: true,
+      message: "Login activity logs fetched successfully",
+
+      summary: {
+        total_records: totalRecords,
+        active_sessions: null,
+        logged_out_sessions: null,
+      },
+
+      pagination: {
+        current_page: page,
+        limit,
+        total_records: totalRecords,
+        total_pages: totalPages,
+        has_next_page: page < totalPages,
+        has_previous_page: page > 1,
+      },
+
+      filters: {
+        search: search || null,
+        employee_id: employee_id || null,
+        status: status || null,
+        from_date: from_date || null,
+        to_date: to_date || null,
+      },
+
+      logs,
+    });
+
+  } catch (error) {
+    console.error("Get Login Activity Logs Error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to fetch login activity logs",
+      error: error.message,
+    });
+  }
+};
+
+
 module.exports = {
   updateUserActiveOrInActiveStatus,
   loginController,
+  logoutController,
   changeMyPassword,
   getAllEmployees,
   getAllEmployeesPaginated,
@@ -1226,4 +1567,5 @@ module.exports = {
   getEmployeesWithRoles,
   getAllActiveRoles,
   assignEmployeeRoles,
+  getLoginActivityLogs,
 };

@@ -5,6 +5,7 @@ const { db } = require("../db/SequelizeDB");
 const {
   add,
   loginController,
+  logoutController,
   getAllEmployees,
   getAllEmployeesPaginated,
   getCountOfEmployees,
@@ -12,6 +13,7 @@ const {
   getEmployeesWithRoles,
   getAllActiveRoles,
   assignEmployeeRoles,
+  getLoginActivityLogs,
 } = require("../controllers/user.controllers");
 const authMiddleware = require('../middlewares/authMiddleware');
 require("dotenv").config();
@@ -23,6 +25,9 @@ const router = express.Router();
 
 router.post("/login", loginController);
 
+router.post("/logout", authMiddleware, logoutController);
+
+router.get("/login-activity",authMiddleware,getLoginActivityLogs);
 
 router.get("/employees", authMiddleware, getAllEmployeesPaginated);
 
@@ -38,12 +43,20 @@ router.get("/roles/employees", getEmployeesWithRoles);
 
 router.get("/roles", getAllActiveRoles);
 
-router.put("/roles/employee/:pr_id", assignEmployeeRoles);
+router.put(
+  "/roles/employee/:pr_id",
+  authMiddleware,
+  assignEmployeeRoles
+);
 
 router.post("/forgot-password", sendPasswordResetOtp);
 router.post("/reset-password", resetPassword);
 
-router.post("/change-password", changeMyPassword);
+router.post(
+  "/change-password",
+  authMiddleware,
+  changeMyPassword
+);
 
 
 module.exports = router;

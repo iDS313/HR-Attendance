@@ -17,7 +17,30 @@ const isAdmin = (req, res, next) => {
   next();
 };
 
+const isAuditAdmin = (req, res, next) => {
+  const roles = Array.isArray(req.user?.role)
+    ? req.user.role
+    : [req.user?.role];
+  const allowedRoles = new Set([
+    "HR-ADMIN",
+    "ADMIN",
+    "ADMIN-MANAGEMENT",
+    "SUPER-ADMIN",
+  ]);
+
+  if (
+    !roles.some((role) =>
+      allowedRoles.has(String(role ?? "").trim().toUpperCase()),
+    )
+  ) {
+    return res.status(403).json({ message: "Access denied. Admin only." });
+  }
+
+  next();
+};
+
 module.exports = {
   authorizeRole,
   isAdmin,
+  isAuditAdmin,
 };

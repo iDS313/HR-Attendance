@@ -9,7 +9,13 @@ const STATUS_NAME = {
   WEEKLY_OFF: "weekly off",
   ABSENT: "absent",
   LEAVE: "leave",
+  IRREGULAR_PUNCH: "irregular punch",
+  UNPAID_LEAVE: "unpaid leave",
 };
+
+// First punch this many minutes BEFORE shift start, or last punch this many
+// minutes AFTER shift end, makes the day's status "Irregular Punch".
+const IRREGULAR_PUNCH_MINUTES = 100;
 
 function createError(message, statusCode = 400) {
   const error = new Error(message);
@@ -253,16 +259,23 @@ async function getHoliday(attendanceDate, transaction) {
   });
 }
 
+// Approved leave of the day, with its leave type code (LWP = unpaid leave).
 async function getLeave(prId, attendanceDate, transaction) {
-  return db.LeaveRequests.findOne({
-    where: {
-      lr_pr_id: prId,
-      lr_status_id: 2,
-      lr_from_date: { [db.Sequelize.Op.lte]: attendanceDate },
-      lr_to_date: { [db.Sequelize.Op.gte]: attendanceDate },
-    },
-    transaction,
-  });
+  const [rows] = await db.sequelize.query(
+    `SELECT lr.lr_leave_request_id, lt.lt_leave_type_code
+     FROM public.leave_requests lr
+     LEFT JOIN public.leave_types lt
+       ON lt.lt_leave_type_id = lr.lr_leave_type_id
+     WHERE lr.lr_pr_id = :prId
+       AND lr.lr_status_id = 2
+       AND CAST(:day AS date) BETWEEN lr.lr_from_date AND lr.lr_to_date
+     ORDER BY (UPPER(TRIM(lt.lt_leave_type_code)) = 'LWP') ASC,
+              lr.lr_leave_request_id DESC
+     LIMIT 1`,
+    { replacements: { prId: Number(prId), day: attendanceDate }, transaction }
+  );
+
+  return rows && rows.length ? rows[0] : null;
 }
 
 async function getStatusIds(transaction) {
@@ -286,13 +299,16 @@ async function getStatusIds(transaction) {
     weekly_off: map[STATUS_NAME.WEEKLY_OFF],
     absent: map[STATUS_NAME.ABSENT],
     leave: map[STATUS_NAME.LEAVE],
+    irregular_punch: map[STATUS_NAME.IRREGULAR_PUNCH],
+    unpaid_leave: map[STATUS_NAME.UNPAID_LEAVE],
   };
 }
 
 /**
  * Punch in / punch out / worked time of a regularized day, calculated the same
  * way as the attendance cron: the day's active punches plus the HR times,
- * double scans dropped, paired IN-OUT, unpaid shift breaks deducted.
+ * double scans dropped, first punch = IN, last punch = OUT, unpaid shift
+ * breaks deducted.
  * Keep in sync with the attendance engine.
  */
 const PUNCH_DEBOUNCE_SECONDS = 60;
@@ -324,13 +340,6 @@ async function calculateSessions({
         AND COALESCE(is_active, TRUE) = TRUE
         AND (punch_time AT TIME ZONE 'Asia/Kolkata')::date = CAST(:day AS date)
     ),
-    /* even number of punches = the day was complete, so HR is correcting a time.
-       odd = a punch is missing, so HR is adding one and nothing is replaced */
-    day_state AS (
-      SELECT COUNT(*) % 2 = 0 AS complete
-      FROM (SELECT t, LAG(t) OVER (ORDER BY t) AS prev FROM existing) x
-      WHERE prev IS NULL OR t - prev >= :debounce * INTERVAL '1 second'
-    ),
     raw AS (
       SELECT t FROM existing
       UNION SELECT CAST(:hrIn AS timestamp)
@@ -339,11 +348,6 @@ async function calculateSessions({
     kept AS (
       SELECT t FROM raw
       WHERE t IS NOT NULL
-        AND NOT (
-          (SELECT complete FROM day_state)
-          AND (t IS NOT DISTINCT FROM CAST(:replacedIn AS timestamp)
-            OR t IS NOT DISTINCT FROM CAST(:replacedOut AS timestamp))
-        )
         AND (CAST(:hrIn AS timestamp) IS NULL OR t >= CAST(:hrIn AS timestamp))
         AND (CAST(:hrOut AS timestamp) IS NULL OR t <= CAST(:hrOut AS timestamp))
     ),
@@ -351,13 +355,20 @@ async function calculateSessions({
       SELECT t FROM (SELECT t, LAG(t) OVER (ORDER BY t) AS prev FROM kept) x
       WHERE prev IS NULL OR t - prev >= :debounce * INTERVAL '1 second'
     ),
-    numbered AS (
-      SELECT t, ROW_NUMBER() OVER (ORDER BY t) AS rn FROM debounced
-    ),
+    /* first punch = IN, last punch = OUT (one punch only: no OUT).
+       The old IN/OUT pairing is disabled:
+           numbered AS (
+             SELECT t, ROW_NUMBER() OVER (ORDER BY t) AS rn FROM debounced
+           ),
+           sessions AS (
+             SELECT i.t AS s_in, o.t AS s_out
+             FROM numbered i LEFT JOIN numbered o ON o.rn = i.rn + 1
+             WHERE i.rn % 2 = 1
+           ),
+    */
     sessions AS (
-      SELECT i.t AS s_in, o.t AS s_out
-      FROM numbered i LEFT JOIN numbered o ON o.rn = i.rn + 1
-      WHERE i.rn % 2 = 1
+      SELECT MIN(t) AS s_in, CASE WHEN COUNT(*) > 1 THEN MAX(t) END AS s_out
+      FROM debounced
     ),
     shift AS (
       SELECT sm.sm_shift_id AS id
@@ -408,7 +419,33 @@ async function calculateSessions({
   };
 }
 
+// Shift start / end (minutes from midnight) of the employee on that day:
+// roster -> active shift_master, else the office rule (dayRule).
+async function getShiftWindow(prId, attendanceDate, dayRule, transaction) {
+  const [rows] = await db.sequelize.query(
+    `SELECT sm.sm_start_time AS start_time, sm.sm_end_time AS end_time
+     FROM public.employee_shift_roster r
+     JOIN public.shift_master sm
+       ON sm.sm_shift_id = r.esr_shift_id AND sm.sm_isactive = TRUE
+     WHERE r.esr_pr_id = :prId
+       AND r.esr_isactive = TRUE
+       AND r.esr_effective_from <= CAST(:day AS date)
+       AND (r.esr_effective_to IS NULL OR r.esr_effective_to >= CAST(:day AS date))
+     ORDER BY r.esr_effective_from DESC, r.esr_roster_id DESC
+     LIMIT 1`,
+    { replacements: { prId: Number(prId), day: attendanceDate }, transaction }
+  );
+
+  const row = rows && rows.length ? rows[0] : null;
+
+  return {
+    startMinutes: timeStringToMinutes(row && row.start_time ? row.start_time : dayRule.start_time),
+    endMinutes: timeStringToMinutes(row && row.end_time ? row.end_time : dayRule.end_time),
+  };
+}
+
 function computeAttendance({
+  shiftWindow = null,
   workedSeconds = null,
   attendanceDate,
   punchIn,
@@ -470,11 +507,29 @@ function computeAttendance({
   } else if (!dayRule.is_working_day) {
     statusId = statusIds.weekly_off;
   } else if (leave) {
-    statusId = statusIds.leave;
+    // leave type code LWP = Unpaid Leave, any other leave = Leave
+    const isLwp =
+      String(leave.lt_leave_type_code || "").trim().toUpperCase() === "LWP";
+
+    statusId = isLwp
+      ? statusIds.unpaid_leave || statusIds.leave
+      : statusIds.leave;
   } else if (onDuty) {
     statusId = statusIds.present;
   } else if (!punchIn) {
     statusId = statusIds.absent;
+  } else if (
+    // irregular punch: first punch > 100 min before shift start, or last punch
+    // > 100 min after shift end (also with only a punch in)
+    statusIds.irregular_punch &&
+    shiftWindow &&
+    (getMinutesFromTimestamp(punchIn) <
+      shiftWindow.startMinutes - IRREGULAR_PUNCH_MINUTES ||
+      (punchOut &&
+        getMinutesFromTimestamp(punchOut) >
+          shiftWindow.endMinutes + IRREGULAR_PUNCH_MINUTES))
+  ) {
+    statusId = statusIds.irregular_punch;
   } else if (
     getMinutesFromTimestamp(punchIn) >=
     startMinutes + Number(dayRule.half_day_after_minutes || 0)
@@ -627,7 +682,7 @@ async function recalculateAttendanceForRegularization({
     }
   }
 
-  // same IN/OUT pairing as the cron (ON_DUTY keeps the full span)
+  // same first-punch / last-punch rule as the cron (ON_DUTY keeps the full span)
   let workedSeconds = null;
 
   if (!onDuty) {
@@ -641,7 +696,10 @@ async function recalculateAttendanceForRegularization({
     workedSeconds = sessions.workedSeconds;
   }
 
+  const shiftWindow = await getShiftWindow(prId, attendanceDate, dayRule, transaction);
+
   const values = computeAttendance({
+    shiftWindow,
     attendanceDate,
     punchIn: finalPunchIn,
     punchOut: finalPunchOut,
@@ -749,7 +807,10 @@ async function applyPunchOnRaise({ transaction, prId, empId, attendanceDate, ite
     }
   }
 
+  const shiftWindow = await getShiftWindow(prId, attendanceDate, dayRule, transaction);
+
   const values = computeAttendance({
+    shiftWindow,
     attendanceDate,
     punchIn: finalPunchIn,
     punchOut: finalPunchOut,
@@ -913,7 +974,6 @@ async function deactivateRegularizationLogs({
     }
   );
 }
-
 
 module.exports = {
   recalculateAttendanceForRegularization,

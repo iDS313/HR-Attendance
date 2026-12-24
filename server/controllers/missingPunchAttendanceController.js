@@ -12,15 +12,27 @@ const isPositiveInt = (v) => /^[1-9]\d*$/.test(v);
 
 const personName = ['pr_id', 'pr_first_name', 'pr_last_name'];
 
-// Frontend value -> value stored in the database.
-// ASSUMED: the column is missing_punch_attendance_type and stores PUNCH_IN / PUNCH_OUT.
-// Change these values if your column stores something else.
-const MISSING_TYPE_VALUES = {
-    punch_in: 'PUNCH_IN',
-    punch_out: 'PUNCH_OUT'
+// The missing side is derived from the linked daily attendance row.
+const MISSING_TYPE_FILTERS = {
+    punch_in: {
+        punch_in: { [Op.is]: null },
+        punch_out: { [Op.not]: null }
+    },
+    punch_out: {
+        punch_in: { [Op.not]: null },
+        punch_out: { [Op.is]: null }
+    }
 };
 
-const include = () => [
+const dailyAttendanceInclude = (type) => ({
+    model: db.DailyAttendance,
+    as: 'dailyAttendance',
+    attributes: ['punch_in', 'punch_out'],
+    required: Boolean(type),
+    ...(type && { where: MISSING_TYPE_FILTERS[type] })
+});
+
+const include = (type) => [
     {
         model: db.ActionStatus,
         as: 'actionStatus',
@@ -62,11 +74,12 @@ const include = () => [
             { model: db.Personal, as: 'manager', attributes: personName, required: false },
             { model: db.Personal, as: 'hr', attributes: personName, required: false }
         ]
-    }
+    },
+    dailyAttendanceInclude(type)
 ];
 
 // Search by employee ID, first name, last name, or full name.
-// Resolves matching pr_ids first, so the main query and count stay free of joins.
+// Resolves matching pr_ids first, so employee search adds no report-query joins.
 const buildSearchCondition = async (search) => {
     const term = `%${search}%`;
 
@@ -127,7 +140,7 @@ const getMissingPunchAttendance = async (req, res) => {
             return res.status(400).json({ success: false, message: 'fromDate cannot be after toDate' });
         }
 
-        if (type && !MISSING_TYPE_VALUES[type]) {
+        if (type && !MISSING_TYPE_FILTERS[type]) {
             return res.status(400).json({ success: false, message: "type must be 'punch_in' or 'punch_out'" });
         }
 
@@ -140,9 +153,6 @@ const getMissingPunchAttendance = async (req, res) => {
 
         if (prId) where.missing_punch_attendance_pr_id = Number(prId);
         if (actionStatusId) where.missing_punch_attendance_action_status = Number(actionStatusId);
-
-        // ASSUMED column name, see MISSING_TYPE_VALUES above
-        if (type) where.missing_punch_attendance_type = MISSING_TYPE_VALUES[type];
 
         if (fromDate || toDate) {
             where.missing_punch_attendance_attendance_date = {
@@ -160,12 +170,15 @@ const getMissingPunchAttendance = async (req, res) => {
         const pageSize = limit ? Math.min(Number(limit), MAX_LIMIT) : null;
         const currentPage = pageSize && page ? Number(page) : 1;
 
-        // Count runs without joins, so it is fast and not inflated by hasMany items
+        // The type filter uses the one-to-one daily-attendance relation.
         const [count, rows] = await Promise.all([
-            db.MissingPunchAttendance.count({ where }),
+            db.MissingPunchAttendance.count({
+                where,
+                ...(type && { include: [dailyAttendanceInclude(type)] })
+            }),
             db.MissingPunchAttendance.findAll({
                 where,
-                include: include(),
+                include: include(type),
                 order: [
                     ['missing_punch_attendance_attendance_date', 'DESC'],
                     ['missing_punch_attendance_record_id', 'DESC']
@@ -179,7 +192,19 @@ const getMissingPunchAttendance = async (req, res) => {
 
         return res.status(200).json({
             success: true,
-            data: rows,
+            data: rows.map((row) => {
+                const data = row.toJSON();
+                const attendance = data.dailyAttendance;
+                if (attendance?.punch_in == null && attendance?.punch_out != null) {
+                    data.missing_punch_attendance_type = 'PUNCH_IN';
+                } else if (attendance?.punch_in != null && attendance?.punch_out == null) {
+                    data.missing_punch_attendance_type = 'PUNCH_OUT';
+                } else {
+                    data.missing_punch_attendance_type = null;
+                }
+                delete data.dailyAttendance;
+                return data;
+            }),
             pagination: {
                 page: currentPage,
                 limit: pageSize,

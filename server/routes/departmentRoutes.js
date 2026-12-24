@@ -1,5 +1,7 @@
 const express = require('express');
 const router = express.Router();
+const auth = require('../middlewares/authMiddleware');
+
 const {
   createDepartment,
   getDepartmentById,
@@ -9,11 +11,11 @@ const {
   deleteDepartment,
 } = require('../controllers/departmentController');
 
-router.post('/', createDepartment);
-router.get('/paginated', getPaginatedDepartments); // must precede '/:id'
+router.post('/', auth, createDepartment);
+router.get('/paginated', getPaginatedDepartments);
 router.get('/:id', getDepartmentById);
 router.get('/', getAllDepartments);
-router.put('/:id', updateDepartment);
-router.delete('/:id', deleteDepartment);
+router.put('/:id', auth, updateDepartment);
+router.delete('/:id', auth, deleteDepartment);
 
 module.exports = router;

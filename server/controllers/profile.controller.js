@@ -2,7 +2,7 @@ const fs = require("fs");
 const path = require("path");
 const bcrypt = require("bcrypt");
 const { Op, literal, Transaction } = require("sequelize");
-
+const { audited } = require("../audit");
 const db = require("../models");
 const { sequelize } = require("../db/SequelizeDB");
 
@@ -1112,177 +1112,181 @@ exports.getEducationInfo = async (req, res) => {
 /* ============================================================
    EDUCATION — UPDATE / UPSERT
 ============================================================ */
+
+
 exports.updateEducationInfo = async (req, res) => {
+  let transaction;
+
+  // Error with an HTTP status, so bad input doesn't return 500
+  const fail = (message, status = 400) =>
+    Object.assign(new Error(message), { status });
+
+  const isEmpty = (value) =>
+    value === undefined || value === null || String(value).trim() === "";
+
+  const clean = (value) => (isEmpty(value) ? null : String(value).trim());
+
   try {
-    const { employee_id } = req.params;
-    const employeeId = parseInt(employee_id, 10);
+    const employeeId = Number(req.params.employee_id);
     const updatedBy = req.user?.id;
 
-    if (!employee_id || isNaN(employeeId)) {
-      return res.status(400).json({ success: false, message: "Valid Employee ID is required" });
-    }
-    if (!updatedBy) {
-      return res.status(401).json({ success: false, message: "User ID not found in JWT token" });
+    // 1. Validation
+    if (!Number.isInteger(employeeId) || employeeId <= 0) {
+      throw fail("Valid Employee ID is required");
     }
 
-    const employeeCheck = await Personal.findOne({
+    if (!updatedBy) {
+      throw fail("User ID not found in JWT token", 401);
+    }
+
+    // 2. Check employee
+    const employee = await Personal.findOne({
       where: { pr_id: employeeId },
       attributes: ["pr_id"],
     });
-    if (!employeeCheck) {
-      return res.status(404).json({
-        success: false,
-        message: `Employee with ID ${employeeId} not found`,
-      });
+
+    if (!employee) {
+      throw fail("Employee not found", 404);
     }
 
-    let educationEntries;
-    if (typeof req.body.education === "string") {
+    // 3. Read request data
+    let entries = Array.isArray(req.body) ? req.body : req.body?.education;
+
+    if (typeof entries === "string") {
       try {
-        educationEntries = JSON.parse(req.body.education);
+        entries = JSON.parse(entries);
       } catch {
-        return res.status(400).json({ success: false, message: "Invalid education JSON format" });
+        throw fail("Invalid education JSON format");
       }
-    } else if (Array.isArray(req.body.education)) {
-      educationEntries = req.body.education;
-    } else if (Array.isArray(req.body)) {
-      educationEntries = req.body;
-    } else {
-      return res.status(400).json({ success: false, message: "Education data is required" });
     }
 
-    if (!Array.isArray(educationEntries) || educationEntries.length === 0) {
-      return res.status(400).json({
-        success: false,
-        message: "Education data must contain at least one record",
-      });
+    if (!Array.isArray(entries) || entries.length === 0) {
+      throw fail("At least one education record is required");
     }
 
-    const processedEducation = [];
+    // 4. Start transaction
+    transaction = await Education.sequelize.transaction();
 
-    for (let i = 0; i < educationEntries.length; i++) {
-      const edu = educationEntries[i];
+    const processed = [];
 
-      if (!edu || typeof edu !== "object") {
-        return res.status(400).json({
-          success: false,
-          message: `Invalid education data at row ${i + 1}`,
-        });
+    // 5. id sent -> update, no id -> create
+    for (let i = 0; i < entries.length; i++) {
+      const edu = entries[i];
+      const row = i + 1;
+
+      if (!edu || typeof edu !== "object" || Array.isArray(edu)) {
+        throw fail(`Invalid education data at row ${row}`);
       }
 
-      const {
-        Ed_Id, id, degree_id, field_of_study,
-        institution_name, university, percentage_or_grade, passing_year,
-      } = edu;
+      const degreeId = Number(edu.degree_id);
 
-      if (!degree_id) {
-        return res.status(400).json({
-          success: false,
-          message: `Degree ID is required for education row ${i + 1}`,
-        });
+      if (!Number.isInteger(degreeId) || degreeId <= 0) {
+        throw fail(`Valid Degree ID is required at row ${row}`);
       }
 
-      let educationId = null;
-      if (Ed_Id || id) {
-        educationId = parseInt(Ed_Id || id, 10);
-        if (isNaN(educationId)) {
-          return res.status(400).json({
-            success: false,
-            message: `Invalid education ID at row ${i + 1}`,
-          });
+      const passingYear = clean(edu.passing_year);
+
+      if (passingYear !== null && !/^\d{4}$/.test(passingYear)) {
+        throw fail(`Invalid passing year at row ${row}`);
+      }
+
+      const data = {
+        ed_degree_id: degreeId,
+        ed_field_of_study: clean(edu.field_of_study),
+        ed_institution_name: clean(edu.institution_name),
+        ed_university: clean(edu.university),
+        ed_percentage_or_grade: clean(edu.percentage_or_grade),
+        ed_passing_year: passingYear,
+      };
+
+      const educationId = edu.Ed_Id ?? edu.ed_id ?? edu.id;
+
+      if (!isEmpty(educationId)) {
+        // UPDATE
+        const parsedId = Number(educationId);
+
+        if (!Number.isInteger(parsedId) || parsedId <= 0) {
+          throw fail(`Invalid Education ID at row ${row}`);
         }
-      }
 
-      if (!educationId) {
         const existing = await Education.findOne({
-          where: {
-            pr_id: employeeId,
-            ed_degree_id: degree_id,
-            [Op.and]: literal(
-              `"education"."ed_passing_year" IS NOT DISTINCT FROM ${
-                passing_year === undefined || passing_year === null || passing_year === ""
-                  ? "NULL"
-                  : Number(passing_year)
-              }`
-            ),
-          },
-          order: [["ed_id", "DESC"]],
-        });
-        if (existing) educationId = existing.ed_id;
-      }
-
-      if (educationId) {
-        const existing = await Education.findOne({
-          where: { ed_id: educationId, pr_id: employeeId },
+          where: { ed_id: parsedId, pr_id: employeeId },
+          transaction,
         });
 
         if (!existing) {
-          return res.status(404).json({
-            success: false,
-            message: `Education record with ID ${educationId} was not found for employee ${employeeId}`,
-          });
+          throw fail(
+            `Education ID ${parsedId} does not belong to employee ${employeeId}`,
+            404
+          );
         }
 
-        await existing.update({
-          ed_degree_id: degree_id,
-          ed_field_of_study: field_of_study || null,
-          ed_institution_name: institution_name || null,
-          ed_university: university || null,
-          ed_percentage_or_grade: percentage_or_grade || null,
-          ed_passing_year: passing_year || null,
-          ed_updated_by: updatedBy,
-          ed_updated_at: new Date(),
-        });
+        await existing.update(
+          { ...data, ed_updated_by: updatedBy, ed_updated_at: new Date() },
+          { transaction }
+        );
 
-        processedEducation.push({ action: "updated", data: existing.toJSON() });
+        processed.push({ action: "updated", data: existing.toJSON() });
       } else {
-        const created = await Education.create({
-          pr_id: employeeId,
-          ed_field_of_study: field_of_study || null,
-          ed_institution_name: institution_name || null,
-          ed_university: university || null,
-          ed_percentage_or_grade: percentage_or_grade || null,
-          ed_passing_year: passing_year || null,
-          ed_degree_id: degree_id,
-          ed_created_by: updatedBy,
-          ed_created_at: new Date(),
-        });
+        // CREATE
+        const created = await Education.create(
+          {
+            pr_id: employeeId,
+            ...data,
+            ed_created_by: updatedBy,
+            ed_created_at: new Date(),
+          },
+          { transaction }
+        );
 
-        processedEducation.push({ action: "created", data: created.toJSON() });
+        processed.push({ action: "created", data: created.toJSON() });
       }
     }
+
+    // 6. Commit
+    await transaction.commit();
 
     return res.status(200).json({
       success: true,
       message: "Education information processed successfully",
       employee_id: employeeId,
       updated_by: updatedBy,
-      education: processedEducation,
+      total_records: processed.length,
+      created_count: processed.filter((p) => p.action === "created").length,
+      updated_count: processed.filter((p) => p.action === "updated").length,
+      education: processed,
     });
   } catch (error) {
-    console.error("Education Upsert Error:", error);
+    if (transaction && !transaction.finished) {
+      await transaction.rollback();
+    }
+
+    console.error("Education UPSERT Error:", error);
 
     if (error.name === "SequelizeForeignKeyConstraintError") {
       return res.status(400).json({
         success: false,
-        message: "Invalid reference value. Please check employee or degree ID.",
-        error: error.message,
+        message: "Invalid employee or degree reference",
       });
     }
+
     if (error.name === "SequelizeUniqueConstraintError") {
       return res.status(409).json({
         success: false,
-        message: "Duplicate education record.",
-        error: error.message,
+        message: "Duplicate education record",
       });
     }
-    return res.status(500).json({
+
+    return res.status(error.status || 500).json({
       success: false,
-      message: "Server error while processing education information",
-      error: error.message,
+      message: error.status
+        ? error.message
+        : "Error processing education information",
     });
   }
 };
+
+
 
 /* ============================================================
    EDUCATION — DELETE
@@ -2932,48 +2936,65 @@ exports.deleteDocument = async (req, res) => {
 /* ============================================================
    PROFILE IMAGE — ADD / UPDATE
 ============================================================ */
+
 exports.addProfileImage = async (req, res) => {
+  const t = await sequelize.transaction();
+
   try {
     const { emp_id } = req.params;
 
     const employeeId = parseInt(emp_id, 10);
     const createdBy = req.user?.id || null;
 
+    // Validate employee ID
     if (!emp_id || isNaN(employeeId)) {
+      await t.rollback();
+
       return res.status(400).json({
         success: false,
         message: "Valid employee ID is required"
       });
     }
 
+    // Validate uploaded image
     if (!req.file) {
+      await t.rollback();
+
       return res.status(400).json({
         success: false,
         message: "Profile image is required"
       });
     }
 
+    // Check employee exists
     const employeeCheck = await Personal.findOne({
       where: { pr_id: employeeId },
-      attributes: ["pr_id"]
+      attributes: ["pr_id"],
+      transaction: t
     });
 
     if (!employeeCheck) {
+      await t.rollback();
+
       return res.status(404).json({
         success: false,
         message: `Employee with ID ${employeeId} not found`
       });
     }
 
+    // Get employee code
     const orgRow = await Organizations.findOne({
       where: { pr_id: employeeId },
       attributes: ["or_emp_id"],
-      order: [["or_id", "DESC"]]
+      order: [["or_id", "DESC"]],
+      transaction: t
     });
 
     const employeeCode = orgRow?.or_emp_id;
 
     if (!employeeCode) {
+      await t.rollback();
+
       return res.status(400).json({
         success: false,
         message: "Employee code not found"
@@ -2982,47 +3003,27 @@ exports.addProfileImage = async (req, res) => {
 
     const imagePath = `/IHRDocument/${employeeCode}/${req.file.filename}`;
 
+    // Check previous image only to determine response message
+    // Do not delete previous image or database record
     const oldImage = await UserImage.findOne({
       where: { pr_id: employeeId },
-      order: [["ui_id", "DESC"]]
+      order: [["ui_id", "DESC"]],
+      transaction: t
     });
 
-    const result = await UserImage.create({
-      pr_id: employeeId,
-      ui_imagepath: imagePath,
-      ui_created_by: createdBy,
-      ui_created_at: new Date()
-    });
+    // Insert new profile image
+    // Sequelize afterCreate hook automatically generates audit log
+    const result = await UserImage.create(
+      {
+        pr_id: employeeId,
+        ui_imagepath: imagePath,
+        ui_created_by: createdBy,
+        ui_created_at: new Date()
+      },
+      { transaction: t }
+    );
 
-    if (oldImage?.ui_imagepath) {
-      const oldRelativePath = oldImage.ui_imagepath.replace(
-        /^\/+/,
-        ""
-      );
-
-      const oldFilePath = path.join(
-        __dirname,
-        "..",
-        oldRelativePath
-      );
-
-      if (fs.existsSync(oldFilePath)) {
-        fs.unlink(oldFilePath, (err) => {
-          if (err) {
-            console.error(
-              "Failed to delete old profile image:",
-              err
-            );
-          }
-        });
-      }
-    }
-
-    if (oldImage?.ui_id) {
-      await UserImage.destroy({
-        where: { ui_id: oldImage.ui_id }
-      });
-    }
+    await t.commit();
 
     return res.status(200).json({
       success: true,
@@ -3036,6 +3037,11 @@ exports.addProfileImage = async (req, res) => {
     });
 
   } catch (error) {
+
+    if (!t.finished) {
+      await t.rollback();
+    }
+
     console.error("Add Profile Image Error:", error);
 
     return res.status(500).json({
@@ -3045,6 +3051,9 @@ exports.addProfileImage = async (req, res) => {
     });
   }
 };
+
+
+
 
 /* ============================================================
    PROFILE IMAGE — GET

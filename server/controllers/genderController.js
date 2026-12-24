@@ -1,4 +1,5 @@
 const { db } = require("../db/SequelizeDB");
+const { audited } = require("../audit");
 const { successResponse, errorResponse, paginatedResponse, handleDbError } = require('../utils/response');
 const { getPaginationParams, buildIsActiveClause } = require('../utils/pagination');
 
@@ -15,7 +16,7 @@ const createGender = async (req, res) => {
       VALUES ($1, $2, CURRENT_TIMESTAMP, TRUE)
       RETURNING *
     `;
-    const result = await db.query(query, [gender_name, created_by || null]);
+    const result = await audited("Gender", null, query, [gender_name, created_by || null]);
     return successResponse(res, 201, 'Gender created successfully', result.rows[0]);
   } catch (error) {
     return handleDbError(res, error, 'Failed to create gender');
@@ -114,7 +115,7 @@ const updateGender = async (req, res) => {
       id,
     ];
 
-    const result = await db.query(query, values);
+    const result = await audited("Gender", id, query, values);
     return successResponse(res, 200, 'Gender updated successfully', result.rows[0]);
   } catch (error) {
     return handleDbError(res, error, 'Failed to update gender');
@@ -140,7 +141,7 @@ const deleteGender = async (req, res) => {
       WHERE gender_id = $2
       RETURNING *
     `;
-    const result = await db.query(query, [updated_by || null, id]);
+    const result = await audited("Gender", id, query, [updated_by || null, id]);
     return successResponse(res, 200, 'Gender deleted successfully', result.rows[0]);
   } catch (error) {
     return handleDbError(res, error, 'Failed to delete gender');

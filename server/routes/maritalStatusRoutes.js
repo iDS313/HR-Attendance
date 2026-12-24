@@ -1,5 +1,6 @@
 const express = require('express');
 const router = express.Router();
+const auth = require('../middlewares/authMiddleware');
 const {
   createMaritalStatus,
   getMaritalStatusById,
@@ -9,11 +10,11 @@ const {
   deleteMaritalStatus,
 } = require('../controllers/maritalStatusController');
 
-router.post('/', createMaritalStatus);
+router.post('/', auth, createMaritalStatus);
 router.get('/paginated', getPaginatedMaritalStatuses);
 router.get('/:id', getMaritalStatusById);
 router.get('/', getAllMaritalStatuses);
-router.put('/:id', updateMaritalStatus);
-router.delete('/:id', deleteMaritalStatus);
+router.put('/:id', auth, updateMaritalStatus);
+router.delete('/:id', auth, deleteMaritalStatus);
 
 module.exports = router;

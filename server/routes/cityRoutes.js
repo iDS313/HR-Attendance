@@ -1,5 +1,6 @@
 const express = require('express');
 const router = express.Router();
+const auth = require('../middlewares/authMiddleware');
 const {
   createCity,
   getCityById,
@@ -9,11 +10,11 @@ const {
   deleteCity,
 } = require('../controllers/cityController');
 
-router.post('/', createCity);
+router.post('/', auth, createCity);
 router.get('/paginated', getPaginatedCities);
 router.get('/:id', getCityById);
 router.get('/', getAllCities);
-router.put('/:id', updateCity);
-router.delete('/:id', deleteCity);
+router.put('/:id', auth, updateCity);
+router.delete('/:id', auth, deleteCity);
 
 module.exports = router;

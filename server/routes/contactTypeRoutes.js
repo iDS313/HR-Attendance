@@ -1,5 +1,6 @@
 const express = require('express');
 const router = express.Router();
+const auth = require('../middlewares/authMiddleware');
 const {
   createContactType,
   getContactTypeById,
@@ -9,11 +10,11 @@ const {
   deleteContactType,
 } = require('../controllers/contactTypeController');
 
-router.post('/', createContactType);
+router.post('/', auth, createContactType);
 router.get('/paginated', getPaginatedContactTypes);
 router.get('/:id', getContactTypeById);
 router.get('/', getAllContactTypes);
-router.put('/:id', updateContactType);
-router.delete('/:id', deleteContactType);
+router.put('/:id', auth, updateContactType);
+router.delete('/:id', auth, deleteContactType);
 
 module.exports = router;
