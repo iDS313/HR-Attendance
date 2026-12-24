@@ -4,6 +4,7 @@ const path = require("path");
 const db = require("../models");
 const payrollCrypto = require("../utils/payrollCrypto");
 const buildPayrollSlipPdf = require("../utils/payrollSlipPdf");
+const { withIstApiResponses } = require("../utils/istApiSerialization");
 
 const sequelize = db.sequelize;
 const Payroll = db.MonthlyPayroll;
@@ -2430,4 +2431,5 @@ exports.employeePayrollSummary = async (req, res) => {
   }
 };
 
+withIstApiResponses(exports);
 

@@ -1,6 +1,7 @@
 const { Op, QueryTypes } = require("sequelize");
 const db = require("../models");
 const payrollCrypto = require("../utils/payrollCrypto");
+const { withIstApiResponses } = require("../utils/istApiSerialization");
 
 const sequelize = db.sequelize;
 const Payroll = db.MonthlyPayroll;
@@ -1826,3 +1827,5 @@ exports.setLock = async (req, res) => {
     return sendError(res, error, "Failed to change payroll lock");
   }
 };
+
+withIstApiResponses(exports);
