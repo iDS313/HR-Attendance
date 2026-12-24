@@ -75,8 +75,13 @@ const parseAdjType = (v, name) => {
 };
 
 const buildPeriod = (year, month) => {
-  const totalDays = new Date(Date.UTC(year, month, 0)).getUTCDate();
-  return { from: `${year}-${pad2(month)}-01`, to: `${year}-${pad2(month)}-${pad2(totalDays)}`, totalDays };
+  const totalDays = new Date(year, month, 0).getDate();
+
+  return {
+    from: `${year}-${pad2(month)}-01`,
+    to: `${year}-${pad2(month)}-${pad2(totalDays)}`,
+    totalDays,
+  };
 };
 
 const sendError = (res, error, fallback) => {
