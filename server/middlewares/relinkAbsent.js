@@ -2,6 +2,7 @@ const { linkAbsentRecords } = require('../services/absentAttendanceService');
 const { linkHalfDayRecords } = require('../services/halfDayAttendanceService');
 const { linkMissingPunchRecords } = require('../services/missingPunchAttendanceService');
 const { linkLateEarlyRecords } = require('../services/lateEarlyAttendanceService');
+const { linkUnpaidLeaveRecords } = require('../services/unpaidLeaveAttendanceService');
 
 // After any successful leave / regularization change, refresh the ids
 module.exports = (req, res, next) => {
