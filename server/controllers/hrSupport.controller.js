@@ -22,6 +22,7 @@ const UsrRoleMaster = db.UsrRoleMaster || null;
 const sendEmail = require("../utils/mailer");
 const uploadHrSupport = require("../middlewares/uploadHrSupport");
 const organizations = require("../models/organizations");
+const { logRequest } = require("../hrSupportAudit");
 
 const { toRelativePath, toAbsolutePath } = uploadHrSupport;
 
@@ -137,33 +138,6 @@ const isHrSupportUser = async (prId, transaction = null) => {
   }
 };
 
-const getHrSupportPrIds = async (transaction = null) => {
-  try {
-    if (!UserRoleRelation || !UsrRoleMaster) return [];
-
-    const roles = await UsrRoleMaster.findAll({
-      where: { rm_role_name: HR_SUPPORT_ROLE_NAMES },
-      attributes: ["rm_role_id"],
-      transaction,
-    });
-
-    if (!roles.length) return [];
-
-    const roleIds = roles.map((r) => r.rm_role_id);
-
-    const relations = await UserRoleRelation.findAll({
-      where: { rl_role_id: roleIds },
-      attributes: ["pr_id"],
-      transaction,
-    });
-
-    return [...new Set(relations.map((r) => r.pr_id).filter(Boolean))];
-  } catch (error) {
-    logError("getHrSupportPrIds failed", error);
-    return [];
-  }
-};
-
 const safeUnlink = async (filePath) => {
   if (!filePath) return;
   try {
@@ -174,6 +148,17 @@ const safeUnlink = async (filePath) => {
       logError("File cleanup error", err);
     }
   }
+};
+
+// rollback and delete the upload only if the transaction was not committed
+const cleanupFailed = async (transaction, req) => {
+  if (transaction.finished) return;
+  try {
+    await transaction.rollback();
+  } catch (rollbackError) {
+    logError("Rollback error", rollbackError);
+  }
+  await safeUnlink(req.file?.path);
 };
 
 const sendSupportEmails = async ({
@@ -279,272 +264,172 @@ const createSupportRequest = async (req, res) => {
   const transaction = await sequelize.transaction();
 
   try {
-    // --------------------------------------------------
     // 1. Get logged-in employee
-    // --------------------------------------------------
     const prId = getLoggedInPrId(req);
 
     if (!prId) {
       await transaction.rollback();
       await safeUnlink(req.file?.path);
-
-      return res.status(401).json({
-        success: false,
-        message: "Employee ID not found",
-      });
+      return res
+        .status(401)
+        .json({ success: false, message: "Employee ID not found" });
     }
 
-    // --------------------------------------------------
     // 2. Get request data
-    // --------------------------------------------------
     const { request_type_id, subject, description } = req.body;
 
     if (!request_type_id) {
       await transaction.rollback();
       await safeUnlink(req.file?.path);
-
-      return res.status(400).json({
-        success: false,
-        message: "Request type is required",
-      });
+      return res
+        .status(400)
+        .json({ success: false, message: "Request type is required" });
     }
 
-    // --------------------------------------------------
     // 3. Validate request type
-    // --------------------------------------------------
     const requestType = await HrSupportRequestType.findOne({
-      where: {
-        rst_id: request_type_id,
-        rst_is_active: true,
-      },
+      where: { rst_id: request_type_id, rst_is_active: true },
       transaction,
     });
 
     if (!requestType) {
       await transaction.rollback();
       await safeUnlink(req.file?.path);
-
-      return res.status(400).json({
-        success: false,
-        message: "Invalid or inactive request type",
-      });
+      return res
+        .status(400)
+        .json({ success: false, message: "Invalid or inactive request type" });
     }
 
-    // --------------------------------------------------
     // 4. Get Pending status
-    // --------------------------------------------------
     const pendingStatus = await HrSupportStatus.findOne({
-      where: {
-        hss_name: "Pending",
-        hss_is_active: true,
-      },
+      where: { hss_name: "Pending", hss_is_active: true },
       transaction,
     });
 
     if (!pendingStatus) {
       await transaction.rollback();
       await safeUnlink(req.file?.path);
-
-      return res.status(500).json({
-        success: false,
-        message: "Pending status is not configured",
-      });
+      return res
+        .status(500)
+        .json({ success: false, message: "Pending status is not configured" });
     }
 
-    // --------------------------------------------------
     // 5. Get employee information
-    // --------------------------------------------------
     const employeeData = await getEmployee(prId, transaction);
 
     if (!employeeData) {
       await transaction.rollback();
       await safeUnlink(req.file?.path);
-
-      return res.status(404).json({
-        success: false,
-        message: "Employee not found",
-      });
+      return res
+        .status(404)
+        .json({ success: false, message: "Employee not found" });
     }
 
-    // --------------------------------------------------
     // 6. Get employee official email
-    // --------------------------------------------------
     const employeeEmail =
       employeeData?.organization?.or_official_email?.trim().toLowerCase() || "";
 
-    // --------------------------------------------------
     // 7. Get HR Support emails
-    // --------------------------------------------------
     const hrEmails = await getHrSupportEmails(transaction);
 
-    log("Support email recipients", {
-      employeeEmail,
-      hrEmails,
-    });
+    log("Support email recipients", { employeeEmail, hrEmails });
 
-    // --------------------------------------------------
     // 8. Generate request number
-    // --------------------------------------------------
     const now = new Date();
-
     const requestNo = await generateRequestNumber(transaction);
 
-    // --------------------------------------------------
     // 9. Create support request
-    // --------------------------------------------------
     const supportRequest = await HrSupportRequest.create(
       {
         hsr_request_no: requestNo,
-
         hsr_pr_id: prId,
-
         hsr_request_type_id: request_type_id,
-
         hsr_subject: subject?.trim() || null,
-
         hsr_description: description?.trim() || null,
-
         hsr_status_id: pendingStatus.hss_id,
-
         hsr_assigned_to: null,
-
         hsr_created_by: prId,
-
         hsr_created_at: now,
-
         hsr_updated_by: prId,
-
         hsr_updated_at: now,
-
         hsr_last_activity_at: now,
-
         hsr_closed_by: null,
-
         hsr_closed_at: null,
-
         hsr_is_deleted: false,
       },
-      {
-        transaction,
-      },
+      { transaction },
     );
 
-    // --------------------------------------------------
     // 10. Create initial message
-    // --------------------------------------------------
     let message = null;
 
     if (description?.trim()) {
       message = await HrSupportMessage.create(
         {
           hsm_request_id: supportRequest.hsr_id,
-
           hsm_sender_pr_id: prId,
-
           hsm_sender_type: "EMPLOYEE",
-
           hsm_message: description.trim(),
-
           hsm_created_at: now,
-
           hsm_updated_at: now,
         },
-        {
-          transaction,
-        },
+        { transaction },
       );
     }
 
-    // --------------------------------------------------
     // 11. Save attachment
-    // --------------------------------------------------
     let attachment = null;
 
     if (req.file) {
       attachment = await HrSupportAttachment.create(
         {
           hsa_request_id: supportRequest.hsr_id,
-
           hsa_message_id: message?.hsm_id || null,
-
           hsa_file_name: req.file.originalname,
-
           hsa_file_path: toRelativePath(req.file.path),
-
           hsa_file_extension: path.extname(req.file.originalname),
-
           hsa_file_size: req.file.size,
-
           hsa_uploaded_by: prId,
-
           hsa_created_at: now,
-
           hsa_is_deleted: false,
         },
-        {
-          transaction,
-        },
+        { transaction },
       );
     }
 
-    // --------------------------------------------------
     // 12. Create activity
-    // --------------------------------------------------
     await HrSupportActivity.create(
       {
         hsa_request_id: supportRequest.hsr_id,
-
         hsa_activity_type: "REQUEST_CREATED",
-
         hsa_description: `Employee created support request ${requestNo}`,
-
         hsa_performed_by: prId,
-
         hsa_created_at: now,
       },
-      {
-        transaction,
-      },
+      { transaction },
     );
 
-    // --------------------------------------------------
     // 13. Prepare email data
-    // --------------------------------------------------
     const emailData = {
       request_no: requestNo,
-
       request_id: supportRequest.hsr_id,
-
       request_type: requestType.rst_name,
-
       subject: subject?.trim() || "(No subject)",
-
       description: description?.trim() || "(No description)",
-
       status: pendingStatus.hss_name,
-
       employee_name: employeeData.employeeName,
-
       employee_id: employeeData.emp_id || "",
-
-      employee_email : employeeEmail || "",
-
+      employee_email: employeeEmail || "",
       hr_name: "HR Support Team",
-
       updated_by: employeeData.employeeName,
-
       message: description?.trim() || "(No description)",
-
       created_at: formatDateDDMMYYYY(now),
-
       updated_at: formatDateDDMMYYYY(now),
-
       date: formatDateDDMMYYYY(now),
     };
 
-    // --------------------------------------------------
-    // 14. Commit transaction ONCE
-    // --------------------------------------------------
+    // 14. Write HR Support log, then commit ONCE
+    await logRequest(supportRequest, "Created", prId, transaction);
     await transaction.commit();
 
     log("createSupportRequest - TRANSACTION COMMITTED", {
@@ -552,79 +437,39 @@ const createSupportRequest = async (req, res) => {
       requestNo,
     });
 
-    // --------------------------------------------------
     // 15. Send email to Employee + HR Support
-    // --------------------------------------------------
     const emailResult = await sendSupportEmails({
       request: supportRequest,
-
       employeeEmail,
-
       hrEmails,
-
       templateForEmployee: "hr_support_request_employee",
-
       templateForHr: "hr_support_request",
-
       subjectForEmployee: `HR Support Request Submitted - ${requestNo}`,
-
       subjectForHr: `New HR Support Request - ${requestNo}`,
-
       emailData,
     });
 
-    // --------------------------------------------------
     // 16. Success response
-    // --------------------------------------------------
     return res.status(201).json({
       success: true,
-
       message: "HR support request created successfully",
-
       data: {
         request_id: supportRequest.hsr_id,
-
         request_no: requestNo,
-
         request_type: requestType.rst_name,
-
         status: pendingStatus.hss_name,
-
         attachment: attachment
-          ? {
-              id: attachment.hsa_id,
-
-              file_name: attachment.hsa_file_name,
-            }
+          ? { id: attachment.hsa_id, file_name: attachment.hsa_file_name }
           : null,
       },
-
       email_status: emailResult,
     });
   } catch (error) {
-    // --------------------------------------------------
-    // Rollback only if transaction is still active
-    // --------------------------------------------------
-    try {
-      if (!transaction.finished) {
-        await transaction.rollback();
-      }
-    } catch (rollbackError) {
-      logError("Rollback error", rollbackError);
-    }
-
-    // --------------------------------------------------
-    // Delete uploaded file if DB operation failed
-    // --------------------------------------------------
-    await safeUnlink(req.file?.path);
-
+    await cleanupFailed(transaction, req);
     logError("createSupportRequest failed", error);
-
     return res.status(500).json({
       success: false,
-
       message: "Failed to create HR support request",
-
       error: error.message,
     });
   }
@@ -900,7 +745,6 @@ const getSupportMessages = async (req, res) => {
           attributes: ["pr_id", "pr_first_name", "pr_last_name", "pr_email"],
           required: false,
         },
-        
         {
           model: Organizations,
           as: "Organization",
@@ -1001,7 +845,6 @@ const getSupportMessages = async (req, res) => {
         hsm_message: plain.hsm_message,
         hsm_created_at: plain.hsm_created_at,
         hsm_updated_at: plain.hsm_updated_at,
-
         sender,
         attachments,
         readRecords: readRecords.map((r) => ({
@@ -1022,7 +865,6 @@ const getSupportMessages = async (req, res) => {
               }
             : null,
         })),
-
         is_read_by_me: isReadByMe,
         read_count: readRecords.length,
       };
@@ -1049,7 +891,6 @@ const getSupportMessages = async (req, res) => {
           hsr_closed_by: request.hsr_closed_by,
           hsr_closed_at: request.hsr_closed_at,
           hsr_is_deleted: request.hsr_is_deleted,
-
           requestType: request.requestType
             ? {
                 rst_id: request.requestType.rst_id,
@@ -1057,7 +898,6 @@ const getSupportMessages = async (req, res) => {
                 rst_is_active: request.requestType.rst_is_active,
               }
             : null,
-
           status: request.status
             ? {
                 hss_id: request.status.hss_id,
@@ -1066,7 +906,6 @@ const getSupportMessages = async (req, res) => {
                 hss_is_active: request.status.hss_is_active,
               }
             : null,
-
           employee: request.employee
             ? {
                 pr_id: request.employee.pr_id,
@@ -1080,13 +919,13 @@ const getSupportMessages = async (req, res) => {
                   : request.employee.full_name || "",
               }
             : null,
-        Organization: request.Organization
-    ? {
-        or_emp_id: request.Organization.or_emp_id,
-        or_official_email: request.Organization.or_official_email,
-      }
-    : null,
-},
+          Organization: request.Organization
+            ? {
+                or_emp_id: request.Organization.or_emp_id,
+                or_official_email: request.Organization.or_official_email,
+              }
+            : null,
+        },
         messages: enriched,
         total_messages: enriched.length,
       },
@@ -1219,21 +1058,16 @@ const replyToSupportRequest = async (req, res) => {
 
     if (status_id) {
       newStatus = await HrSupportStatus.findOne({
-        where: {
-          hss_id: status_id,
-          hss_is_active: true,
-        },
+        where: { hss_id: status_id, hss_is_active: true },
         transaction,
       });
 
       if (!newStatus) {
         await transaction.rollback();
         await safeUnlink(req.file?.path);
-
-        return res.status(400).json({
-          success: false,
-          message: "Invalid or inactive status",
-        });
+        return res
+          .status(400)
+          .json({ success: false, message: "Invalid or inactive status" });
       }
 
       updateData.hsr_status_id = newStatus.hss_id;
@@ -1276,6 +1110,14 @@ const replyToSupportRequest = async (req, res) => {
         hsa_created_at: now,
       },
       { transaction },
+    );
+
+    // HR Support log: HR reply = Responded, employee reply = Updated
+    await logRequest(
+      supportRequest,
+      isHr && !isRequester ? "Responded" : "Updated",
+      prId,
+      transaction,
     );
 
     await transaction.commit();
@@ -1352,14 +1194,7 @@ const replyToSupportRequest = async (req, res) => {
       email_status: emailResult,
     });
   } catch (error) {
-    try {
-      await transaction.rollback();
-    } catch (rollbackError) {
-      logError("Rollback error", rollbackError);
-    }
-
-    await safeUnlink(req.file?.path);
-
+    await cleanupFailed(transaction, req);
     logError("replyToSupportRequest failed", error);
     return res.status(500).json({
       success: false,
@@ -1629,6 +1464,8 @@ const updateSupportStatus = async (req, res) => {
       { transaction },
     );
 
+    await logRequest(supportRequest, "Updated", prId, transaction);
+
     await transaction.commit();
 
     const employeeData = await getEmployee(supportRequest.hsr_pr_id);
@@ -1669,11 +1506,7 @@ const updateSupportStatus = async (req, res) => {
       email_status: emailResult,
     });
   } catch (error) {
-    try {
-      await transaction.rollback();
-    } catch (rollbackError) {
-      logError("Rollback error", rollbackError);
-    }
+    await cleanupFailed(transaction, req);
     logError("updateSupportStatus failed", error);
     return res.status(500).json({
       success: false,
@@ -1760,6 +1593,8 @@ const closeSupportRequest = async (req, res) => {
       { transaction },
     );
 
+    await logRequest(supportRequest, "Updated", prId, transaction);
+
     await transaction.commit();
 
     const employeeData = await getEmployee(supportRequest.hsr_pr_id);
@@ -1803,11 +1638,7 @@ const closeSupportRequest = async (req, res) => {
       email_status: emailResult,
     });
   } catch (error) {
-    try {
-      await transaction.rollback();
-    } catch (rollbackError) {
-      logError("Rollback error", rollbackError);
-    }
+    await cleanupFailed(transaction, req);
     logError("closeSupportRequest failed", error);
     return res.status(500).json({
       success: false,
