@@ -76,6 +76,32 @@ const todayIst = () =>
     timeZone: "Asia/Kolkata",
   });
 
+const formatIstDateTime = (value) => {
+  if (!value) return null;
+
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return null;
+
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Asia/Kolkata",
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(date);
+
+  const values = Object.fromEntries(
+    parts
+      .filter((part) => part.type !== "literal")
+      .map((part) => [part.type, part.value])
+  );
+
+  return `${values.day}-${values.month}-${values.year} ${values.hour}:${values.minute}:${values.second}`;
+};
+
 const parseId = (value, name) => {
   const n = parseInt(value, 10);
   if (isNaN(n) || n <= 0) throw new ApiError(400, `Invalid ${name}`);
@@ -239,17 +265,17 @@ const validateComponent = ({ code, type, calcType, base, value }) => {
 
 const withHint = (error) =>
   error.includes("between 0 and 100")
-    ? `${error}. To set a fixed annual amount send override_amount`
+    ? `${error}. To set a fixed monthly amount send override_amount`
     : error;
 
 /*
  * CALCULATION RULES
  *
- * 1. override_amount -> FIXED annual amount.
- * 2. FIXED value -> annual amount.
+ * 1. override_amount -> FIXED monthly amount.
+ * 2. FIXED value -> monthly amount.
  * 3. PERCENTAGE -> percentage of annual CTC / BASIC / GROSS.
  *
- * All calculation values are annual.
+ * FIXED values are monthly amounts; percentage values use annual bases.
  */
 const decideCalculation = (input, defaults) => {
   if (hasVal(input.override_amount)) {
@@ -300,7 +326,7 @@ const decideCalculation = (input, defaults) => {
         value: input.value,
         note: `value ${Number(
           input.value
-        )} is above 100, so it was taken as a fixed annual amount instead of a percentage`,
+        )} is above 100, so it was taken as a fixed monthly amount instead of a percentage`,
       };
     }
 
@@ -330,7 +356,7 @@ const decideCalculation = (input, defaults) => {
  * Every value inside the Map is an annual amount.
  *
  * FIXED:
- *   value = annual amount
+ *   value = monthly amount (annualized for the calculation map)
  *
  * PERCENTAGE:
  *   CTC    = percentage of annual CTC
@@ -344,10 +370,10 @@ const calculate = (items, annualCtc) => {
   const percentageAmount = (item, baseAmount) =>
     round2((Number(baseAmount) * Number(item.value)) / 100);
 
-  // 1. Calculate FIXED annual amounts.
+  // 1. Calculate fixed monthly amounts and annualize them for the map.
   items.forEach((item) => {
     if (item.calcType === "FIXED") {
-      annual.set(item.id, round2(item.value));
+      annual.set(item.id, round2(Number(item.value) * 12));
     }
   });
 
@@ -437,22 +463,26 @@ const buildSummary = (config, rows) => {
 
   let earnings = 0;
   let deductions = 0;
+  let earningsAnnual = 0;
+  let deductionsAnnual = 0;
 
   rows.forEach((row) => {
-    const amount = Number(row.escd_monthly_amount) || 0;
+    const monthlyAmount = Number(row.escd_monthly_amount) || 0;
+    const annualAmount = Number(row.escd_annual_amount) || 0;
 
     if (row.escd_component_type === "EARNING") {
-      earnings += amount;
+      earnings += monthlyAmount;
+      earningsAnnual += annualAmount;
     } else if (row.escd_component_type === "DEDUCTION") {
-      deductions += amount;
+      deductions += monthlyAmount;
+      deductionsAnnual += annualAmount;
     }
   });
 
   earnings = round2(earnings);
   deductions = round2(deductions);
-
-  const earningsAnnual = round2(earnings * 12);
-  const deductionsAnnual = round2(deductions * 12);
+  earningsAnnual = round2(earningsAnnual);
+  deductionsAnnual = round2(deductionsAnnual);
 
   return {
     component_count: rows.length,
@@ -494,6 +524,7 @@ const getSummary = async (escId, transaction) => {
     attributes: [
       "escd_component_type",
       "escd_monthly_amount",
+      "escd_annual_amount",
     ],
     raw: true,
     transaction,
@@ -561,6 +592,11 @@ const recalculate = async (
     items,
     config.esc_annual_ctc
   );
+  const fixedMonthlyAmounts = new Map(
+    items
+      .filter((item) => item.calcType === "FIXED")
+      .map((item) => [item.id, round2(item.value)])
+  );
 
   if (
     earningsTotal >
@@ -576,7 +612,9 @@ const recalculate = async (
 
   for (const row of rows) {
     const annualAmount = annual.get(row.escd_id) || 0;
-    const monthlyAmount = round2(annualAmount / 12);
+    const monthlyAmount = fixedMonthlyAmounts.has(row.escd_id)
+      ? fixedMonthlyAmounts.get(row.escd_id)
+      : round2(annualAmount / 12);
 
     await row.update(
       {
@@ -814,7 +852,7 @@ const insertComponents = async (
         escd_calculation_type: result.calcType,
         escd_calculation_base: result.base,
 
-        // FIXED value is now annual.
+        // FIXED value is the configured monthly amount.
         escd_value: result.value,
 
         escd_monthly_amount: 0,
@@ -868,6 +906,11 @@ const toApi = (row) => {
   const result = row.toJSON();
   const master = result.payrollComponent || {};
 
+  if (result.escd_created_at) {
+    result.escd_created_at =
+      formatIstDateTime(result.escd_created_at);
+  }
+
   const defaultBase = master.pcm_calculation_base || null;
   const currentBase = result.escd_calculation_base || null;
 
@@ -918,6 +961,16 @@ const loadFull = async (escId) => {
   const summary = await getSummary(escId);
 
   const json = header.toJSON();
+
+  if (json.esc_created_at) {
+    json.esc_created_at =
+      formatIstDateTime(json.esc_created_at);
+  }
+
+  if (json.esc_updated_at) {
+    json.esc_updated_at =
+      formatIstDateTime(json.esc_updated_at);
+  }
 
   // Flatten official_email from the latest Organization record.
   if (json.employee) {
@@ -1027,14 +1080,22 @@ exports.getAll = async (req, res) => {
       if (!date) return null;
 
       const d = new Date(date);
-
       if (Number.isNaN(d.getTime())) return null;
 
-      const day = String(d.getDate()).padStart(2, "0");
-      const month = String(d.getMonth() + 1).padStart(2, "0");
-      const year = d.getFullYear();
+      const parts = new Intl.DateTimeFormat("en-GB", {
+        timeZone: "Asia/Kolkata",
+        day: "2-digit",
+        month: "2-digit",
+        year: "numeric",
+      }).formatToParts(d);
 
-      return `${day}-${month}-${year}`;
+      const values = Object.fromEntries(
+        parts
+          .filter((part) => part.type !== "literal")
+          .map((part) => [part.type, part.value])
+      );
+
+      return `${values.day}-${values.month}-${values.year}`;
     };
 
     const normalizeStatus = (value) =>
@@ -1570,9 +1631,10 @@ exports.preview = async (req, res) => {
     const rows = resolved
       .map((result, index) => {
         const annualAmount = annual.get(index) || 0;
-        const monthlyAmount = round2(
-          annualAmount / 12
-        );
+        const monthlyAmount =
+          result.calcType === "FIXED"
+            ? round2(result.value)
+            : round2(annualAmount / 12);
 
         const defaultBase =
           result.master.pcm_calculation_base || null;
@@ -1589,7 +1651,7 @@ exports.preview = async (req, res) => {
           escd_calculation_type: result.calcType,
           escd_calculation_base: result.base,
 
-          // FIXED value is annual.
+          // FIXED value is the configured monthly amount.
           escd_value: result.value,
 
           default_calculation_type:
@@ -2685,7 +2747,7 @@ exports.updateComponent = async (req, res) => {
           escd_calculation_type: decision.calcType,
           escd_calculation_base: decision.base,
 
-          // FIXED value is annual.
+          // FIXED value is the configured monthly amount.
           escd_value: Number(decision.value),
         },
         {

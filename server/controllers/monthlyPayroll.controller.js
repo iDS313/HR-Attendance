@@ -1,6 +1,9 @@
 const { Op, QueryTypes, fn, col } = require("sequelize");
+const fs = require("fs");
+const path = require("path");
 const db = require("../models");
 const payrollCrypto = require("../utils/payrollCrypto");
+const buildPayrollSlipPdf = require("../utils/payrollSlipPdf");
 
 const sequelize = db.sequelize;
 const Payroll = db.MonthlyPayroll;
@@ -13,6 +16,9 @@ const Adjustment = db.EmployeeSalaryAdjustment;
 const Type = db.PayrollComponentType;
 const Personal = db.Personal;
 const BankAccount = db.BankAccount;
+const Organizations = db.Organizations;
+const SalarySlips = db.SalarySlips;
+const SalarySlipFiles = db.SalarySlipFiles;
 
 class ApiError extends Error {
   constructor(status, message) {
@@ -24,6 +30,8 @@ class ApiError extends Error {
 const PAYMENT_STATUSES = ["PENDING", "PAID", "FAILED"];
 const MAX_AMOUNT = 999999999999.99;
 const YMD_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+const MONTHLY_CONFIG_REQUIRED_MESSAGE =
+  "First, configure the Monthly Salary Configuration, then generate the payroll.";
 
 const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 const up = (v) => String(v).trim().toUpperCase();
@@ -42,6 +50,21 @@ const isValidYmd = (value) => {
   if (typeof value !== "string" || !YMD_REGEX.test(value)) return false;
   const d = new Date(`${value}T00:00:00Z`);
   return !isNaN(d.getTime()) && d.toISOString().slice(0, 10) === value;
+};
+
+const parsePayrollRunDate = (value) => {
+  if (!hasVal(value)) {
+    throw new ApiError(400, "mp_payroll_run_date is required");
+  }
+
+  if (!isValidYmd(value)) {
+    throw new ApiError(
+      400,
+      "mp_payroll_run_date must be a valid date in YYYY-MM-DD format"
+    );
+  }
+
+  return value;
 };
 
 const parseId = (value, name) => {
@@ -247,6 +270,27 @@ const findConfig = (prId, from, to, transaction) =>
     transaction,
   });
 
+const assertNotLocked = async (prId, year, month, transaction) => {
+  await sequelize.query("SELECT pg_advisory_xact_lock(:prId, :period)", {
+    replacements: { prId, period: year * 100 + month },
+    type: QueryTypes.SELECT,
+    transaction,
+  });
+  const [lock] = await sequelize.query(
+    `SELECT epl_is_locked
+       FROM employee_payroll_lock
+      WHERE epl_pr_id = :prId AND epl_year = :year AND epl_month = :month`,
+    {
+      replacements: { prId, year, month },
+      type: QueryTypes.SELECT,
+      transaction,
+    }
+  );
+  if (lock && lock.epl_is_locked) {
+    throw new ApiError(423, `Payroll is locked for this employee for ${pad2(month)}-${year}`);
+  }
+};
+
 const loadConfigItems = async (escId, transaction) => {
   const rows = await ConfigItem.findAll({
     where: { escd_esc_id: escId },
@@ -315,7 +359,9 @@ const buildRegularLines = (items, monthlyCtc, att) => {
   const deductions = items.filter((i) => i.type === "DEDUCTION");
 
   const earned = new Map();
-  earnings.forEach((i) => earned.set(i.escdId, round2(i.monthly * factor)));
+  earnings.forEach((i) =>
+    earned.set(i.escdId, round2(i.monthly * (up(i.calcType) === "FIXED" ? 1 : factor)))
+  );
 
   const basicItem = earnings.find((i) => i.code === "BASIC");
   const basicEarned = basicItem ? earned.get(basicItem.escdId) : 0;
@@ -330,11 +376,11 @@ const buildRegularLines = (items, monthlyCtc, att) => {
     let amount;
     let remarks = null;
 
-    if (att.paidDays <= 0) {
+    if (up(i.calcType) === "FIXED") {
+      amount = i.monthly;
+    } else if (att.paidDays <= 0) {
       amount = 0;
       remarks = "No paid days in this period";
-    } else if (i.calcType === "FIXED") {
-      amount = i.monthly;
     } else {
       const baseAmount = i.base === "BASIC" ? basicEarned : i.base === "GROSS" ? grossEarned : ctcEarned;
       amount = round2((baseAmount * i.value) / 100);
@@ -362,12 +408,19 @@ const buildAdjustmentLines = async (prId, month, year, transaction) => {
   });
 
   return rows.map((a) => {
+    const nature = up(a.componentType.pct_name);
+    const adjustmentType = hasVal(a.esa_adjustment_type)
+      ? String(a.esa_adjustment_type).trim()
+      : null;
+    const codeSuffix = (adjustmentType ? up(adjustmentType).replace(/\s+/g, "_") : `OTHER_${nature}`)
+      .replace(/[^A-Z0-9_]/g, "")
+      .slice(0, 26);
     const amount = round2(a.esa_balance_amount);
     return {
       mpd_pcm_id: null,
-      mpd_component_code: `ADJ_${a.esa_adjustment_type}`,
-      mpd_component_name: titleCase(a.esa_adjustment_type),
-      mpd_component_type: up(a.componentType.pct_name),
+      mpd_component_code: `ADJ_${codeSuffix || `OTHER_${nature}`.slice(0, 26)}`,
+      mpd_component_name: adjustmentType || titleCase(nature),
+      mpd_component_type: nature,
       mpd_calculation_type: null,
       mpd_configured_amount: amount,
       mpd_calculated_amount: amount,
@@ -434,7 +487,7 @@ const writePayroll = async ({ prId, month, year, userId, remarks, existing, stat
   if (!employee) throw new ApiError(404, "Employee not found");
 
   const config = await findConfig(prId, from, to, transaction);
-  if (!config) throw new ApiError(422, "No salary configuration covers this period");
+  if (!config) throw new ApiError(422, MONTHLY_CONFIG_REQUIRED_MESSAGE);
 
   const items = await loadConfigItems(config.esc_id, transaction);
   if (items.length === 0) throw new ApiError(422, "Salary configuration has no components");
@@ -465,7 +518,7 @@ const writePayroll = async ({ prId, month, year, userId, remarks, existing, stat
     mp_esc_id: config.esc_id,
     mp_from_date: from,
     mp_to_date: to,
-    mp_payroll_run_date: new Date(),
+    mp_payroll_run_date: null,
     mp_total_days: totalDays,
     mp_weekly_off_days: att.weeklyOffDays,
     mp_holiday_days: att.holidayDays,
@@ -528,60 +581,181 @@ const writePayroll = async ({ prId, month, year, userId, remarks, existing, stat
   return { payroll, warnings };
 };
 
-const releaseOne = (id, releasedBy) =>
-  sequelize.transaction(async (t) => {
-    const statuses = await loadStatuses(t);
-    const payroll = await Payroll.findByPk(id, { transaction: t, lock: t.LOCK.UPDATE });
-    if (!payroll) throw new ApiError(404, "Payroll not found");
-    if (payroll.mp_ps_status !== statuses.DRAFT) {
-      throw new ApiError(409, "Only DRAFT payroll can be released");
+const saveReleasedPayrollSlip = async (payroll, details, releasedBy, transaction, writtenFiles) => {
+  await sequelize.query("SELECT pg_advisory_xact_lock(:prId, :period)", {
+    replacements: { prId: payroll.mp_pr_id, period: payroll.mp_year * 100 + payroll.mp_month },
+    type: QueryTypes.SELECT,
+    transaction,
+  });
+
+  let salarySlip = await SalarySlips.findOne({
+    where: { employee_id: payroll.mp_pr_id, month: payroll.mp_month, year: payroll.mp_year },
+    transaction,
+    lock: transaction.LOCK.UPDATE,
+  });
+  if (salarySlip) {
+    const existingFile = await SalarySlipFiles.findOne({
+      where: { salary_slip_id: salarySlip.salary_slip_id },
+      transaction,
+      order: [["created_at", "DESC"]],
+    });
+    if (existingFile) {
+      const existingPath = path.join(
+        __dirname,
+        "..",
+        String(existingFile.file_path).replace(/^\/+/, "")
+      );
+      if (fs.existsSync(existingPath)) {
+        await salarySlip.update(
+          {
+            payroll_date: payroll.mp_payroll_run_date,
+            is_published: true,
+            published_at: new Date(),
+            published_by: releasedBy,
+          },
+          { transaction }
+        );
+        return salarySlip.salary_slip_id;
+      }
+      await existingFile.destroy({ transaction });
     }
+  }
 
-    const details = await Detail.findAll({ where: { mpd_mp_id: id }, transaction: t });
-    if (details.length === 0) throw new ApiError(409, "Payroll has no lines");
+  const employee = await Personal.findByPk(payroll.mp_pr_id, { transaction });
+  if (!employee) throw new ApiError(404, "Employee not found while creating salary slip");
 
-    for (const line of details.filter((d) => d.mpd_esa_id !== null)) {
-      const adj = await Adjustment.findByPk(line.mpd_esa_id, { transaction: t, lock: t.LOCK.UPDATE });
-      const finalAmount = Number(line.mpd_final_amount);
+  const taxDetails = await db.EmpTaxDetails.findByPk(payroll.mp_pr_id, { transaction });
+  const organization = await Organizations.findOne({
+    where: { pr_id: payroll.mp_pr_id },
+    order: [["or_id", "DESC"]],
+    transaction,
+  });
+  let departmentName = null;
+  if (organization?.or_department_id && db.DepartmentMaster) {
+    const department = await db.DepartmentMaster.findByPk(organization.or_department_id, {
+      attributes: ["DepartmentName"],
+      transaction,
+    });
+    departmentName = department?.DepartmentName || null;
+  }
 
-      if (!adj || adj.esa_status !== "PENDING" || Number(adj.esa_balance_amount) + 0.005 < finalAmount) {
-        throw new ApiError(
-          409,
-          `Adjustment ${line.mpd_esa_id} has changed since this payroll was generated. Regenerate the payroll`
+  if (!salarySlip) {
+    const now = new Date();
+    salarySlip = await SalarySlips.create(
+      {
+        employee_id: payroll.mp_pr_id,
+        month: payroll.mp_month,
+        year: payroll.mp_year,
+        salary_slip_no: null,
+        payroll_date: payroll.mp_payroll_run_date,
+        salary_generated_date: todayIst(),
+        is_published: false,
+        created_by: releasedBy,
+        created_at: now,
+      },
+      { transaction }
+    );
+    await salarySlip.update(
+      { salary_slip_no: `PAY-${payroll.mp_year}${pad2(payroll.mp_month)}-${salarySlip.salary_slip_id}` },
+      { transaction }
+    );
+  }
+
+  const pdf = await buildPayrollSlipPdf({ payroll, employee, organization, departmentName, taxDetails, details });
+  const folderName = String(organization?.or_emp_id || payroll.mp_pr_id).replace(/[^a-zA-Z0-9_-]/g, "_");
+  const filename = `SalarySlip_${salarySlip.salary_slip_id}.pdf`;
+  const employeeDirectory = path.join(__dirname, "..", "IHRDocument", folderName);
+  const absolutePath = path.join(employeeDirectory, filename);
+  await fs.promises.mkdir(employeeDirectory, { recursive: true });
+  await fs.promises.writeFile(absolutePath, pdf, { flag: "wx" });
+  writtenFiles.push(absolutePath);
+
+  await SalarySlipFiles.create(
+    {
+      salary_slip_id: salarySlip.salary_slip_id,
+      file_path: `/IHRDocument/${folderName}/${filename}`,
+      file_size: pdf.length,
+      created_by: releasedBy,
+      created_at: new Date(),
+    },
+    { transaction }
+  );
+
+  await salarySlip.update(
+    { is_published: true, published_at: new Date(), published_by: releasedBy },
+    { transaction }
+  );
+  return salarySlip.salary_slip_id;
+};
+
+const releaseOne = async (id, releasedBy, payrollRunDate) => {
+  const writtenFiles = [];
+  try {
+    return await sequelize.transaction(async (t) => {
+      const statuses = await loadStatuses(t);
+      const payroll = await Payroll.findByPk(id, { transaction: t, lock: t.LOCK.UPDATE });
+      if (!payroll) throw new ApiError(404, "Payroll not found");
+      if (payroll.mp_ps_status !== statuses.DRAFT) {
+        throw new ApiError(409, "Only DRAFT payroll can be released");
+      }
+
+      const details = await Detail.findAll({ where: { mpd_mp_id: id }, transaction: t });
+      if (details.length === 0) throw new ApiError(409, "Payroll has no lines");
+
+      for (const line of details.filter((d) => d.mpd_esa_id !== null)) {
+        const adj = await Adjustment.findByPk(line.mpd_esa_id, { transaction: t, lock: t.LOCK.UPDATE });
+        const finalAmount = Number(line.mpd_final_amount);
+
+        if (!adj || adj.esa_status !== "PENDING" || Number(adj.esa_balance_amount) + 0.005 < finalAmount) {
+          throw new ApiError(
+            409,
+            `Adjustment ${line.mpd_esa_id} has changed since this payroll was generated. Regenerate the payroll`
+          );
+        }
+
+        const applied = round2(Number(adj.esa_applied_amount) + finalAmount);
+        const balance = round2(Number(adj.esa_amount) - applied);
+
+        await adj.update(
+          {
+            esa_applied_amount: applied,
+            esa_balance_amount: balance,
+            esa_status: balance <= 0 ? "APPLIED" : "PENDING",
+            esa_mp_id: id,
+            esa_updated_by: releasedBy,
+            esa_updated_at: new Date(),
+          },
+          { transaction: t }
         );
       }
 
-      const applied = round2(Number(adj.esa_applied_amount) + finalAmount);
-      const balance = round2(Number(adj.esa_amount) - applied);
+      await refreshTotals(payroll, t);
 
-      await adj.update(
+      await payroll.update(
         {
-          esa_applied_amount: applied,
-          esa_balance_amount: balance,
-          esa_status: balance <= 0 ? "APPLIED" : "PENDING",
-          esa_mp_id: id,
-          esa_updated_by: releasedBy,
-          esa_updated_at: new Date(),
+          mp_ps_status: statuses.RELEASED,
+          mp_released_by: releasedBy,
+          mp_payroll_run_date: payrollRunDate,
+          mp_updated_by: releasedBy,
+          mp_updated_at: new Date(),
         },
         { transaction: t }
       );
+
+      const salarySlipId = await saveReleasedPayrollSlip(payroll, details, releasedBy, t, writtenFiles);
+      return { payrollId: payroll.mp_id, salarySlipId };
+    });
+  } catch (error) {
+    for (const filePath of writtenFiles) {
+      try {
+        await fs.promises.unlink(filePath);
+      } catch (cleanupError) {
+        if (cleanupError.code !== "ENOENT") console.error("Failed to remove rolled-back payroll slip", cleanupError);
+      }
     }
-
-    await refreshTotals(payroll, t);
-
-    await payroll.update(
-      {
-        mp_ps_status: statuses.RELEASED,
-        mp_released_by: releasedBy,
-        mp_released_at: new Date(),
-        mp_updated_by: releasedBy,
-        mp_updated_at: new Date(),
-      },
-      { transaction: t }
-    );
-
-    return payroll.mp_id;
-  });
+    throw error;
+  }
+};
 
 const cancelOne = (id, reason, userId) =>
   sequelize.transaction(async (t) => {
@@ -660,10 +834,64 @@ exports.generate = async (req, res) => {
     }
 
     if (prIds.length === 0) {
-      throw new ApiError(404, "No employees with a salary configuration for this period");
+      throw new ApiError(422, MONTHLY_CONFIG_REQUIRED_MESSAGE);
     }
 
     const statuses = await loadStatuses();
+    const existingPayrolls = await Payroll.findAll({
+      attributes: ["mp_id", "mp_pr_id", "mp_esc_id", "mp_ps_status"],
+      where: {
+        mp_pr_id: { [Op.in]: prIds },
+        mp_year: year,
+        mp_month: month,
+      },
+      raw: true,
+    });
+    const placeholderIds = existingPayrolls
+      .filter((payroll) => payroll.mp_ps_status === statuses.DRAFT && !payroll.mp_esc_id)
+      .map((payroll) => payroll.mp_id);
+    const placeholderDetails = placeholderIds.length
+      ? await Detail.findAll({
+          attributes: ["mpd_mp_id"],
+          where: { mpd_mp_id: { [Op.in]: placeholderIds } },
+          raw: true,
+        })
+      : [];
+    const detailPayrollIds = new Set(placeholderDetails.map((detail) => detail.mpd_mp_id));
+    const payrollCountsByPrId = existingPayrolls.reduce((counts, payroll) => {
+      const prId = Number(payroll.mp_pr_id);
+      counts.set(prId, (counts.get(prId) || 0) + 1);
+      return counts;
+    }, new Map());
+    const alreadyGeneratedPrIds = new Set(
+      existingPayrolls
+        .filter(
+          (payroll) =>
+            payrollCountsByPrId.get(Number(payroll.mp_pr_id)) > 1 ||
+            payroll.mp_ps_status !== statuses.DRAFT ||
+            payroll.mp_esc_id ||
+            detailPayrollIds.has(payroll.mp_id)
+        )
+        .map((payroll) => Number(payroll.mp_pr_id))
+    );
+    const prIdsToGenerate = prIds.filter((prId) => !alreadyGeneratedPrIds.has(prId));
+
+    const configurations = prIdsToGenerate.length
+      ? await Config.findAll({
+          attributes: ["esc_pr_id"],
+          where: {
+            esc_pr_id: { [Op.in]: prIdsToGenerate },
+            ...overlapWhere(from, to),
+          },
+          group: ["esc_pr_id"],
+          raw: true,
+        })
+      : [];
+    const configuredPrIds = new Set(configurations.map((config) => Number(config.esc_pr_id)));
+    if (prIdsToGenerate.some((prId) => !configuredPrIds.has(prId))) {
+      throw new ApiError(422, MONTHLY_CONFIG_REQUIRED_MESSAGE);
+    }
+
     const created = [];
     const skipped = [];
     const failed = [];
@@ -671,19 +899,36 @@ exports.generate = async (req, res) => {
     for (const prId of prIds) {
       try {
         const result = await sequelize.transaction(async (t) => {
-          const existing = await Payroll.findOne({
+          await assertNotLocked(prId, year, month, t);
+          const existingRecords = await Payroll.findAll({
             where: {
               mp_pr_id: prId,
               mp_year: year,
               mp_month: month,
-              mp_ps_status: { [Op.ne]: statuses.CANCELLED },
             },
             transaction: t,
+            lock: t.LOCK.UPDATE,
+            order: [["mp_id", "ASC"]],
           });
-          if (existing) throw new ApiError(409, `Payroll already exists (id ${existing.mp_id})`);
+          if (existingRecords.length > 1) {
+            throw new ApiError(409, "Multiple payroll records already exist for this employee and month");
+          }
+          const existing = existingRecords[0] || null;
+          let placeholder = null;
+          if (existing) {
+            const details = await Detail.findOne({
+              where: { mpd_mp_id: existing.mp_id },
+              attributes: ["mpd_id"],
+              transaction: t,
+            });
+            if (existing.mp_ps_status !== statuses.DRAFT || existing.mp_esc_id || details) {
+              throw new ApiError(409, `Payroll already exists (id ${existing.mp_id})`);
+            }
+            placeholder = existing;
+          }
 
           return writePayroll(
-            { prId, month, year, userId: createdBy, remarks, existing: null, statuses },
+            { prId, month, year, userId: createdBy, remarks, existing: placeholder, statuses },
             t
           );
         });
@@ -704,9 +949,17 @@ exports.generate = async (req, res) => {
       }
     }
 
+    const allSkippedForMissingConfig =
+      created.length === 0 &&
+      failed.length === 0 &&
+      skipped.length === prIds.length &&
+      skipped.every((item) => item.reason === MONTHLY_CONFIG_REQUIRED_MESSAGE);
+
     return res.status(created.length > 0 ? 201 : 422).json({
       success: created.length > 0,
-      message: `${created.length} payroll(s) created, ${skipped.length} skipped, ${failed.length} failed`,
+      message: allSkippedForMissingConfig
+        ? MONTHLY_CONFIG_REQUIRED_MESSAGE
+        : `${created.length} payroll(s) created, ${skipped.length} skipped, ${failed.length} failed`,
       data: { created, skipped, failed },
     });
   } catch (error) {
@@ -775,6 +1028,7 @@ exports.getAll = async (req, res) => {
 
     const where = {};
 
+    where.mp_esc_id = { [Op.ne]: null };
     if (hasVal(req.query.pr_id)) where.mp_pr_id = parseId(req.query.pr_id, "pr_id");
     if (hasVal(req.query.month)) where.mp_month = parseMonth(req.query.month);
     if (hasVal(req.query.year)) where.mp_year = parseYear(req.query.year);
@@ -811,6 +1065,8 @@ exports.getAll = async (req, res) => {
         },
       ];
     }
+    
+    console.log("-------------------------------------------------------------------");
 
     const { count, rows } = await Payroll.findAndCountAll({
       where,
@@ -851,6 +1107,77 @@ exports.getAll = async (req, res) => {
     });
   } catch (error) {
     return sendError(res, error, "Failed to fetch payroll records");
+  }
+};
+
+exports.getPayrollPeriods = async (req, res) => {
+  try {
+    const replacements = {};
+    const filters = [];
+
+    if (hasVal(req.query.month)) {
+      replacements.month = parseMonth(req.query.month);
+      filters.push("p.mp_month = :month");
+    }
+    if (hasVal(req.query.year)) {
+      replacements.year = parseYear(req.query.year);
+      filters.push("p.mp_year = :year");
+    }
+
+    const rows = await sequelize.query(
+      `WITH latest_payroll AS (
+         SELECT DISTINCT ON (mp_year, mp_month, mp_pr_id)
+                mp_id, mp_year, mp_month, mp_pr_id, mp_from_date, mp_to_date,
+                mp_payroll_run_date, mp_ps_status
+           FROM monthly_payroll
+          WHERE mp_esc_id IS NOT NULL
+          ORDER BY mp_year, mp_month, mp_pr_id, mp_id DESC
+       )
+          
+       SELECT p.mp_year,
+              p.mp_month,
+              MIN(p.mp_from_date)::text AS period_start,
+              MAX(p.mp_to_date)::text AS period_end,
+              MAX(p.mp_payroll_run_date)::text AS mp_payroll_run_date,
+              COUNT(DISTINCT p.mp_pr_id)::integer AS number_of_employees,
+              CASE
+                WHEN COUNT(DISTINCT s.ps_code) = 1 THEN MIN(s.ps_code)
+                ELSE 'MIXED'
+              END AS status
+         FROM latest_payroll p
+         LEFT JOIN payroll_status s ON s.ps_id = p.mp_ps_status
+        ${filters.length ? `WHERE ${filters.join(" AND ")}` : ""}
+        GROUP BY p.mp_year, p.mp_month
+        ORDER BY p.mp_year DESC, p.mp_month DESC`,
+      { replacements, type: QueryTypes.SELECT }
+    );
+
+    return res.status(200).json({
+      success: true,
+      message: "Payroll periods fetched successfully",
+      data: rows.map((row) => {
+        const year = Number(row.mp_year);
+        const month = Number(row.mp_month);
+        const monthName = new Intl.DateTimeFormat("en-US", {
+          month: "long",
+          timeZone: "UTC",
+        }).format(new Date(Date.UTC(year, month - 1, 1)));
+
+        return {
+          title: `${monthName}, ${year}`,
+          month,
+          year,
+          pay_period: { from: row.period_start, to: row.period_end },
+          mp_payroll_run_date: row.mp_payroll_run_date
+            ? String(row.mp_payroll_run_date).slice(0, 10)
+            : null,
+          number_of_employees: Number(row.number_of_employees),
+          status: row.status,
+        };
+      }),
+    });
+  } catch (error) {
+    return sendError(res, error, "Failed to fetch payroll periods");
   }
 };
 
@@ -970,13 +1297,18 @@ exports.release = async (req, res) => {
   try {
     const id = parseId(req.params.id, "id");
     const releasedBy = parseUserId(req.body.released_by, "released_by", true);
+    const payrollRunDate = parsePayrollRunDate(req.body.mp_payroll_run_date);
 
-    await releaseOne(id, releasedBy);
+    const releaseResult = await releaseOne(id, releasedBy, payrollRunDate);
 
     return res.status(200).json({
       success: true,
       message: "Payroll released successfully",
       data: await loadOne(id),
+      salary_slip: {
+        salary_slip_id: releaseResult.salarySlipId,
+        file_url: `/api/salary-slips/${releaseResult.salarySlipId}/file`,
+      },
     });
   } catch (error) {
     return sendError(res, error, "Failed to release payroll");
@@ -986,6 +1318,7 @@ exports.release = async (req, res) => {
 exports.releaseBulk = async (req, res) => {
   try {
     const releasedBy = parseUserId(req.body.released_by, "released_by", true);
+    const payrollRunDate = parsePayrollRunDate(req.body.mp_payroll_run_date);
     const statuses = await loadStatuses();
 
     let ids;
@@ -1010,12 +1343,18 @@ exports.releaseBulk = async (req, res) => {
     if (ids.length === 0) throw new ApiError(404, "No DRAFT payroll found to release");
 
     const released = [];
+    const salarySlips = [];
     const failed = [];
 
     for (const id of ids) {
       try {
-        await releaseOne(id, releasedBy);
+        const releaseResult = await releaseOne(id, releasedBy, payrollRunDate);
         released.push(id);
+        salarySlips.push({
+          payroll_id: releaseResult.payrollId,
+          salary_slip_id: releaseResult.salarySlipId,
+          file_url: `/api/salary-slips/${releaseResult.salarySlipId}/file`,
+        });
       } catch (error) {
         failed.push({ mp_id: id, reason: error.message });
       }
@@ -1024,7 +1363,7 @@ exports.releaseBulk = async (req, res) => {
     return res.status(released.length > 0 ? 200 : 422).json({
       success: released.length > 0,
       message: `${released.length} payroll(s) released, ${failed.length} failed`,
-      data: { released, failed },
+      data: { released, salary_slips: salarySlips, failed },
     });
   } catch (error) {
     return sendError(res, error, "Failed to release payroll");
@@ -1130,38 +1469,86 @@ exports.updatePayment = async (req, res) => {
   }
 };
 
+
+
 exports.employeeStatus = async (req, res) => {
   try {
     const month = parseMonth(req.query.month);
     const year = parseYear(req.query.year);
+
     const departmentId = hasVal(req.query.department_id)
       ? parseId(req.query.department_id, "department_id")
       : null;
 
-    const configFilter = hasVal(req.query.config_status) ? up(req.query.config_status) : null;
-    if (configFilter && !["CONFIGURED", "NOT_CONFIGURED"].includes(configFilter)) {
-      throw new ApiError(400, "config_status must be CONFIGURED or NOT_CONFIGURED");
+    const configFilter = hasVal(req.query.config_status)
+      ? up(req.query.config_status)
+      : null;
+
+    if (
+      configFilter &&
+      !["CONFIGURED", "NOT_CONFIGURED"].includes(configFilter)
+    ) {
+      throw new ApiError(
+        400,
+        "config_status must be CONFIGURED or NOT_CONFIGURED"
+      );
     }
 
-    const payrollFilter = hasVal(req.query.payroll_status) ? up(req.query.payroll_status) : null;
-    if (payrollFilter && !["NOT_GENERATED", "DRAFT", "RELEASED"].includes(payrollFilter)) {
-      throw new ApiError(400, "payroll_status must be NOT_GENERATED, DRAFT or RELEASED");
+    const monthlyConfigFilter = hasVal(
+      req.query.monthly_config_status
+    )
+      ? up(req.query.monthly_config_status)
+      : null;
+
+    if (
+      monthlyConfigFilter &&
+      !["CONFIGURED", "NOT_CONFIGURED"].includes(
+        monthlyConfigFilter
+      )
+    ) {
+      throw new ApiError(
+        400,
+        "monthly_config_status must be CONFIGURED or NOT_CONFIGURED"
+      );
+    }
+
+    const payrollFilter = hasVal(req.query.payroll_status)
+      ? up(req.query.payroll_status)
+      : null;
+
+    if (
+      payrollFilter &&
+      !["NOT_GENERATED", "DRAFT", "RELEASED"].includes(payrollFilter)
+    ) {
+      throw new ApiError(
+        400,
+        "payroll_status must be NOT_GENERATED, DRAFT or RELEASED"
+      );
     }
 
     const search = hasVal(req.query.search)
-      ? String(req.query.search).trim().toLowerCase().replace(/\s+/g, " ")
+      ? String(req.query.search)
+          .trim()
+          .toLowerCase()
+          .replace(/\s+/g, " ")
       : "";
 
     const { from, to } = buildPeriod(year, month);
     const monthEnded = to < todayIst();
 
-    const deptSql = departmentId ? "AND o.or_department_id = :departmentId" : "";
+    const deptSql = departmentId
+      ? "AND o.or_department_id = :departmentId"
+      : "";
 
     const rows = await sequelize.query(
       `
       WITH emp AS (
         SELECT DISTINCT ON (o.pr_id)
-               o.pr_id, o.or_emp_id, o.or_department_id, o.or_joining_date, o.or_leaving_date
+               o.pr_id,
+               o.or_emp_id,
+               o.or_department_id,
+               o.or_joining_date,
+               o.or_leaving_date
           FROM organizations o
           JOIN personal p ON p.pr_id = o.pr_id
          WHERE o.or_is_active = TRUE
@@ -1171,72 +1558,194 @@ exports.employeeStatus = async (req, res) => {
            ${deptSql}
          ORDER BY o.pr_id, o.or_id DESC
       )
-      SELECT e.pr_id, e.or_emp_id AS emp_id, e.or_department_id AS department_id,
+
+      SELECT
+             e.pr_id,
+             e.or_emp_id AS emp_id,
+             e.or_department_id AS department_id,
              d."DepartmentName" AS department_name,
-             p.pr_first_name, p.pr_last_name,
+
+             p.pr_first_name,
+             p.pr_last_name,
+
              CAST(e.or_joining_date AS TEXT) AS joining_date,
              CAST(e.or_leaving_date AS TEXT) AS leaving_date,
 
-             cfg.esc_id, cfg.esc_annual_ctc, cfg.esc_monthly_ctc,
+             -- Annual salary configuration
+             cfg.esc_id,
+             cfg.esc_annual_ctc,
+             cfg.esc_monthly_ctc,
              CAST(cfg.esc_effective_from AS TEXT) AS esc_effective_from,
-             CAST(cfg.esc_effective_to AS TEXT)   AS esc_effective_to,
+             CAST(cfg.esc_effective_to AS TEXT) AS esc_effective_to,
              cfg.esc_is_current,
-             cfg.component_count, cfg.earnings_monthly, cfg.deductions_monthly,
+             cfg.component_count,
+             cfg.earnings_monthly,
+             cfg.deductions_monthly,
 
-             mp.mp_id, mp.ps_code, mp.mp_gross_salary, mp.mp_total_deductions, mp.mp_net_salary,
-             mp.mp_paid_days, mp.mp_lop_days, mp.mp_payment_status,
+             -- Monthly payroll / monthly configuration
+             mp.mp_id,
+             mp.mp_esc_id,
+             mp.ps_code,
+             mp.mp_gross_salary,
+             mp.mp_total_deductions,
+             mp.mp_net_salary,
+             mp.mp_paid_days,
+             mp.mp_lop_days,
+             mp.mp_payment_status,
              CAST(mp.mp_payment_date AS TEXT) AS mp_payment_date,
-             mp.mp_payroll_run_date, mp.mp_released_at
+             CAST(mp.mp_payroll_run_date AS DATE)::text AS mp_payroll_run_date,
+
+             -- Monthly payroll lock status
+             COALESCE(epl.epl_is_locked, FALSE) AS epl_is_locked
+
         FROM emp e
-        JOIN personal p ON p.pr_id = e.pr_id
-        LEFT JOIN department_master d ON d."DepartmentId" = e.or_department_id
+
+        JOIN personal p
+          ON p.pr_id = e.pr_id
+
+        LEFT JOIN department_master d
+          ON d."DepartmentId" = e.or_department_id
+
+        -- Annual salary configuration
         LEFT JOIN LATERAL (
-          SELECT c.esc_id, c.esc_annual_ctc, c.esc_monthly_ctc, c.esc_effective_from,
-                 c.esc_effective_to, c.esc_is_current,
-                 (SELECT COUNT(*) FROM employee_salary_component_itd x
-                   WHERE x.escd_esc_id = c.esc_id)::int AS component_count,
-                 (SELECT COALESCE(SUM(x.escd_monthly_amount), 0) FROM employee_salary_component_itd x
-                   WHERE x.escd_esc_id = c.esc_id AND x.escd_component_type = 'EARNING')   AS earnings_monthly,
-                 (SELECT COALESCE(SUM(x.escd_monthly_amount), 0) FROM employee_salary_component_itd x
-                   WHERE x.escd_esc_id = c.esc_id AND x.escd_component_type = 'DEDUCTION') AS deductions_monthly
+          SELECT
+                 c.esc_id,
+                 c.esc_annual_ctc,
+                 c.esc_monthly_ctc,
+                 c.esc_effective_from,
+                 c.esc_effective_to,
+                 c.esc_is_current,
+
+                 (
+                   SELECT COUNT(*)
+                     FROM employee_salary_component_itd x
+                    WHERE x.escd_esc_id = c.esc_id
+                 )::int AS component_count,
+
+                 (
+                   SELECT COALESCE(SUM(x.escd_monthly_amount), 0)
+                     FROM employee_salary_component_itd x
+                    WHERE x.escd_esc_id = c.esc_id
+                      AND x.escd_component_type = 'EARNING'
+                 ) AS earnings_monthly,
+
+                 (
+                   SELECT COALESCE(SUM(x.escd_monthly_amount), 0)
+                     FROM employee_salary_component_itd x
+                    WHERE x.escd_esc_id = c.esc_id
+                      AND x.escd_component_type = 'DEDUCTION'
+                 ) AS deductions_monthly
+
             FROM employee_salary_configuration c
+
            WHERE c.esc_pr_id = e.pr_id
              AND c.esc_effective_from <= :to
-             AND (c.esc_effective_to IS NULL OR c.esc_effective_to >= :from)
+             AND (
+               c.esc_effective_to IS NULL
+               OR c.esc_effective_to >= :from
+             )
+
            ORDER BY c.esc_effective_from DESC
            LIMIT 1
+
         ) cfg ON TRUE
+
+        -- Monthly configuration / payroll record
         LEFT JOIN LATERAL (
-          SELECT m.*, s.ps_code
+          SELECT
+                 m.*,
+                 s.ps_code
+
             FROM monthly_payroll m
-            JOIN payroll_status s ON s.ps_id = m.mp_ps_status
+
+            JOIN payroll_status s
+              ON s.ps_id = m.mp_ps_status
+
            WHERE m.mp_pr_id = e.pr_id
-             AND m.mp_year = :year AND m.mp_month = :month
+             AND m.mp_year = :year
+             AND m.mp_month = :month
              AND s.ps_code <> 'CANCELLED'
+
            ORDER BY m.mp_id DESC
            LIMIT 1
+
         ) mp ON TRUE
-       ORDER BY p.pr_first_name, p.pr_last_name
+
+        -- Monthly payroll lock
+        LEFT JOIN employee_payroll_lock epl
+          ON epl.epl_pr_id = e.pr_id
+         AND epl.epl_year = :year
+         AND epl.epl_month = :month
+
+       ORDER BY
+         p.pr_first_name,
+         p.pr_last_name
       `,
-      { replacements: { from, to, year, month, departmentId }, type: QueryTypes.SELECT }
+      {
+        replacements: {
+          from,
+          to,
+          year,
+          month,
+          departmentId,
+        },
+        type: QueryTypes.SELECT,
+      }
     );
 
+    // --------------------------------------------------
+    // Employee response mapping
+    // --------------------------------------------------
     let data = rows.map((r) => {
+      // Annual salary configuration
       const configured = r.esc_id !== null;
-      const payrollStatus = r.mp_id ? r.ps_code : "NOT_GENERATED";
-      const monthlyCtc = configured ? Number(r.esc_monthly_ctc) : null;
-      const earnings = configured ? round2(r.earnings_monthly) : null;
+
+      // Monthly configuration:
+      // A monthly_payroll record exists for this month.
+      // This is independent of payroll generation.
+      const monthlyConfigured = r.mp_id !== null;
+
+      // Payroll generation:
+      // mp_esc_id is assigned when payroll is generated.
+      const hasGeneratedPayroll =
+        !!r.mp_id && !!r.mp_esc_id;
+
+      const payrollStatus = hasGeneratedPayroll
+        ? r.ps_code
+        : "NOT_GENERATED";
+
+      const monthlyCtc = configured
+        ? Number(r.esc_monthly_ctc)
+        : null;
+
+      const earnings = configured
+        ? round2(r.earnings_monthly)
+        : null;
+
+      const isLocked = r.epl_is_locked === true;
 
       return {
         pr_id: r.pr_id,
         emp_id: r.emp_id,
-        name: `${r.pr_first_name || ""} ${r.pr_last_name || ""}`.trim(),
+
+        name: `${r.pr_first_name || ""} ${
+          r.pr_last_name || ""
+        }`.trim(),
+
         department_id: r.department_id,
         department_name: r.department_name,
+
         joining_date: r.joining_date,
         leaving_date: r.leaving_date,
 
-        salary_config_status: configured ? "CONFIGURED" : "NOT_CONFIGURED",
+        // Monthly payroll lock status
+        epl_is_locked: isLocked,
+
+        // Annual salary configuration status
+        salary_config_status: configured
+          ? "CONFIGURED"
+          : "NOT_CONFIGURED",
+
         salary_config: configured
           ? {
               esc_id: r.esc_id,
@@ -1247,73 +1756,194 @@ exports.employeeStatus = async (req, res) => {
               is_current: r.esc_is_current,
               component_count: r.component_count,
               earnings_monthly: earnings,
-              deductions_monthly: round2(r.deductions_monthly),
-              unallocated_monthly: round2(monthlyCtc - earnings),
-              is_balanced: Math.abs(monthlyCtc - earnings) < 0.01,
+              deductions_monthly: round2(
+                r.deductions_monthly
+              ),
+              unallocated_monthly: round2(
+                monthlyCtc - earnings
+              ),
+              is_balanced:
+                Math.abs(monthlyCtc - earnings) < 0.01,
             }
           : null,
 
+        // Monthly configuration status
+        monthly_configuration_status: monthlyConfigured
+          ? "CONFIGURED"
+          : "NOT_CONFIGURED",
+
+        monthly_configuration: {
+          is_configured: monthlyConfigured,
+          status: monthlyConfigured
+            ? "CONFIGURED"
+            : "NOT_CONFIGURED",
+          mp_id: r.mp_id || null,
+        },
+
+        // Actual payroll generation status
         payroll_status: payrollStatus,
-        payroll: r.mp_id
+
+        payroll: hasGeneratedPayroll
           ? {
               mp_id: r.mp_id,
               gross_salary: Number(r.mp_gross_salary),
-              total_deductions: Number(r.mp_total_deductions),
+              total_deductions: Number(
+                r.mp_total_deductions
+              ),
               net_salary: Number(r.mp_net_salary),
               paid_days: Number(r.mp_paid_days),
               lop_days: Number(r.mp_lop_days),
               payment_status: r.mp_payment_status,
               payment_date: r.mp_payment_date,
-              generated_at: r.mp_payroll_run_date,
-              released_at: r.mp_released_at,
+              mp_payroll_run_date:
+                r.ps_code === "DRAFT" ? null : r.mp_payroll_run_date,
             }
           : null,
 
+        // Locked employees cannot generate payroll
         ready_to_generate:
-          monthEnded && configured && r.component_count > 0 && payrollStatus === "NOT_GENERATED",
+          monthEnded &&
+          configured &&
+          r.component_count > 0 &&
+          payrollStatus === "NOT_GENERATED" &&
+          !isLocked,
       };
     });
 
-    // Summary is counted on the full department list (before search and filters)
+    // --------------------------------------------------
+    // Summary: calculated before search and filters
+    // --------------------------------------------------
     const count = (test) => data.filter(test).length;
+
     const summary = {
       total_employees: data.length,
-      configured: count((d) => d.salary_config_status === "CONFIGURED"),
-      not_configured: count((d) => d.salary_config_status === "NOT_CONFIGURED"),
-      not_generated: count((d) => d.payroll_status === "NOT_GENERATED"),
-      draft: count((d) => d.payroll_status === "DRAFT"),
-      released: count((d) => d.payroll_status === "RELEASED"),
-      ready_to_generate: count((d) => d.ready_to_generate),
-      payment_paid: count((d) => d.payroll && d.payroll.payment_status === "PAID"),
-      payment_pending: count((d) => d.payroll && d.payroll.payment_status === "PENDING"),
-      payment_failed: count((d) => d.payroll && d.payroll.payment_status === "FAILED"),
+
+      configured: count(
+        (d) => d.salary_config_status === "CONFIGURED"
+      ),
+
+      not_configured: count(
+        (d) => d.salary_config_status === "NOT_CONFIGURED"
+      ),
+
+      monthly_configured: count(
+        (d) =>
+          d.monthly_configuration_status === "CONFIGURED"
+      ),
+
+      monthly_not_configured: count(
+        (d) =>
+          d.monthly_configuration_status === "NOT_CONFIGURED"
+      ),
+
+      not_generated: count(
+        (d) => d.payroll_status === "NOT_GENERATED"
+      ),
+
+      draft: count(
+        (d) => d.payroll_status === "DRAFT"
+      ),
+
+      released: count(
+        (d) => d.payroll_status === "RELEASED"
+      ),
+
+      ready_to_generate: count(
+        (d) => d.ready_to_generate
+      ),
+
+      payment_paid: count(
+        (d) =>
+          d.payroll &&
+          d.payroll.payment_status === "PAID"
+      ),
+
+      payment_pending: count(
+        (d) =>
+          d.payroll &&
+          d.payroll.payment_status === "PENDING"
+      ),
+
+      payment_failed: count(
+        (d) =>
+          d.payroll &&
+          d.payroll.payment_status === "FAILED"
+      ),
     };
 
-    if (configFilter) data = data.filter((d) => d.salary_config_status === configFilter);
-    if (payrollFilter) data = data.filter((d) => d.payroll_status === payrollFilter);
-    if (search) {
+    // --------------------------------------------------
+    // Apply filters
+    // --------------------------------------------------
+    if (configFilter) {
       data = data.filter(
-        (d) =>
-          String(d.emp_id || "").toLowerCase().includes(search) ||
-          d.name.toLowerCase().replace(/\s+/g, " ").includes(search)
+        (d) => d.salary_config_status === configFilter
       );
     }
 
+    if (monthlyConfigFilter) {
+      data = data.filter(
+        (d) =>
+          d.monthly_configuration_status ===
+          monthlyConfigFilter
+      );
+    }
+
+    if (payrollFilter) {
+      data = data.filter(
+        (d) => d.payroll_status === payrollFilter
+      );
+    }
+
+    if (search) {
+      data = data.filter(
+        (d) =>
+          String(d.emp_id || "")
+            .toLowerCase()
+            .includes(search) ||
+          d.name
+            .toLowerCase()
+            .replace(/\s+/g, " ")
+            .includes(search)
+      );
+    }
+
+    // --------------------------------------------------
+    // Final response
+    // --------------------------------------------------
     return res.status(200).json({
       success: true,
       message: "Employee payroll status fetched successfully",
-      period: { year, month, from, to, month_ended: monthEnded },
+
+      period: {
+        year,
+        month,
+        from,
+        to,
+        month_ended: monthEnded,
+      },
+
       summary,
+
       total: data.length,
+
       data,
     });
+
   } catch (error) {
-    return sendError(res, error, "Failed to fetch employee payroll status");
+    return sendError(
+      res,
+      error,
+      "Failed to fetch employee payroll status"
+    );
   }
 };
 
+
+
 exports.employeeMonth = async (req, res) => {
   try {
+
+    console.log('-------------------------------------------------------------------------------------------')
     const prId = parseId(req.query.pr_id, "pr_id");
     const month = parseMonth(req.query.month);
     const year = parseYear(req.query.year);
@@ -1434,7 +2064,8 @@ exports.employeeMonth = async (req, res) => {
     let attendanceSource = null;
     let payrollPreview = null;
 
-    if (payrollRow) {
+    const hasGeneratedPayroll = !!payrollRow && !!payrollRow.mp_esc_id;
+    if (hasGeneratedPayroll) {
       payroll = await loadOne(payrollRow.mp_id);
       attendanceSource = "PAYROLL";
       attendance = {
@@ -1490,7 +2121,7 @@ exports.employeeMonth = async (req, res) => {
     }
 
     let stage;
-    if (payrollRow) {
+    if (hasGeneratedPayroll) {
       stage = Object.keys(statuses).find((code) => statuses[code] === payrollRow.mp_ps_status);
     } else if (!config) {
       stage = "NOT_CONFIGURED";
@@ -1503,7 +2134,7 @@ exports.employeeMonth = async (req, res) => {
       message: "Employee month details fetched successfully",
       period: { year, month, from, to, month_ended: monthEnded },
       stage,
-      ready_to_generate: monthEnded && !!config && items.length > 0 && !payrollRow,
+      ready_to_generate: monthEnded && !!config && items.length > 0 && !hasGeneratedPayroll,
       employee: {
         pr_id: employee.pr_id,
         emp_id: empId,
@@ -1712,7 +2343,7 @@ exports.employeePayrollSummary = async (req, res) => {
     let daysSource;
     let payrollStatus;
 
-    if (payrollRow) {
+    if (payrollRow && payrollRow.mp_esc_id) {
       daysSource = "PAYROLL";
       payrollStatus = Object.keys(statuses).find(
         (code) => statuses[code] === payrollRow.mp_ps_status
@@ -1798,3 +2429,5 @@ exports.employeePayrollSummary = async (req, res) => {
     return sendError(res, error, "Failed to fetch employee payroll summary");
   }
 };
+
+
