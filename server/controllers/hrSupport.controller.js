@@ -225,7 +225,7 @@ const generateRequestNumber = async (transaction) => {
   });
 
   const nextNumber = lastRequest ? Number(lastRequest.hsr_id) + 1 : 1;
-  return `HSR-${year}${month}-${String(nextNumber).padStart(6, "0")}`;
+  return `HSR-${month}${year}-${String(nextNumber).padStart(3, "0")}`;
 };
 
 // helper to send email to Hr
