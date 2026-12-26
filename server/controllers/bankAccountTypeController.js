@@ -1,6 +1,7 @@
 const { db } = require("../db/SequelizeDB");
 const { successResponse, errorResponse, paginatedResponse, handleDbError } = require('../utils/response');
 const { getPaginationParams, buildIsActiveClause } = require('../utils/pagination');
+const { audited } = require("../audit");
 
 const createBankAccountType = async (req, res) => {
   try {
@@ -15,7 +16,7 @@ const createBankAccountType = async (req, res) => {
       VALUES ($1, $2, CURRENT_TIMESTAMP, TRUE)
       RETURNING *
     `;
-    const result = await db.query(query, [account_type_name, created_by || null]);
+    const result = await audited("BankAccountType", null, query, [account_type_name, created_by || null]);
     return successResponse(res, 201, 'Bank account type created successfully', result.rows[0]);
   } catch (error) {
     return handleDbError(res, error, 'Failed to create bank account type');
@@ -114,7 +115,7 @@ const updateBankAccountType = async (req, res) => {
       id,
     ];
 
-    const result = await db.query(query, values);
+    const result = await audited("BankAccountType", id, query, values); // changed
     return successResponse(res, 200, 'Bank account type updated successfully', result.rows[0]);
   } catch (error) {
     return handleDbError(res, error, 'Failed to update bank account type');
@@ -140,7 +141,7 @@ const deleteBankAccountType = async (req, res) => {
       WHERE id = $2
       RETURNING *
     `;
-    const result = await db.query(query, [updated_by || null, id]);
+    const result = await audited("BankAccountType", id, query, [updated_by || null, id]);
     return successResponse(res, 200, 'Bank account type deleted successfully', result.rows[0]);
   } catch (error) {
     return handleDbError(res, error, 'Failed to delete bank account type');

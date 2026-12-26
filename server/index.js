@@ -11,7 +11,7 @@ const { Client } = require("pg");
 
 const { connectDB, sequelize } = require("./db/SequelizeDB");
 const db = require("./models");
-
+const { initAudit, auditContext } = require("./audit");
 // ==========================================
 // VERIFY SHIFT ROSTER MODELS
 // ==========================================
@@ -40,6 +40,9 @@ const userRoutes = require("./routes/user.routes");
 const employRoutes = require("./routes/employ.routes");
 const profileRoutes = require("./routes/profile.routes");
 const attendanceRoutes = require("./routes/attendance.routes");
+const attendanceController = require("./controllers/attendance.controller");
+const authMiddleware = require("./middlewares/authMiddleware");
+const { isAdmin } = require("./middlewares/roleMiddleware");
 const shiftRoutes = require("./routes/shifts.routes");
 const reportingRoutes = require("./routes/reporting.routes");
 const leavesRoutes = require("./routes/leave.routes");
@@ -99,6 +102,8 @@ const monthlyPayrollRoutes = require("./routes/monthlyPayroll.routes");
 const monthlyPayrollController = require("./controllers/monthlyPayroll.controller");
 const employeeSalaryAdjustmentRoutes = require("./routes/employeeSalaryAdjustment.routes");
 const employeeMonthlyPayrollRoutes = require("./routes/employeeMonthlyPayroll.routes");
+const unpaidLeaveAttendanceRoutes = require('./routes/unpaidLeaveAttendance.routes');
+const employeePayrollLockRoutes = require("./routes/employeePayrollLock.routes");
 
 
 require("./cron/attendance.cron");
@@ -161,6 +166,7 @@ app.use((req, res, next) => {
 
 app.use(express.json({ limit: "10mb" }));
 app.use(express.urlencoded({ extended: true }));
+app.use(auditContext)
 
 app.use(
   cors({
@@ -186,6 +192,12 @@ app.use("/api/employee/attendance", employRoutes);
 app.use("/api/employee/profile", profileRoutes);
 
 app.use("/api/admin/attendance", attendanceRoutes);
+app.get(
+  "/api/attendance/organization/today",
+  authMiddleware,
+  isAdmin,
+  attendanceController.getTodayOrganizationAttendance,
+);
 app.use("/api/admin/shifts", shiftRoutes);
 
 app.use("/api", reportingRoutes);
@@ -260,6 +272,11 @@ app.use("/api/payroll/monthly-payroll", monthlyPayrollRoutes);
 app.get("/api/payroll/employee-payroll-summary", monthlyPayrollController.employeePayrollSummary);
 app.use("/api/payroll/salary-adjustments", employeeSalaryAdjustmentRoutes); 
 app.use("/api/employee-monthly-payroll", employeeMonthlyPayrollRoutes);
+app.use("/api/audit", require("./routes/audit.routes"));
+app.use("/api/unpaid-leave-attendance",unpaidLeaveAttendanceRoutes);
+app.use("/api/employee-payroll-lock", employeePayrollLockRoutes);
+app.use("/api/hr-support-logs", require("./routes/hrSupportLog.routes"));
+app.use("/api/master-logs", require("./routes/masterLog.routes"));
 
 app.get("/health", async (req, res) => {
   try {
@@ -321,6 +338,7 @@ app.use((err, req, res, next) => {
 server.listen(PORT, async () => {
   try {
     await connectDB();
+     await initAudit(); 
     console.log(`✅ Server Running on PORT ${PORT}`);
   } catch (err) {
     console.error("Database connection failed:", err);

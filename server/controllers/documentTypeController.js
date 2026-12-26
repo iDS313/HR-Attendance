@@ -1,4 +1,5 @@
 const { db } = require("../db/SequelizeDB");
+const { audited } = require("../audit");
 const { successResponse, errorResponse, paginatedResponse, handleDbError } = require('../utils/response');
 const { getPaginationParams, buildIsActiveClause } = require('../utils/pagination');
 
@@ -21,7 +22,7 @@ const createDocumentType = async (req, res) => {
       created_by || null,
     ];
 
-    const result = await db.query(query, values);
+    const result = await audited("DocumentType", null, query, values);
     return successResponse(res, 201, 'Document type created successfully', result.rows[0]);
   } catch (error) {
     return handleDbError(res, error, 'Failed to create document type');
@@ -122,7 +123,7 @@ const updateDocumentType = async (req, res) => {
       id,
     ];
 
-    const result = await db.query(query, values);
+    const result = await audited("DocumentType", id, query, values);
     return successResponse(res, 200, 'Document type updated successfully', result.rows[0]);
   } catch (error) {
     return handleDbError(res, error, 'Failed to update document type');
@@ -148,7 +149,7 @@ const deleteDocumentType = async (req, res) => {
       WHERE document_type_id = $2
       RETURNING *
     `;
-    const result = await db.query(query, [updated_by || null, id]);
+    const result = await audited("DocumentType", id, query, [updated_by || null, id]);
     return successResponse(res, 200, 'Document type deleted successfully', result.rows[0]);
   } catch (error) {
     return handleDbError(res, error, 'Failed to delete document type');

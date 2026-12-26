@@ -35,6 +35,10 @@ module.exports = (sequelize, DataTypes) => {
         allowNull: true,
         defaultValue: "09:00:00",
       },
+        shift_id: {
+        type: DataTypes.INTEGER,
+        allowNull: true,
+      },
 
       created_at: {
         type: DataTypes.DATE,

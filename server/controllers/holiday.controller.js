@@ -1,4 +1,5 @@
 const { db } = require("../db/SequelizeDB");
+const { audited } = require("../audit");
 
 const {
   successResponse,
@@ -74,7 +75,7 @@ const createHoliday = async (req, res) => {
       createdBy,
     ];
 
-    const result = await db.query(query, values);
+    const result = await audited("Holiday", null, query, values);
 
     return successResponse(
       res,
@@ -327,10 +328,7 @@ const updateHoliday = async (req, res) => {
       id,
     ];
 
-    const result = await db.query(
-      query,
-      values
-    );
+   const result = await audited("Holiday", id, query, values);
 
     return successResponse(
       res,
@@ -390,14 +388,7 @@ const deleteHoliday = async (req, res) => {
       RETURNING *
     `;
 
-    const result = await db.query(
-      query,
-      [
-        updatedBy,
-        id,
-      ]
-    );
-
+   await audited("Holiday", id, query, [updatedBy, id]);
     return successResponse(
       res,
       200,

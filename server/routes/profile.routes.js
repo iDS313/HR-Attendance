@@ -11,7 +11,7 @@ const uploadBankDoc = require("../middlewares/uploadBankDoc");
 const uploadProfileImage = require("../middlewares/uploadProfileImage");
 const selfOrAdminMiddleware = require("../middlewares/selfOrAdminMiddleware");
 const upload = require("../middlewares/uploadEducationDoc");
-
+const { auditContext } = require("../audit");
 const router = express.Router();
 
 // Organization
@@ -69,11 +69,12 @@ router.put("/personal/:employee_id", auth, updatePersonalInfo);
 
 // GET Request
 router.get("/education/:employee_id", auth, getEducationInfo);
-router.post("/education/:employee_id", auth,  upload.any(),addEducationInfo);
+router.post("/education/:employee_id", auth,  upload.any(), auditContext, addEducationInfo);
 router.put(
   "/education/:employee_id", 
   auth, 
   upload.any(),
+  auditContext,
   updateEducationInfo
 );
 
@@ -193,6 +194,7 @@ router.post(
       next();
     });
   },
+  auditContext,
   addBankDocInfo
 );
 
@@ -223,6 +225,7 @@ router.put(
       next();
     });
   },
+  auditContext,
   updateBankDocInfo
 );
 
@@ -238,6 +241,7 @@ router.post(
   "/image/:emp_id",
   auth,
   uploadProfileImage.single("profile"),
+  auditContext,
   addProfileImage
 );
 

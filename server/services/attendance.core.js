@@ -67,6 +67,10 @@ if (!/^\d{4}-\d{2}-\d{2}$/.test(BACKFILL_START_DATE)) {
 
 const EARLY_GO_THRESHOLD_MINUTES = 60;
 
+// First punch this many minutes BEFORE shift start, or last punch this many
+// minutes AFTER shift end, makes the day's status "Irregular Punch".
+const IRREGULAR_PUNCH_MINUTES = 100;
+
 // A punch closer than this to the previous punch is treated as a double scan.
 const PUNCH_DEBOUNCE_SECONDS = 60;
 
@@ -191,11 +195,11 @@ function buildAttendanceQuery({ table, notify = false }) {
   const T = `public.${table}`;
 
   const upsert = `
-  INSERT INTO ${T}
+    INSERT INTO ${T}
   (
     attendance_date, punch_in, punch_out, total_hours, expected_hours,
     created_at, updated_at, emp_id,
-    late_arrival, is_late_arrived, early_go, is_early_gone, status_id,
+    late_arrival, is_late_arrived, early_go, is_early_gone, status_id, shift_id,
     is_regularized, regularization_id, regularized_at, regularized_by
   )
   SELECT
@@ -203,7 +207,7 @@ function buildAttendanceQuery({ table, notify = false }) {
     CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata',
     CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata',
     emp_id,
-    late_arrival, is_late_arrived, early_go, is_early_gone, status_id,
+    late_arrival, is_late_arrived, early_go, is_early_gone, status_id, shift_id,
     FALSE, NULL, NULL, NULL
   FROM calculated
   ON CONFLICT (emp_id, attendance_date) WHERE is_current = TRUE
@@ -217,6 +221,7 @@ function buildAttendanceQuery({ table, notify = false }) {
     early_go = EXCLUDED.early_go,
     is_early_gone = EXCLUDED.is_early_gone,
     status_id = EXCLUDED.status_id,
+     shift_id = EXCLUDED.shift_id,
     updated_at = CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata'
   /* HR-regularized rows are not overwritten, except to fill in the punch out
      when HR only regularized the punch in */
@@ -341,6 +346,20 @@ debounced_punches AS
      OR x.punch_local - x.prev_punch >= ${PUNCH_DEBOUNCE_SECONDS} * INTERVAL '1 second'
 ),
 
+/* FIRST / LAST PUNCH: first punch = IN, last punch = OUT (a single punch has
+   no OUT). The old IN/OUT pairing is disabled below. */
+punch_sessions AS
+(
+  SELECT
+    emp_id,
+    attendance_date,
+    MIN(punch_local) AS session_in,
+    CASE WHEN COUNT(*) > 1 THEN MAX(punch_local) END AS session_out
+  FROM debounced_punches
+  GROUP BY emp_id, attendance_date
+),
+
+/* ---- OLD IN / OUT pairing (disabled) ----
 numbered_punches AS
 (
   SELECT
@@ -369,6 +388,7 @@ punch_sessions AS
    AND pout.rn = pin.rn + 1
   WHERE pin.rn % 2 = 1
 ),
+*/
 
 /* ---------- which (employee, date) rows need recalculation ---------- */
 stale_pairs AS
@@ -608,7 +628,8 @@ statuses AS
     MAX(id) FILTER (WHERE LOWER(TRIM(status_name)) = 'absent')         AS absent_id,
     MAX(id) FILTER (WHERE LOWER(TRIM(status_name)) = 'leave')          AS leave_id,
     MAX(id) FILTER (WHERE LOWER(TRIM(status_name)) = 'unpaid leave')   AS unpaid_leave_id,
-    MAX(id) FILTER (WHERE LOWER(TRIM(status_name)) = 'half day leave') AS half_day_leave_id
+    MAX(id) FILTER (WHERE LOWER(TRIM(status_name)) = 'half day leave') AS half_day_leave_id,
+    MAX(id) FILTER (WHERE LOWER(TRIM(status_name)) = 'irregular punch') AS irregular_punch_id
   FROM public.attendence_status
   WHERE is_active = TRUE
 ),
@@ -689,16 +710,17 @@ work_duration AS
    AND sw.attendance_date = p.attendance_date
 ),
 
-/* approved leave split by paid / unpaid (missing leave type counts as paid) */
+/* approved leave: leave type code LWP = Unpaid Leave, any other = Leave */
 leave_info AS
 (
   SELECT
     e.emp_id,
     e.attendance_date,
-    MAX(lr.lr_leave_request_id) FILTER (WHERE COALESCE(lt.lt_is_paid, TRUE) = TRUE AND COALESCE(lr.lr_is_half_day, FALSE) = FALSE
+    MAX(lr.lr_leave_request_id) FILTER (
+      WHERE COALESCE(UPPER(TRIM(lt.lt_leave_type_code)), '') <> 'LWP' AND COALESCE(lr.lr_is_half_day, FALSE) = FALSE
     ) AS paid_leave_request_id,
     MAX(lr.lr_leave_request_id) FILTER (
-      WHERE COALESCE(lt.lt_is_paid, TRUE) = FALSE AND COALESCE(lr.lr_is_half_day, FALSE) = FALSE
+      WHERE UPPER(TRIM(lt.lt_leave_type_code)) = 'LWP' AND COALESCE(lr.lr_is_half_day, FALSE) = FALSE
     ) AS unpaid_leave_request_id,
     BOOL_OR(COALESCE(lr.lr_is_half_day, FALSE)) AS is_half_day_leave,
     MAX(lr.lr_half_day) FILTER (WHERE lr.lr_is_half_day = TRUE) AS half_day_part
@@ -812,6 +834,17 @@ calculated AS
       WHEN dk.is_unpaid_leave THEN COALESCE(sid.unpaid_leave_id, sid.leave_id)
       WHEN dk.is_half_day_leave THEN sid.half_day_leave_id
       WHEN p.punch_in IS NULL THEN sid.absent_id
+      /* irregular punch: first punch > 100 min before shift start, or last
+         punch > 100 min after shift end (also when there is only a punch in).
+         Skipped if the "Irregular Punch" status row does not exist. */
+      WHEN sid.irregular_punch_id IS NOT NULL
+       AND (
+         (sr.expected_start IS NOT NULL
+           AND p.punch_in < sr.expected_start - MAKE_INTERVAL(mins => ${IRREGULAR_PUNCH_MINUTES}))
+         OR (p.punch_out IS NOT NULL AND sr.expected_end IS NOT NULL
+           AND p.punch_out > sr.expected_end + MAKE_INTERVAL(mins => ${IRREGULAR_PUNCH_MINUTES}))
+       )
+        THEN sid.irregular_punch_id
       /* no completed IN -> OUT session yet (only one punch) */
       WHEN p.punch_out IS NULL THEN sid.single_punch_id
       /* at least one completed session: worked hours decide */
@@ -826,7 +859,9 @@ calculated AS
            COALESCE(sr.sm_half_day_hours, sr.sm_expected_hours / 2.0)
         THEN sid.half_day_id
       ELSE sid.short_attendance_id
-    END AS status_id
+        END AS status_id,
+
+    sr.esr_shift_id AS shift_id
 
   FROM work_duration p
   LEFT JOIN shift_rule sr
@@ -840,5 +875,6 @@ calculated AS
 ${tail};
 `;
 }
+
 
 module.exports = { buildAttendanceQuery, BACKFILL_START_DATE };

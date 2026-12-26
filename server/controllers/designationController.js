@@ -1,6 +1,8 @@
 const { db } = require("../db/SequelizeDB");
 const { successResponse, errorResponse, paginatedResponse, handleDbError } = require('../utils/response');
 const { getPaginationParams, buildIsActiveClause } = require('../utils/pagination');
+const { audited } = require("../audit");
+
 
 const createDesignation = async (req, res) => {
   try {
@@ -22,11 +24,11 @@ const createDesignation = async (req, res) => {
       RETURNING *
     `;
 
-    const result = await db.query(query, [
-      designation_name,
-      created_by || null,
-      IsHOD !== undefined ? IsHOD : false
-    ]);
+    const result = await audited("DesignationMaster", null, query, [
+  designation_name,
+  created_by || null,
+  IsHOD !== undefined ? IsHOD : false
+]);
 
     return successResponse(
       res,
@@ -167,7 +169,7 @@ const updateDesignation = async (req, res) => {
       id
     ];
 
-    const result = await db.query(query, values);
+    const result = await audited("DesignationMaster", id, query, values);
 
     return successResponse(
       res,
@@ -233,11 +235,11 @@ const deleteDesignation = async (req, res) => {
       RETURNING *
     `;
 
-    const result = await db.query(query, [
-      is_active,
-      updated_by || null,
-      id
-    ]);
+ const result = await audited("DesignationMaster", id, query, [
+  is_active,
+  updated_by || null,
+  id
+]);
 
     return successResponse(
       res,

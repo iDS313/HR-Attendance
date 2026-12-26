@@ -1,4 +1,6 @@
 const { db } = require("../db/SequelizeDB");
+const { audited } = require("../audit");
+
 const { successResponse, errorResponse, paginatedResponse, handleDbError } = require('../utils/response');
 const { getPaginationParams, buildIsActiveClause } = require('../utils/pagination');
 
@@ -39,7 +41,7 @@ const createVendorDetails = async (req, res) => {
       created_by || null,
     ];
 
-    const result = await db.query(query, values);
+    const result = await audited("VendorDetails", null, query, values);
     return successResponse(res, 201, 'Vendor details created successfully', result.rows[0]);
   } catch (error) {
     return handleDbError(res, error, 'Failed to create vendor details');
@@ -178,7 +180,7 @@ const updateVendorDetails = async (req, res) => {
       id,
     ];
 
-    const result = await db.query(query, values);
+    const result = await audited("VendorDetails", id, query, values);
     return successResponse(res, 200, 'Vendor details updated successfully', result.rows[0]);
   } catch (error) {
     return handleDbError(res, error, 'Failed to update vendor details');
@@ -205,7 +207,7 @@ const deleteVendorDetails = async (req, res) => {
       WHERE vendor_id = $2
       RETURNING *
     `;
-    const result = await db.query(query, [updated_by || null, id]);
+    const result =  await audited("VendorDetails", id, query, [updated_by || null, id]);
     return successResponse(res, 200, 'Vendor details deleted successfully', result.rows[0]);
   } catch (error) {
     return handleDbError(res, error, 'Failed to delete vendor details');

@@ -239,7 +239,21 @@ router.get("/all-attendance", auth, async (req, res) => {
         ma.is_regularized,
         ma.regularization_id,
 
-        ast.status_name AS status
+        ast.status_name AS status,
+
+        /*
+         * SHIFT (stored on the attendance row for that date)
+         */
+        ma.shift_id,
+        sm.sm_shift_code                      AS shift_code,
+        sm.sm_shift_name                      AS shift_name,
+        TO_CHAR(sm.sm_start_time, 'HH24:MI')  AS shift_start_time,
+        TO_CHAR(sm.sm_end_time,   'HH24:MI')  AS shift_end_time,
+        sm.sm_expected_hours                  AS shift_expected_hours,
+        sm.sm_half_day_hours                  AS shift_half_day_hours,
+        sm.sm_grace_in_minutes                AS shift_grace_in_minutes,
+        sm.sm_grace_out_minutes               AS shift_grace_out_minutes,
+        sm.sm_is_overnight                    AS shift_is_overnight
 
       FROM employees e
 
@@ -268,6 +282,12 @@ router.get("/all-attendance", auth, async (req, res) => {
           ast.is_active,
           TRUE
         ) = TRUE
+
+      /*
+       * Shift assigned for that date
+       */
+      LEFT JOIN public.shift_master sm
+        ON sm.sm_shift_id = ma.shift_id
 
       ORDER BY
         c.date_only,
@@ -326,6 +346,24 @@ router.get("/all-attendance", auth, async (req, res) => {
         is_regularized: row.is_regularized === true,
 
         regularization_id: row.regularization_id || null,
+
+        // shift
+        shift_id: row.shift_id || null,
+
+        shift: row.shift_id
+          ? {
+              shift_id: row.shift_id,
+              code: row.shift_code,
+              name: row.shift_name,
+              start_time: row.shift_start_time,
+              end_time: row.shift_end_time,
+              expected_hours: Number(row.shift_expected_hours),
+              half_day_hours: Number(row.shift_half_day_hours),
+              grace_in_minutes: row.shift_grace_in_minutes,
+              grace_out_minutes: row.shift_grace_out_minutes,
+              is_overnight: row.shift_is_overnight,
+            }
+          : null,
       });
     });
 
@@ -614,10 +652,10 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
     const totalItems = parseInt(countResult.rows[0].total, 10);
 
     /*
-   * =========================================================
-   * ATTENDANCE SUMMARY (for the selected end date)
-   * =========================================================
-   */
+     * =========================================================
+     * ATTENDANCE SUMMARY (for the selected end date)
+     * =========================================================
+     */
 
     const todayAttendanceQuery = `
       WITH active_employees AS (
@@ -682,7 +720,7 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
     `;
 
     const todayAttendanceResult = await db.query(todayAttendanceQuery, [today]);
-
+    
 
     const todaySummary = {
       totalEmployees: parseInt(
@@ -899,7 +937,21 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
             ''
           ),
           '#FFFFFF'
-        ) AS font_color
+        ) AS font_color,
+
+        /*
+         * SHIFT (stored on the attendance row for that date)
+         */
+        wa.shift_id,
+        sm.sm_shift_code                      AS shift_code,
+        sm.sm_shift_name                      AS shift_name,
+        TO_CHAR(sm.sm_start_time, 'HH24:MI')  AS shift_start_time,
+        TO_CHAR(sm.sm_end_time,   'HH24:MI')  AS shift_end_time,
+        sm.sm_expected_hours                  AS shift_expected_hours,
+        sm.sm_half_day_hours                  AS shift_half_day_hours,
+        sm.sm_grace_in_minutes                AS shift_grace_in_minutes,
+        sm.sm_grace_out_minutes               AS shift_grace_out_minutes,
+        sm.sm_is_overnight                    AS shift_is_overnight
 
       FROM employees e
 
@@ -924,6 +976,12 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
           ast.is_active,
           TRUE
         ) = TRUE
+
+      /*
+       * Shift assigned for that date
+       */
+      LEFT JOIN public.shift_master sm
+        ON sm.sm_shift_id = wa.shift_id
 
       WHERE
       (
@@ -1014,6 +1072,25 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
     }
 
     /*
+     * Build the shift object (null when no shift was assigned that day)
+     */
+    const buildShift = (row) =>
+      row.shift_id
+        ? {
+            shift_id: row.shift_id,
+            code: row.shift_code,
+            name: row.shift_name,
+            start_time: row.shift_start_time,
+            end_time: row.shift_end_time,
+            expected_hours: Number(row.shift_expected_hours),
+            half_day_hours: Number(row.shift_half_day_hours),
+            grace_in_minutes: row.shift_grace_in_minutes,
+            grace_out_minutes: row.shift_grace_out_minutes,
+            is_overnight: row.shift_is_overnight,
+          }
+        : null;
+
+    /*
      * =========================================================
      * FORMAT ROWS
      * =========================================================
@@ -1071,6 +1148,11 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
         status_id: row.status_id,
 
         status: row.status,
+
+        // shift
+        shift_id: row.shift_id || null,
+
+        shift: buildShift(row),
 
         /*
          * Colors returned from attendance status master
@@ -1130,6 +1212,11 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
         status_id: row.status_id,
 
         status: row.status,
+
+        // shift
+        shift_id: row.shift_id,
+
+        shift: row.shift,
 
         /*
          * Return status colors
@@ -2386,6 +2473,8 @@ router.get("/missing-punch-single-report", auth, isAdmin, async (req, res) => {
 });
 
 
+const LEAVE_MAX_LIMIT = 500;
+
 router.get("/leave-report", auth, isAdmin, async (req, res) => {
   try {
     const period = (req.query.period || "monthly").toLowerCase();
@@ -2395,6 +2484,8 @@ router.get("/leave-report", auth, isAdmin, async (req, res) => {
     const toParam = req.query.toDate?.trim() || "";
     const leaveType = (req.query.leaveType || "all").trim().toLowerCase();
     const status = (req.query.status || "all").trim().toLowerCase();
+    const pageParam = req.query.page?.toString().trim() || "";
+    const limitParam = req.query.limit?.toString().trim() || "";
 
     /*
      * =========================================================
@@ -2406,6 +2497,29 @@ router.get("/leave-report", auth, isAdmin, async (req, res) => {
       return res.status(400).json({
         success: false,
         message: "period must be daily, weekly or monthly",
+      });
+    }
+
+    const isPositiveInt = (v) => /^[1-9]\d*$/.test(v);
+
+    if (pageParam && !isPositiveInt(pageParam)) {
+      return res.status(400).json({
+        success: false,
+        message: "page must be a positive number",
+      });
+    }
+
+    if (limitParam && !isPositiveInt(limitParam)) {
+      return res.status(400).json({
+        success: false,
+        message: "limit must be a positive number",
+      });
+    }
+
+    if (search.length > 100) {
+      return res.status(400).json({
+        success: false,
+        message: "search is too long",
       });
     }
 
@@ -2567,7 +2681,43 @@ router.get("/leave-report", auth, isAdmin, async (req, res) => {
 
     /*
      * =========================================================
-     * LIST (no pagination)
+     * COUNT (for pagination totals)
+     * =========================================================
+     */
+
+    const { rows: countRows } = await db.query(
+      `SELECT COUNT(*)::INT AS total ${fromClause} WHERE ${where}`,
+      params,
+    );
+    const total = countRows[0]?.total ?? 0;
+
+    /*
+     * =========================================================
+     * PAGING
+     * No limit means "return everything" (kept for existing callers)
+     * =========================================================
+     */
+
+    const pageSize = limitParam
+      ? Math.min(Number(limitParam), LEAVE_MAX_LIMIT)
+      : null;
+    const currentPage = pageParam ? Number(pageParam) : 1;
+    const totalPages = pageSize
+      ? Math.ceil(total / pageSize)
+      : total
+        ? 1
+        : 0;
+
+    const listParams = [...params];
+    let pagingSql = "";
+    if (pageSize) {
+      listParams.push(pageSize, (currentPage - 1) * pageSize);
+      pagingSql = `LIMIT $${listParams.length - 1} OFFSET $${listParams.length}`;
+    }
+
+    /*
+     * =========================================================
+     * LIST
      * =========================================================
      */
 
@@ -2587,9 +2737,13 @@ router.get("/leave-report", auth, isAdmin, async (req, res) => {
         TRIM(CONCAT_WS(' ', ap.pr_first_name, ap.pr_last_name)) AS approved_by
       ${fromClause}
       WHERE ${where}
-      ORDER BY lr.lr_from_date DESC, TRIM(employee.or_emp_id::TEXT) ASC
+      ORDER BY
+        lr.lr_from_date DESC,
+        TRIM(employee.or_emp_id::TEXT) ASC,
+        lr.lr_leave_request_id DESC
+      ${pagingSql}
       `,
-      params,
+      listParams,
     );
 
     const data = rows.map((row) => ({
@@ -2611,8 +2765,15 @@ router.get("/leave-report", auth, isAdmin, async (req, res) => {
       message: "Leave report fetched successfully",
       period,
       range: { from: rangeStart, to: rangeEnd },
-      total_records: data.length,
+      total_records: total,
       data,
+      pagination: {
+        page: currentPage,
+        limit: pageSize,
+        total,
+        totalRecords: total,
+        totalPages,
+      },
     });
   } catch (error) {
     console.error("Leave report error:", error);
@@ -2622,6 +2783,5 @@ router.get("/leave-report", auth, isAdmin, async (req, res) => {
     });
   }
 });
-
 
 module.exports = router;
