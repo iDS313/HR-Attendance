@@ -8,6 +8,10 @@ module.exports = (sequelize, DataTypes) => {
         autoIncrement: true,
         allowNull: false,
       },
+        shift_id: {
+        type: DataTypes.INTEGER,
+        allowNull: true,
+      },
 
       attendance_date: {
         type: DataTypes.DATEONLY,
