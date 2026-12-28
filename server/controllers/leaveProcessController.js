@@ -407,8 +407,48 @@ function formatDDMMYYYY(dateStr) {
   const [year, month, day] = dateStr.split("-");
   return `${day}-${month}-${year}`;
 }
+const validatePastLeaveDates = async (client, empId, fromDate, toDate, isHalfDay) => {
+  const { rows } = await client.query(
+    `SELECT TO_CHAR(d.day, 'DD-MM-YYYY') AS date_text,
+            LOWER(TRIM(s.status_name)) AS status
+     FROM generate_series(
+            $2::date,
+            LEAST($3::date, (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::date - 1),
+            INTERVAL '1 day'
+          ) AS d(day)
+     LEFT JOIN public.daily_attendance da
+       ON da.emp_id = TRIM($1)
+      AND da.attendance_date = d.day::date
+      AND da.is_current = TRUE
+     LEFT JOIN public.attendence_status s ON s.id = da.status_id
+     ORDER BY d.day`,
+    [empId, fromDate, toDate]
+  );
 
+  const fail = (message) => {
+    const error = new Error(message);
+    error.statusCode = 400;
+    throw error;
+  };
+
+  for (const { date_text, status } of rows) {
+    // non-working days inside a range don't block it
+    if (status === "holiday" || status === "weekly off") continue;
+
+    if (status === "absent") continue;
+
+    if (status === "half day") {
+      if (!isHalfDay) fail(`Only half-day leave can be applied for ${date_text}.`);
+      continue;
+    }
+
+    fail(
+      `Leave cannot be applied for ${date_text}. You has already marked attendance as '${status}'.`
+    );
+  }
+};
 exports.applyLeave = async (req, res) => {
+  console.log("applyLeave called with body:", req.body);
   try {
     const prId = getLoggedInPrId(req);
     const { leave_type_id, from_date, to_date, reason } = req.body;
@@ -509,7 +549,13 @@ exports.applyLeave = async (req, res) => {
       await ensureEmployeeQuota(client, prId, year, prId);
 
       const pendingStatusId = await getLeaveStatusId(client, "Pending");
-
+      await validatePastLeaveDates(
+  client,
+  employeeDetails.or_emp_id,
+  from_date,
+  to_date,
+  half.isHalfDay
+);
     const overlapResult = await client.query(
   `SELECT lr.lr_leave_request_id,
           TO_CHAR(lr.lr_from_date, 'YYYY-MM-DD') AS lr_from_date,
@@ -754,7 +800,7 @@ console.log(`[LEAVE EMAIL SENT] Request=${request.request_id} Manager=${manager.
 
     return successResponse(res, 200, result, "Leave applied successfully.");
   } catch (error) {
-    return handleDbError(res, error);
+    if (error.statusCode) return errorResponse(res, error.message, error.statusCode, error.code);
   }
 };
 
