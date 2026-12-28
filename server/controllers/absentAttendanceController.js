@@ -96,6 +96,54 @@ const buildSearchCondition = async (search) => {
     };
 };
 
+// Looks up the shift stored on weekly_attendance for each (employee, date) pair
+const getShiftMap = async (rows) => {
+    const map = new Map();
+
+    const empIds = [
+        ...new Set(rows.map((r) => String(r.absent_attendance_emp_id ?? "").trim()).filter(Boolean)),
+    ];
+    const dates = [
+        ...new Set(rows.map((r) => r.absent_attendance_attendance_date).filter(Boolean)),
+    ];
+
+    if (!empIds.length || !dates.length) return map;
+
+    const shifts = await db.sequelize.query(
+        `
+        SELECT
+            TRIM(wa.emp_id)                       AS emp_id,
+            wa.attendance_date::TEXT              AS date,
+            sm.sm_shift_id                        AS shift_id,
+            sm.sm_shift_code                      AS code,
+            sm.sm_shift_name                      AS name,
+            TO_CHAR(sm.sm_start_time, 'HH24:MI')  AS start_time,
+            TO_CHAR(sm.sm_end_time,   'HH24:MI')  AS end_time
+        FROM public.weekly_attendance wa
+        INNER JOIN public.shift_master sm
+            ON sm.sm_shift_id = wa.shift_id
+        WHERE wa.is_current = TRUE
+          AND TRIM(wa.emp_id) IN (:empIds)
+          AND wa.attendance_date IN (:dates)
+        `,
+        {
+            replacements: { empIds, dates },
+            type: db.sequelize.QueryTypes.SELECT,
+        },
+    );
+
+    shifts.forEach((s) => {
+        map.set(`${s.emp_id}|${s.date}`, {
+            shift_id: s.shift_id,
+            code: s.code,
+            name: s.name,
+            start_time: s.start_time,
+            end_time: s.end_time,
+        });
+    });
+
+    return map;
+};
 // GET /api/absent-attendance
 // Query: page, limit, fromDate, toDate, search, absent_attendance_pr_id
 const getAbsentAttendance = async (req, res) => {
@@ -159,9 +207,21 @@ const getAbsentAttendance = async (req, res) => {
             })
         ]);
 
+        // Attach the shift for each row (only the current page is looked up)
+        const plainRows = rows.map((r) => r.get({ plain: true }));
+        const shiftMap = await getShiftMap(plainRows);
+
+        const data = plainRows.map((r) => ({
+            ...r,
+            shift:
+                shiftMap.get(
+                    `${String(r.absent_attendance_emp_id ?? "").trim()}|${r.absent_attendance_attendance_date}`,
+                ) ?? null,
+        }));
+
         return res.status(200).json({
             success: true,
-            data: rows,
+            data,
             pagination: {
                 page: currentPage,
                 limit: pageSize,
