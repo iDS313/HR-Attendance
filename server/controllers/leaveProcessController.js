@@ -450,10 +450,14 @@ function formatDDMMYYYY(dateStr) {
 const validatePastLeaveDates = async (client, empId, fromDate, toDate, isHalfDay) => {
   const { rows } = await client.query(
     `SELECT TO_CHAR(d.day, 'DD-MM-YYYY') AS date_text,
-            LOWER(TRIM(s.status_name)) AS status
-     FROM generate_series(
+            d.day::date = t.today AS is_today,
+            LOWER(TRIM(s.status_name)) AS status,
+            da.punch_in IS NOT NULL AS has_punch_in,
+            da.punch_in IS NOT NULL AND da.punch_out IS NULL AS is_single_punch
+     FROM (SELECT (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::date AS today) t
+     CROSS JOIN LATERAL generate_series(
             $2::date,
-            LEAST($3::date, (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::date - 1),
+            LEAST($3::date, t.today),
             INTERVAL '1 day'
           ) AS d(day)
      LEFT JOIN public.daily_attendance da
@@ -471,19 +475,22 @@ const validatePastLeaveDates = async (client, empId, fromDate, toDate, isHalfDay
     throw error;
   };
 
-  for (const { date_text, status } of rows) {
-    // non-working days inside a range don't block it
+  for (const row of rows) {
+    const { date_text, status } = row;
+
     if (status === "holiday" || status === "weekly off") continue;
-
     if (status === "absent") continue;
+    // today with no punch yet
+    if (row.is_today && !row.has_punch_in) continue;
 
-    if (status === "half day") {
+    // today with a single punch, or a half-day attendance: half-day leave only
+    if ((row.is_today && row.is_single_punch) || status === "half day") {
       if (!isHalfDay) fail(`Only half-day leave can be applied for ${date_text}.`);
       continue;
     }
 
     fail(
-      `Leave cannot be applied for ${date_text}. You has already marked attendance as '${status}'.`
+      `Leave cannot be applied for ${date_text}. Attendance is already marked as '${status || "not available"}'.`
     );
   }
 };
@@ -838,8 +845,9 @@ console.log(`[LEAVE EMAIL SENT] Request=${request.request_id} Manager=${manager?
 
     return successResponse(res, 200, result, "Leave applied successfully.");
   } catch (error) {
-    if (error.statusCode) return errorResponse(res, error.message, error.statusCode, error.code);
-  }
+  if (error.statusCode) return errorResponse(res, error.statusCode, error.message, error.code);
+  return handleDbError(res, error);
+}
 };
 
 exports.getMyLeaveRequests = async (req, res) => {
@@ -3417,35 +3425,67 @@ async function processLeaveApprovalAction(req, res, action) {
         throw error;
       }
 
-      const approvalResult = action === "approve"
-        ? await approvalService.processApproval({
-            requestTypeCode: "LEAVE",
-            requestId,
-            approverPrId,
-            remarks,
-            transaction,
-          })
-        : await approvalService.processRejection({
-            requestTypeCode: "LEAVE",
-            requestId,
-            approverPrId,
-            remarks,
-            transaction,
-          });
-      return approvalResult;
+      // Block approval if the employee is marked Present on any leave date
+      if (action === "approve") {
+  const blockedDays = await sequelize.query(
+    `SELECT TO_CHAR(d.day, 'DD-MM-YYYY') AS date_text,
+            s.status_name AS status
+       FROM public.leave_requests lr
+       JOIN public.organizations o ON o.pr_id = lr.lr_pr_id
+       CROSS JOIN LATERAL generate_series(
+              lr.lr_from_date::date,
+              lr.lr_to_date::date,
+              INTERVAL '1 day'
+            ) AS d(day)
+       LEFT JOIN public.daily_attendance da
+         ON da.emp_id = TRIM(o.or_emp_id)
+        AND da.attendance_date = d.day::date
+        AND da.is_current = TRUE
+       LEFT JOIN public.attendence_status s ON s.id = da.status_id
+      WHERE lr.lr_leave_request_id = $1
+        AND CASE
+              /* past dates: only Absent or Half Day */
+              WHEN d.day::date < (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::date
+                THEN COALESCE(LOWER(TRIM(s.status_name)), '')
+                     NOT IN ('absent', 'half day', 'holiday', 'weekly off')
+              /* today and future: block only if Present */
+              ELSE COALESCE(LOWER(TRIM(s.status_name)), '') = 'present'
+            END
+      ORDER BY d.day`,
+    { bind: [requestId], transaction, type: QueryTypes.SELECT }
+  );
+
+  if (blockedDays.length) {
+    const details = blockedDays
+      .map((d) => `${d.date_text} (${d.status || "no attendance record"})`)
+      .join(", ");
+    const error = new Error(`Leave cannot be approved. Attendance on: ${details}.`);
+    error.statusCode = 409;
+    throw error;
+  }
+}
+
+      const params = {
+        requestTypeCode: "LEAVE",
+        requestId,
+        approverPrId,
+        remarks,
+        transaction,
+      };
+
+      return action === "approve"
+        ? approvalService.processApproval(params)
+        : approvalService.processRejection(params);
     });
 
-    const final = action === "approve" ? result.finalApproved : result.outcome === "REJECTED";
-    return successResponse(
-      res,
-      200,
+    const message =
       action === "reject"
         ? "Leave request rejected."
-        : final
+        : result.finalApproved
           ? "Leave approved successfully."
-          : "Approval recorded; workflow continues.",
-      result
-    );
+          : "Approval recorded; workflow continues.";
+
+    return successResponse(res, 200, result, message);
   } catch (error) {
     if (error.statusCode) return errorResponse(res, error.statusCode, error.message, error.code);
     return handleDbError(res, error);
