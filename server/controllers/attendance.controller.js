@@ -1020,7 +1020,7 @@ exports.getTodayOrganizationAttendance = async (req, res) => {
         ON ast.id = da.status_id
         AND COALESCE(ast.is_active, TRUE) = TRUE
 
-      WHERE ${commonWhere}
+      WHERE ${listWhere}
     `;
 
     const [countRow] = await sequelize.query(countQuery, {
@@ -1298,7 +1298,7 @@ exports.getTodayOrganizationAttendance = async (req, res) => {
       LEFT JOIN public.shift_master sm
         ON sm.sm_shift_id = da.shift_id
 
-      WHERE ${commonWhere}
+      WHERE ${listWhere}
 
       ORDER BY TRIM(o.or_emp_id) ASC
 
