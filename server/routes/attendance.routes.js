@@ -514,33 +514,36 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
     const searchTerm = search && search.trim() ? search.trim() : null;
     const isTimeSearch = !!searchTerm && searchTerm.includes(":");
 
-    /*
-     * =========================================================
-     * DATE HELPERS
-     * =========================================================
-     */
+    // =========================================================
+    // DATE HELPERS
+    // =========================================================
 
     const DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
     const WEEK_SPAN_DAYS = 7;
 
     const isValidYmd = (value) => {
       if (!DATE_REGEX.test(value)) return false;
+
       const d = new Date(`${value}T00:00:00Z`);
-      return !isNaN(d.getTime()) && d.toISOString().slice(0, 10) === value;
+
+      return (
+        !isNaN(d.getTime()) &&
+        d.toISOString().slice(0, 10) === value
+      );
     };
 
-    // Adds (or subtracts) days from a YYYY-MM-DD string, without timezone shift.
+    // Add or subtract days without timezone shift.
     const shiftYmd = (value, days) => {
       const d = new Date(`${value}T00:00:00Z`);
+
       d.setUTCDate(d.getUTCDate() + days);
+
       return d.toISOString().slice(0, 10);
     };
 
-    /*
-     * =========================================================
-     * TODAY (IST) AS YYYY-MM-DD
-     * =========================================================
-     */
+    // =========================================================
+    // TODAY (IST)
+    // =========================================================
 
     const { rows: todayRows } = await db.query(`
       SELECT TO_CHAR(
@@ -551,12 +554,10 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
 
     const istToday = todayRows[0].today;
 
-    /*
-     * =========================================================
-     * RESOLVE DATE RANGE
-     * Priority: weekStart + weekEnd > date > default (last 7 days)
-     * =========================================================
-     */
+    // =========================================================
+    // RESOLVE DATE RANGE
+    // Priority: weekStart + weekEnd > date > last 7 days
+    // =========================================================
 
     let fromDate;
     let today;
@@ -565,30 +566,36 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
       if (!weekStart || !weekEnd) {
         return res.status(400).json({
           success: false,
-          message: "Both weekStart and weekEnd are required together",
+          message:
+            "Both weekStart and weekEnd are required together",
         });
       }
 
       if (!isValidYmd(weekStart) || !isValidYmd(weekEnd)) {
         return res.status(400).json({
           success: false,
-          message: "weekStart and weekEnd must be valid YYYY-MM-DD dates",
+          message:
+            "weekStart and weekEnd must be valid YYYY-MM-DD dates",
         });
       }
 
       if (weekStart > weekEnd) {
         return res.status(400).json({
           success: false,
-          message: "weekStart must be before or equal to weekEnd",
+          message:
+            "weekStart must be before or equal to weekEnd",
         });
       }
 
       const MAX_RANGE_DAYS = 31;
+
       const rangeDays =
         Math.round(
-          (new Date(`${weekEnd}T00:00:00Z`) -
-            new Date(`${weekStart}T00:00:00Z`)) /
-          (1000 * 60 * 60 * 24),
+          (
+            new Date(`${weekEnd}T00:00:00Z`) -
+            new Date(`${weekStart}T00:00:00Z`)
+          ) /
+            (1000 * 60 * 60 * 24),
         ) + 1;
 
       if (rangeDays > MAX_RANGE_DAYS) {
@@ -615,20 +622,24 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
         });
       }
 
-      // The selected date is the last day of the 7-day week.
       today = date;
-      fromDate = shiftYmd(date, -(WEEK_SPAN_DAYS - 1));
+
+      fromDate = shiftYmd(
+        date,
+        -(WEEK_SPAN_DAYS - 1),
+      );
     } else {
       today = istToday;
-      fromDate = shiftYmd(istToday, -(WEEK_SPAN_DAYS - 1));
+
+      fromDate = shiftYmd(
+        istToday,
+        -(WEEK_SPAN_DAYS - 1),
+      );
     }
 
-
-    /*
-     * =========================================================
-     * COUNT ACTIVE EMPLOYEES
-     * =========================================================
-     */
+    // =========================================================
+    // COUNT ACTIVE EMPLOYEES
+    // =========================================================
 
     const countQuery = `
       SELECT COUNT(DISTINCT o.or_id) AS total
@@ -649,13 +660,14 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
 
     const countResult = await db.query(countQuery);
 
-    const totalItems = parseInt(countResult.rows[0].total, 10);
+    const totalItems = parseInt(
+      countResult.rows[0].total,
+      10,
+    );
 
-    /*
-     * =========================================================
-     * ATTENDANCE SUMMARY (for the selected end date)
-     * =========================================================
-     */
+    // =========================================================
+    // ATTENDANCE SUMMARY FOR SELECTED END DATE
+    // =========================================================
 
     const todayAttendanceQuery = `
       WITH active_employees AS (
@@ -685,7 +697,7 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
         FROM public.weekly_attendance wa
 
         WHERE wa.attendance_date = $1::DATE
-          AND wa.is_current = TRUE   -- row versioning: current version only
+          AND wa.is_current = TRUE
       )
 
       SELECT
@@ -701,7 +713,7 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
         COUNT(
           CASE
             WHEN ta.punch_in IS NOT NULL
-             AND ta.punch_out IS NULL
+              AND ta.punch_out IS NULL
             THEN 1
           END
         ) AS working,
@@ -719,8 +731,10 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
         ON ta.emp_id = a.emp_id;
     `;
 
-    const todayAttendanceResult = await db.query(todayAttendanceQuery, [today]);
-    
+    const todayAttendanceResult = await db.query(
+      todayAttendanceQuery,
+      [today],
+    );
 
     const todaySummary = {
       totalEmployees: parseInt(
@@ -728,18 +742,25 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
         10,
       ),
 
-      present: parseInt(todayAttendanceResult.rows[0].present, 10),
+      present: parseInt(
+        todayAttendanceResult.rows[0].present,
+        10,
+      ),
 
-      working: parseInt(todayAttendanceResult.rows[0].working, 10),
+      working: parseInt(
+        todayAttendanceResult.rows[0].working,
+        10,
+      ),
 
-      absent: parseInt(todayAttendanceResult.rows[0].absent, 10),
+      absent: parseInt(
+        todayAttendanceResult.rows[0].absent,
+        10,
+      ),
     };
 
-    /*
-     * =========================================================
-     * WEEKLY ATTENDANCE
-     * =========================================================
-     */
+    // =========================================================
+    // WEEKLY ATTENDANCE QUERY
+    // =========================================================
 
     const query = `
       WITH calendar AS (
@@ -828,9 +849,7 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
         wa.punch_in,
         wa.punch_out,
 
-        /*
-         * Raw seconds
-         */
+        -- Raw seconds
         COALESCE(
           EXTRACT(
             EPOCH FROM wa.total_hours
@@ -838,9 +857,7 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
           0
         )::BIGINT AS total_seconds,
 
-        /*
-         * Total working hours
-         */
+        -- Total working hours
         CASE
           WHEN wa.total_hours IS NULL THEN
             '00:00'
@@ -870,9 +887,7 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
             )
         END AS total_hours,
 
-        /*
-         * Expected hours
-         */
+        -- Expected hours
         CASE
           WHEN wa.expected_hours IS NULL THEN
             '09:00'
@@ -907,22 +922,16 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
         wa.early_go,
         wa.is_early_gone,
 
-        /*
-         * Row versioning: regularization info of the current version
-         */
+        -- Regularization info
         wa.is_regularized,
         wa.regularization_id,
 
-        /*
-         * Attendance status
-         */
+        -- Attendance status
         wa.status_id,
 
         ast.status_name AS status,
 
-        /*
-         * Status colors from attendence_status table
-         */
+        -- Status colors
         COALESCE(
           NULLIF(
             TRIM(ast.background_color),
@@ -939,19 +948,32 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
           '#FFFFFF'
         ) AS font_color,
 
-        /*
-         * SHIFT (stored on the attendance row for that date)
-         */
+        -- SHIFT DETAILS
         wa.shift_id,
-        sm.sm_shift_code                      AS shift_code,
-        sm.sm_shift_name                      AS shift_name,
-        TO_CHAR(sm.sm_start_time, 'HH24:MI')  AS shift_start_time,
-        TO_CHAR(sm.sm_end_time,   'HH24:MI')  AS shift_end_time,
-        sm.sm_expected_hours                  AS shift_expected_hours,
-        sm.sm_half_day_hours                  AS shift_half_day_hours,
-        sm.sm_grace_in_minutes                AS shift_grace_in_minutes,
-        sm.sm_grace_out_minutes               AS shift_grace_out_minutes,
-        sm.sm_is_overnight                    AS shift_is_overnight
+
+        sm.sm_shift_code AS shift_code,
+
+        sm.sm_shift_name AS shift_name,
+
+        TO_CHAR(
+          sm.sm_start_time,
+          'HH24:MI'
+        ) AS shift_start_time,
+
+        TO_CHAR(
+          sm.sm_end_time,
+          'HH24:MI'
+        ) AS shift_end_time,
+
+        sm.sm_expected_hours AS shift_expected_hours,
+
+        sm.sm_half_day_hours AS shift_half_day_hours,
+
+        sm.sm_grace_in_minutes AS shift_grace_in_minutes,
+
+        sm.sm_grace_out_minutes AS shift_grace_out_minutes,
+
+        sm.sm_is_overnight AS shift_is_overnight
 
       FROM employees e
 
@@ -962,13 +984,8 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
 
         AND wa.attendance_date = c.date_only
 
-        /* row versioning: current version only */
         AND wa.is_current = TRUE
 
-      /*
-       * Map weekly_attendance.status_id
-       * to attendence_status.id
-       */
       LEFT JOIN public.attendence_status ast
         ON ast.id = wa.status_id
 
@@ -977,9 +994,6 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
           TRUE
         ) = TRUE
 
-      /*
-       * Shift assigned for that date
-       */
       LEFT JOIN public.shift_master sm
         ON sm.sm_shift_id = wa.shift_id
 
@@ -1035,35 +1049,42 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
         e.emp_id;
     `;
 
-    const searchLike = searchTerm ? `%${searchTerm}%` : null;
+    const searchLike = searchTerm
+      ? `%${searchTerm}%`
+      : null;
 
-    const timeSearch = isTimeSearch ? `%${searchTerm}%` : "%";
+    const timeSearch = isTimeSearch
+      ? `%${searchTerm}%`
+      : "%";
 
     const { rows } = await db.query(query, [
-      fromDate, // $1
-      today, // $2
-      offset, // $3
-      limitInt, // $4
-      searchTerm, // $5
-      isTimeSearch, // $6
-      searchLike, // $7
-      timeSearch, // $8
+      fromDate,
+      today,
+      offset,
+      limitInt,
+      searchTerm,
+      isTimeSearch,
+      searchLike,
+      timeSearch,
     ]);
 
-    console.log("Weekly attendance rows fetched:", rows.length);
+    console.log(
+      "Weekly attendance rows fetched:",
+      rows.length,
+    );
 
-    /*
-     * =========================================================
-     * FORMAT HELPER
-     * =========================================================
-     */
+    // =========================================================
+    // FORMAT HELPER
+    // =========================================================
 
     function formatSecondsToHHMM(totalSeconds) {
       const safeSeconds = Number(totalSeconds) || 0;
 
       const hours = Math.floor(safeSeconds / 3600);
 
-      const minutes = Math.floor((safeSeconds % 3600) / 60);
+      const minutes = Math.floor(
+        (safeSeconds % 3600) / 60,
+      );
 
       return `${String(hours).padStart(
         2,
@@ -1071,46 +1092,68 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
       )}:${String(minutes).padStart(2, "0")}`;
     }
 
-    /*
-     * Build the shift object (null when no shift was assigned that day)
-     */
+    // =========================================================
+    // BUILD SHIFT OBJECT
+    // SAME STRUCTURE AS getTodayOrganizationAttendance
+    // =========================================================
+
     const buildShift = (row) =>
       row.shift_id
         ? {
             shift_id: row.shift_id,
+
             code: row.shift_code,
+
             name: row.shift_name,
+
             start_time: row.shift_start_time,
+
             end_time: row.shift_end_time,
-            expected_hours: Number(row.shift_expected_hours),
-            half_day_hours: Number(row.shift_half_day_hours),
-            grace_in_minutes: row.shift_grace_in_minutes,
-            grace_out_minutes: row.shift_grace_out_minutes,
-            is_overnight: row.shift_is_overnight,
+
+            expected_hours: Number(
+              row.shift_expected_hours,
+            ),
+
+            half_day_hours: Number(
+              row.shift_half_day_hours,
+            ),
+
+            grace_in_minutes:
+              row.shift_grace_in_minutes,
+
+            grace_out_minutes:
+              row.shift_grace_out_minutes,
+
+            is_overnight:
+              row.shift_is_overnight,
           }
         : null;
 
-    /*
-     * =========================================================
-     * FORMAT ROWS
-     * =========================================================
-     */
+    // =========================================================
+    // FORMAT ROWS
+    // =========================================================
 
     const formattedRows = rows.map((row) => {
       const punchIn = row.punch_in
-        ? new Date(row.punch_in).toLocaleTimeString("en-IN", {
-          hour: "2-digit",
-          minute: "2-digit",
-          hour12: true,
-        })
+        ? new Date(row.punch_in).toLocaleTimeString(
+            "en-IN",
+            {
+              hour: "2-digit",
+              minute: "2-digit",
+              hour12: true,
+            },
+          )
         : "-";
 
       const punchOut = row.punch_out
-        ? new Date(row.punch_out).toLocaleTimeString("en-IN", {
-          hour: "2-digit",
-          minute: "2-digit",
-          hour12: true,
-        })
+        ? new Date(row.punch_out).toLocaleTimeString(
+            "en-IN",
+            {
+              hour: "2-digit",
+              minute: "2-digit",
+              hour12: true,
+            },
+          )
         : "-";
 
       return {
@@ -1140,7 +1183,7 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
 
         is_early_gone: row.is_early_gone,
 
-        // row versioning
+        // Regularization info
         is_regularized: row.is_regularized,
 
         regularization_id: row.regularization_id,
@@ -1149,27 +1192,26 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
 
         status: row.status,
 
-        // shift
+        // Shift
         shift_id: row.shift_id || null,
 
         shift: buildShift(row),
 
-        /*
-         * Colors returned from attendance status master
-         */
-        background_color: row.background_color || "#94A3B8",
+        // Colors
+        background_color:
+          row.background_color || "#94A3B8",
 
-        font_color: row.font_color || "#FFFFFF",
+        font_color:
+          row.font_color || "#FFFFFF",
 
-        profile_image: row.profile_image || "-",
+        profile_image:
+          row.profile_image || "-",
       };
     });
 
-    /*
-     * =========================================================
-     * GROUP BY DATE
-     * =========================================================
-     */
+    // =========================================================
+    // GROUP BY DATE
+    // =========================================================
 
     const grouped = {};
 
@@ -1204,7 +1246,7 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
 
         is_early_gone: row.is_early_gone,
 
-        // row versioning
+        // Regularization
         is_regularized: row.is_regularized,
 
         regularization_id: row.regularization_id,
@@ -1213,37 +1255,32 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
 
         status: row.status,
 
-        // shift
+        // Shift details
         shift_id: row.shift_id,
 
         shift: row.shift,
 
-        /*
-         * Return status colors
-         */
+        // Colors
         background_color: row.background_color,
 
         font_color: row.font_color,
 
-        profile_image: row.profile_image || "-",
+        profile_image:
+          row.profile_image || "-",
       });
     });
 
-    /*
-     * =========================================================
-     * SORT GROUPED DATA BY DATE
-     * =========================================================
-     */
+    // =========================================================
+    // SORT GROUPED DATA BY DATE
+    // =========================================================
 
     const result = Object.values(grouped).sort(
       (a, b) => new Date(b.date) - new Date(a.date),
     );
 
-    /*
-     * =========================================================
-     * TOTAL HOURS WITHIN DATE RANGE
-     * =========================================================
-     */
+    // =========================================================
+    // TOTAL HOURS WITHIN DATE RANGE
+    // =========================================================
 
     const employeeTotalsMap = {};
 
@@ -1256,33 +1293,34 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
         };
       }
 
-      employeeTotalsMap[row.emp_id].total_seconds += row.total_seconds;
+      employeeTotalsMap[row.emp_id].total_seconds +=
+        row.total_seconds;
     });
 
-    const employeeTotals = Object.values(employeeTotalsMap).map((e) => ({
+    const employeeTotals = Object.values(
+      employeeTotalsMap,
+    ).map((e) => ({
       emp_id: e.emp_id,
 
       name: e.name,
 
-      total_hours: formatSecondsToHHMM(e.total_seconds),
+      total_hours: formatSecondsToHHMM(
+        e.total_seconds,
+      ),
     }));
 
-    /*
-     * =========================================================
-     * GRAND TOTAL HOURS
-     * =========================================================
-     */
+    // =========================================================
+    // GRAND TOTAL HOURS
+    // =========================================================
 
     const grandTotalSeconds = formattedRows.reduce(
       (sum, row) => sum + row.total_seconds,
       0,
     );
 
-    /*
-     * =========================================================
-     * RESPONSE
-     * =========================================================
-     */
+    // =========================================================
+    // RESPONSE
+    // =========================================================
 
     return res.status(200).json({
       success: true,
@@ -1291,9 +1329,7 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
 
       data: result,
 
-      /*
-       * Pagination
-       */
+      // Pagination
       totalItems,
 
       page: pageInt,
@@ -1304,20 +1340,21 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
 
       weekEnd: today,
 
-      /*
-       * Existing totals
-       */
+      // Totals
       employeeTotals,
 
-      grandTotalHours: formatSecondsToHHMM(grandTotalSeconds),
+      grandTotalHours: formatSecondsToHHMM(
+        grandTotalSeconds,
+      ),
 
-      /*
-       * Today's attendance summary
-       */
+      // Summary
       todaySummary,
     });
   } catch (error) {
-    console.error("Weekly Attendance API Error:", error);
+    console.error(
+      "Weekly Attendance API Error:",
+      error,
+    );
 
     return res.status(500).json({
       success: false,
@@ -1325,6 +1362,7 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
     });
   }
 });
+
 
 
 router.get("/late-early-report", auth, isAdmin, async (req, res) => {

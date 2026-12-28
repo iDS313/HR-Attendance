@@ -46,29 +46,17 @@ async function linkMissingPunchRecords(transaction) {
 
     const rows = await sequelize.query(
         `UPDATE public.missing_punch_attendance mp
-         SET missing_punch_attendance_leave_request_id = x.leave_id,
+         SET missing_punch_attendance_leave_request_id = NULL,
              missing_punch_attendance_regularization_id = x.ar_id,
              missing_punch_attendance_action_status = x.status_id,
              missing_punch_attendance_updated_at = ${IST_NOW}
          FROM (
-             SELECT m.missing_punch_attendance_record_id AS record_id, l.leave_id, r.ar_id,
-                    CASE WHEN l.leave_id IS NOT NULL OR r.ar_id IS NOT NULL
+             SELECT m.missing_punch_attendance_record_id AS record_id, r.ar_id,
+                    CASE WHEN r.ar_id IS NOT NULL
                          THEN CAST(:takenId AS BIGINT)
                          ELSE CAST(:pendingId AS BIGINT)
                     END AS status_id
              FROM public.missing_punch_attendance m
-             LEFT JOIN LATERAL (
-                 SELECT lr.lr_leave_request_id AS leave_id
-                 FROM public.leave_requests lr
-                 JOIN public.leave_status ls ON ls.ls_leave_status_id = lr.lr_status_id
-                 WHERE lr.lr_pr_id = m.missing_punch_attendance_pr_id
-                   AND m.missing_punch_attendance_attendance_date
-                       BETWEEN lr.lr_from_date::DATE AND lr.lr_to_date::DATE
-                   AND LOWER(ls.ls_leave_status_name) IN ('pending', 'approved')
-                 ORDER BY (LOWER(ls.ls_leave_status_name) = 'approved') DESC,
-                          lr.lr_leave_request_id DESC
-                 LIMIT 1
-             ) l ON TRUE
              LEFT JOIN LATERAL (
                  SELECT ar.ar_id
                  FROM public.attendance_regularization ar
@@ -80,7 +68,7 @@ async function linkMissingPunchRecords(transaction) {
              ) r ON TRUE
          ) x
          WHERE mp.missing_punch_attendance_record_id = x.record_id
-           AND (mp.missing_punch_attendance_leave_request_id IS DISTINCT FROM x.leave_id
+           AND (mp.missing_punch_attendance_leave_request_id IS NOT NULL
              OR mp.missing_punch_attendance_regularization_id IS DISTINCT FROM x.ar_id
              OR mp.missing_punch_attendance_action_status IS DISTINCT FROM x.status_id)
          RETURNING mp.missing_punch_attendance_record_id`,
@@ -92,7 +80,6 @@ async function linkMissingPunchRecords(transaction) {
     );
     return rows.length;
 }
-
 /** No arguments -> yesterday only. Today is never included. */
 async function syncMissingPunchAttendance({ fromDate = null, toDate = null } = {}) {
     return sequelize.transaction(async (transaction) => {
@@ -104,21 +91,42 @@ async function syncMissingPunchAttendance({ fromDate = null, toDate = null } = {
             AND ${column} <= LEAST(COALESCE(CAST(:toDate AS DATE), ${YESTERDAY}), ${YESTERDAY})`;
         const options = { replacements, type: QueryTypes.SELECT, transaction };
 
-        // 1. Insert new Single Punch rows (reactivate / refresh if Single Punch again)
+        // 1. Insert / refresh Single Punch rows with shift details
         const saved = await sequelize.query(
             `INSERT INTO public.missing_punch_attendance AS mp (
                 missing_punch_attendance_pr_id, missing_punch_attendance_emp_id,
                 missing_punch_attendance_attendance_date, missing_punch_attendance_daily_attendance_id,
                 missing_punch_attendance_available_punch, missing_punch_attendance_action_status,
                 missing_punch_attendance_is_active,
-                missing_punch_attendance_created_at, missing_punch_attendance_updated_at
+                missing_punch_attendance_created_at, missing_punch_attendance_updated_at,
+                missing_punch_attendance_shift_id, missing_punch_attendance_shift_code,
+                missing_punch_attendance_shift_name, missing_punch_attendance_shift_start,
+                missing_punch_attendance_shift_end, missing_punch_attendance_day_status_id
              )
              SELECT DISTINCT ON (da.emp_id, da.attendance_date)
                 o.pr_id, da.emp_id, da.attendance_date, da.${DAILY_PK},
                 COALESCE(da.punch_in, da.punch_out), CAST(:pendingId AS BIGINT),
-                TRUE, ${IST_NOW}, ${IST_NOW}
+                TRUE, ${IST_NOW}, ${IST_NOW},
+                sm.sm_shift_id, sm.sm_shift_code, sm.sm_shift_name,
+                sm.sm_start_time, sm.sm_end_time, smd.smd_attendance_status_id
              FROM public.daily_attendance da
              LEFT JOIN public.organizations o ON TRIM(o.or_emp_id) = da.emp_id
+             LEFT JOIN LATERAL (
+                 SELECT esr.esr_shift_id
+                 FROM public.employee_shift_roster esr
+                 WHERE esr.esr_pr_id = o.pr_id
+                   AND esr.esr_isactive = TRUE
+                   AND da.attendance_date >= esr.esr_effective_from
+                   AND (esr.esr_effective_to IS NULL OR da.attendance_date <= esr.esr_effective_to)
+                 ORDER BY (esr.esr_assignment_type = 'MANUAL') DESC,
+                          esr.esr_effective_from DESC, esr.esr_roster_id DESC
+                 LIMIT 1
+             ) ros ON TRUE
+             LEFT JOIN public.shift_master sm ON sm.sm_shift_id = ros.esr_shift_id
+             LEFT JOIN public.shift_master_days smd
+                    ON smd.smd_shift_id = sm.sm_shift_id
+                   AND smd.smd_day_of_week = EXTRACT(DOW FROM da.attendance_date)
+                   AND smd.smd_isactive = TRUE
              WHERE da.is_current = TRUE
                AND ${isSinglePunch('da')}
                AND ${range('da.attendance_date')}
@@ -128,19 +136,22 @@ async function syncMissingPunchAttendance({ fromDate = null, toDate = null } = {
                 missing_punch_attendance_pr_id = EXCLUDED.missing_punch_attendance_pr_id,
                 missing_punch_attendance_daily_attendance_id = EXCLUDED.missing_punch_attendance_daily_attendance_id,
                 missing_punch_attendance_available_punch = EXCLUDED.missing_punch_attendance_available_punch,
+                missing_punch_attendance_shift_id = EXCLUDED.missing_punch_attendance_shift_id,
+                missing_punch_attendance_shift_code = EXCLUDED.missing_punch_attendance_shift_code,
+                missing_punch_attendance_shift_name = EXCLUDED.missing_punch_attendance_shift_name,
+                missing_punch_attendance_shift_start = EXCLUDED.missing_punch_attendance_shift_start,
+                missing_punch_attendance_shift_end = EXCLUDED.missing_punch_attendance_shift_end,
+                missing_punch_attendance_day_status_id = EXCLUDED.missing_punch_attendance_day_status_id,
                 missing_punch_attendance_is_active = TRUE,
                 missing_punch_attendance_updated_at = ${IST_NOW}
-             WHERE mp.missing_punch_attendance_is_active = FALSE
-                OR mp.missing_punch_attendance_daily_attendance_id IS DISTINCT FROM EXCLUDED.missing_punch_attendance_daily_attendance_id
-                OR mp.missing_punch_attendance_available_punch IS DISTINCT FROM EXCLUDED.missing_punch_attendance_available_punch
              RETURNING missing_punch_attendance_record_id`,
             options
         );
 
-        // 2. Attach leave / regularization ids and set Pending / Taken
+        // 2. Link regularization and set Pending / Taken
         const linked = await linkMissingPunchRecords(transaction);
 
-        // 3. Deactivate days no longer Single Punch that have no request or action
+        // 3. Deactivate days no longer Single Punch that have no regularization
         const deactivated = await sequelize.query(
             `UPDATE public.missing_punch_attendance mp
              SET missing_punch_attendance_is_active = FALSE,
@@ -151,7 +162,6 @@ async function syncMissingPunchAttendance({ fromDate = null, toDate = null } = {
                AND da.is_current = TRUE
                AND NOT ${isSinglePunch('da')}
                AND mp.missing_punch_attendance_is_active = TRUE
-               AND mp.missing_punch_attendance_leave_request_id IS NULL
                AND mp.missing_punch_attendance_regularization_id IS NULL
                AND ${range('mp.missing_punch_attendance_attendance_date')}
              RETURNING mp.missing_punch_attendance_record_id`,
