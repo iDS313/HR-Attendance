@@ -15,6 +15,12 @@ module.exports = (sequelize, DataTypes) => {
             half_day_attendance_action_status: { type: DataTypes.INTEGER },
             half_day_attendance_leave_request_id: { type: DataTypes.BIGINT },
             half_day_attendance_regularization_id: { type: DataTypes.BIGINT },
+            half_day_attendance_shift_id: { type: DataTypes.INTEGER },
+            half_day_attendance_shift_code: { type: DataTypes.STRING(50) },
+            half_day_attendance_shift_name: { type: DataTypes.STRING(100) },
+            half_day_attendance_shift_start: { type: DataTypes.TIME },
+            half_day_attendance_shift_end: { type: DataTypes.TIME },
+            half_day_attendance_day_status_id: { type: DataTypes.INTEGER },
             half_day_attendance_is_active: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: true },
             half_day_attendance_created_at: { type: DataTypes.DATE },
             half_day_attendance_updated_at: { type: DataTypes.DATE }
