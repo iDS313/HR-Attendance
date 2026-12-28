@@ -624,324 +624,192 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
     }
 
 
-    /*
+       /*
      * =========================================================
-     * COUNT ACTIVE EMPLOYEES
-     * =========================================================
-     */
-
-    const countQuery = `
-      SELECT COUNT(DISTINCT o.or_id) AS total
-
-      FROM public.organizations o
-
-      INNER JOIN public.personal p
-        ON p.pr_id = o.pr_id
-
-      WHERE o.or_emp_id IS NOT NULL
-        AND TRIM(o.or_emp_id) <> ''
-
-        AND COALESCE(
-          o.or_is_active,
-          FALSE
-        ) = TRUE
-    `;
-
-    const countResult = await db.query(countQuery);
-
-    const totalItems = parseInt(countResult.rows[0].total, 10);
-
-    /*
-     * =========================================================
-     * ATTENDANCE SUMMARY (for the selected end date)
+     * FILTERS + SHARED CTEs
      * =========================================================
      */
 
-    const todayAttendanceQuery = `
-      WITH active_employees AS (
-        SELECT DISTINCT
-          TRIM(o.or_emp_id) AS emp_id
+    const statusId = parseInt(req.query.status_id, 10) || null;
 
-        FROM public.organizations o
+    const absentIdSql = `(SELECT id FROM public.attendence_status WHERE status_name = 'Absent' LIMIT 1)`;
 
-        INNER JOIN public.personal p
-          ON p.pr_id = o.pr_id
+    // $1 fromDate, $2 today, $3 istToday, $4 searchTerm, $5 search pattern, $6 statusId
+    const baseParams = [
+      fromDate,
+      today,
+      istToday,
+      searchTerm,
+      searchTerm ? `%${searchTerm}%` : null,
+      statusId,
+    ];
 
-        WHERE o.or_emp_id IS NOT NULL
-          AND TRIM(o.or_emp_id) <> ''
-
-          AND COALESCE(
-            o.or_is_active,
-            FALSE
-          ) = TRUE
-      ),
-
-      today_attendance AS (
-        SELECT DISTINCT
-          TRIM(wa.emp_id) AS emp_id,
-          wa.punch_in,
-          wa.punch_out
-
-        FROM public.weekly_attendance wa
-
-        WHERE wa.attendance_date = $1::DATE
-          AND wa.is_current = TRUE   -- row versioning: current version only
-      )
-
-      SELECT
-        COUNT(a.emp_id) AS total_employees,
-
-        COUNT(
-          CASE
-            WHEN ta.punch_in IS NOT NULL
-            THEN 1
-          END
-        ) AS present,
-
-        COUNT(
-          CASE
-            WHEN ta.punch_in IS NOT NULL
-             AND ta.punch_out IS NULL
-            THEN 1
-          END
-        ) AS working,
-
-        COUNT(
-          CASE
-            WHEN ta.punch_in IS NULL
-            THEN 1
-          END
-        ) AS absent
-
-      FROM active_employees a
-
-      LEFT JOIN today_attendance ta
-        ON ta.emp_id = a.emp_id;
-    `;
-
-    const todayAttendanceResult = await db.query(todayAttendanceQuery, [today]);
-    
-
-    const todaySummary = {
-      totalEmployees: parseInt(
-        todayAttendanceResult.rows[0].total_employees,
-        10,
-      ),
-
-      present: parseInt(todayAttendanceResult.rows[0].present, 10),
-
-      working: parseInt(todayAttendanceResult.rows[0].working, 10),
-
-      absent: parseInt(todayAttendanceResult.rows[0].absent, 10),
-    };
-
-    /*
-     * =========================================================
-     * WEEKLY ATTENDANCE
-     * =========================================================
-     */
-
-    const query = `
+    const baseCtes = `
       WITH calendar AS (
-        SELECT
-          generate_series(
-            $1::DATE,
-            $2::DATE,
-            INTERVAL '1 day'
-          )::DATE AS date_only
+        SELECT generate_series($1::DATE, $2::DATE, INTERVAL '1 day')::DATE AS date_only
       ),
 
-      employees AS (
-        SELECT DISTINCT
-
+      active_employees AS (
+        SELECT DISTINCT ON (TRIM(o.or_emp_id))
           TRIM(o.or_emp_id) AS emp_id,
-
+          p.pr_id,
           COALESCE(
-            NULLIF(
-              TRIM(p.pr_first_name),
-              ''
-            ),
-
-            NULLIF(
-              TRIM(
-                CONCAT_WS(
-                  ' ',
-                  p.pr_first_name,
-                  p.pr_last_name
-                )
-              ),
-              ''
-            ),
-
+            NULLIF(TRIM(p.pr_first_name), ''),
+            NULLIF(TRIM(CONCAT_WS(' ', p.pr_first_name, p.pr_last_name)), ''),
             '-'
           ) AS name,
-
-          'employee' AS role,
-
-          COALESCE(
-            o.or_is_active,
-            FALSE
-          ) AS is_active,
-
-          ui.Ui_ImagePath AS profile_image
-
+          o.or_official_email AS email
         FROM public.organizations o
-
-        INNER JOIN public.personal p
-          ON p.pr_id = o.pr_id
-
-        LEFT JOIN public.User_Image ui
-          ON ui.pr_id = p.pr_id
-
+        INNER JOIN public.personal p ON p.pr_id = o.pr_id
         WHERE o.or_emp_id IS NOT NULL
           AND TRIM(o.or_emp_id) <> ''
+          AND COALESCE(o.or_is_active, FALSE) = TRUE
+          AND (
+            $4::TEXT IS NULL
+            OR TRIM(o.or_emp_id) ILIKE $5
+            OR TRIM(p.pr_first_name) ILIKE $5
+            OR TRIM(p.pr_last_name) ILIKE $5
+            OR CONCAT_WS(' ', TRIM(p.pr_first_name), TRIM(p.pr_last_name)) ILIKE $5
+            OR o.or_official_email ILIKE $5
+          )
+        ORDER BY TRIM(o.or_emp_id)
+      ),
 
-          AND COALESCE(
-            o.or_is_active,
-            FALSE
-          ) = TRUE
+      /* One row per employee per day. Future days get NULL, past days without a row count as Absent. */
+      day_status AS (
+        SELECT
+          ae.emp_id,
+          c.date_only,
+          CASE
+            WHEN c.date_only > $3::DATE THEN NULL
+            ELSE COALESCE(wa.status_id, ${absentIdSql})
+          END AS status_id
+        FROM active_employees ae
+        CROSS JOIN calendar c
+        LEFT JOIN public.weekly_attendance wa
+          ON TRIM(wa.emp_id) = ae.emp_id
+          AND wa.attendance_date = c.date_only
+          AND wa.is_current = TRUE
+      )
+    `;
 
-        ORDER BY
-          TRIM(o.or_emp_id)
+    // Employees that have at least one day with the selected status (or all, if none selected)
+    const employeeCtes = `
+      ${baseCtes},
 
-        OFFSET $3
-        LIMIT $4
+      filtered_employees AS (
+        SELECT ae.*
+        FROM active_employees ae
+        WHERE $6::INT IS NULL
+          OR EXISTS (
+            SELECT 1
+            FROM day_status ds
+            WHERE ds.emp_id = ae.emp_id
+              AND ds.status_id = $6::INT
+          )
+      )
+    `;
+
+    /*
+     * =========================================================
+     * COUNTS
+     * =========================================================
+     */
+
+    const { rows: countRows } = await db.query(
+      `${employeeCtes} SELECT COUNT(*)::INT AS total FROM filtered_employees`,
+      baseParams,
+    );
+    const totalItems = countRows[0].total;
+
+    // Total for the "All Statuses" pill (ignores status filter)
+    const { rows: allRows } = await db.query(
+      `${baseCtes} SELECT COUNT(*)::INT AS total FROM active_employees`,
+      baseParams.slice(0, 5),
+    );
+    const totalCount = allRows[0].total;
+
+    // Employees per status (ignores status filter)
+    const { rows: statusCountRows } = await db.query(
+      `
+      ${baseCtes}
+      SELECT ds.status_id, COUNT(DISTINCT ds.emp_id)::INT AS total
+      FROM day_status ds
+      WHERE ds.status_id IS NOT NULL
+      GROUP BY ds.status_id
+      `,
+      baseParams.slice(0, 5),
+    );
+
+    const countById = new Map(
+      statusCountRows.map((r) => [Number(r.status_id), r.total]),
+    );
+
+    const { rows: statusRows } = await db.query(`
+      SELECT id, status_name, background_color, font_color
+      FROM public.attendence_status
+      WHERE COALESCE(is_active, TRUE) = TRUE
+      ORDER BY id ASC
+    `);
+
+    const statuses = statusRows.map((s) => ({
+      id: s.id,
+      label: s.status_name,
+      backgroundColor: s.background_color || "#E2E8F0",
+      fontColor: s.font_color || "#0F172A",
+      count: countById.get(Number(s.id)) || 0,
+    }));
+
+    /*
+     * =========================================================
+     * PAGE OF EMPLOYEES + THEIR DAYS
+     * =========================================================
+     */
+
+    const { rows } = await db.query(
+      `
+      ${employeeCtes},
+
+      page_employees AS (
+        SELECT fe.*
+        FROM filtered_employees fe
+        ORDER BY fe.emp_id
+        OFFSET $8
+        LIMIT $7
       )
 
       SELECT
-
         c.date_only,
+        TO_CHAR(c.date_only, 'YYYY-MM-DD') AS date,
 
-        TO_CHAR(
-          c.date_only,
-          'YYYY-MM-DD'
-        ) AS date,
+        pe.emp_id,
+        pe.name,
+        'employee' AS role,
+        ui.ui_imagepath AS profile_image,
 
-        e.emp_id,
-        e.name,
-        e.role,
-        e.is_active,
-        e.profile_image,
-
-        wa.id AS attendance_id,
-        wa.attendance_date,
         wa.punch_in,
         wa.punch_out,
 
-        /*
-         * Raw seconds
-         */
-        COALESCE(
-          EXTRACT(
-            EPOCH FROM wa.total_hours
-          ),
-          0
-        )::BIGINT AS total_seconds,
-
-        /*
-         * Total working hours
-         */
-        CASE
-          WHEN wa.total_hours IS NULL THEN
-            '00:00'
-
-          ELSE
-            LPAD(
-              FLOOR(
-                EXTRACT(
-                  EPOCH FROM wa.total_hours
-                ) / 3600
-              )::TEXT,
-              2,
-              '0'
-            )
-            || ':' ||
-            LPAD(
-              FLOOR(
-                MOD(
-                  EXTRACT(
-                    EPOCH FROM wa.total_hours
-                  ),
-                  3600
-                ) / 60
-              )::TEXT,
-              2,
-              '0'
-            )
-        END AS total_hours,
-
-        /*
-         * Expected hours
-         */
-        CASE
-          WHEN wa.expected_hours IS NULL THEN
-            '09:00'
-
-          ELSE
-            LPAD(
-              FLOOR(
-                EXTRACT(
-                  EPOCH FROM wa.expected_hours
-                ) / 3600
-              )::TEXT,
-              2,
-              '0'
-            )
-            || ':' ||
-            LPAD(
-              FLOOR(
-                MOD(
-                  EXTRACT(
-                    EPOCH FROM wa.expected_hours
-                  ),
-                  3600
-                ) / 60
-              )::TEXT,
-              2,
-              '0'
-            )
-        END AS expected_hours,
+        COALESCE(EXTRACT(EPOCH FROM wa.total_hours), 0)::BIGINT AS total_seconds,
+        EXTRACT(EPOCH FROM wa.expected_hours)::BIGINT AS expected_seconds,
 
         wa.late_arrival,
         wa.is_late_arrived,
         wa.early_go,
         wa.is_early_gone,
-
-        /*
-         * Row versioning: regularization info of the current version
-         */
         wa.is_regularized,
         wa.regularization_id,
 
-        /*
-         * Attendance status
-         */
         wa.status_id,
 
-        ast.status_name AS status,
+        CASE
+          WHEN c.date_only > $3::DATE THEN NULL
+          ELSE ast.status_name
+        END AS status,
 
-        /*
-         * Status colors from attendence_status table
-         */
-        COALESCE(
-          NULLIF(
-            TRIM(ast.background_color),
-            ''
-          ),
-          '#94A3B8'
-        ) AS background_color,
+        COALESCE(NULLIF(TRIM(ast.background_color), ''), '#94A3B8') AS background_color,
+        COALESCE(NULLIF(TRIM(ast.font_color), ''), '#FFFFFF') AS font_color,
 
-        COALESCE(
-          NULLIF(
-            TRIM(ast.font_color),
-            ''
-          ),
-          '#FFFFFF'
-        ) AS font_color,
-
-        /*
-         * SHIFT (stored on the attendance row for that date)
-         */
         wa.shift_id,
         sm.sm_shift_code                      AS shift_code,
         sm.sm_shift_name                      AS shift_name,
@@ -953,127 +821,58 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
         sm.sm_grace_out_minutes               AS shift_grace_out_minutes,
         sm.sm_is_overnight                    AS shift_is_overnight
 
-      FROM employees e
+      FROM page_employees pe
 
       CROSS JOIN calendar c
 
+      LEFT JOIN LATERAL (
+        SELECT ui.ui_imagepath
+        FROM public.User_Image ui
+        WHERE ui.pr_id = pe.pr_id
+        ORDER BY ui.ui_id DESC
+        LIMIT 1
+      ) ui ON TRUE
+
       LEFT JOIN public.weekly_attendance wa
-        ON TRIM(wa.emp_id) = TRIM(e.emp_id)
-
+        ON TRIM(wa.emp_id) = pe.emp_id
         AND wa.attendance_date = c.date_only
-
-        /* row versioning: current version only */
         AND wa.is_current = TRUE
 
-      /*
-       * Map weekly_attendance.status_id
-       * to attendence_status.id
-       */
       LEFT JOIN public.attendence_status ast
-        ON ast.id = wa.status_id
+        ON ast.id = COALESCE(wa.status_id, ${absentIdSql})
+        AND COALESCE(ast.is_active, TRUE) = TRUE
 
-        AND COALESCE(
-          ast.is_active,
-          TRUE
-        ) = TRUE
-
-      /*
-       * Shift assigned for that date
-       */
       LEFT JOIN public.shift_master sm
         ON sm.sm_shift_id = wa.shift_id
 
-      WHERE
-      (
-        $5::TEXT IS NULL
-
-        OR
-
-        (
-          $6::BOOLEAN = FALSE
-
-          AND
-          (
-            e.emp_id ILIKE $7
-
-            OR
-
-            e.name ILIKE $7
-          )
-        )
-
-        OR
-
-        (
-          $6::BOOLEAN = TRUE
-
-          AND
-          (
-            COALESCE(
-              TO_CHAR(
-                wa.punch_in,
-                'HH12:MI AM'
-              ),
-              ''
-            ) ILIKE $8
-
-            OR
-
-            COALESCE(
-              TO_CHAR(
-                wa.punch_out,
-                'HH12:MI AM'
-              ),
-              ''
-            ) ILIKE $8
-          )
-        )
-      )
-
-      ORDER BY
-        c.date_only DESC,
-        e.emp_id;
-    `;
-
-    const searchLike = searchTerm ? `%${searchTerm}%` : null;
-
-    const timeSearch = isTimeSearch ? `%${searchTerm}%` : "%";
-
-    const { rows } = await db.query(query, [
-      fromDate, // $1
-      today, // $2
-      offset, // $3
-      limitInt, // $4
-      searchTerm, // $5
-      isTimeSearch, // $6
-      searchLike, // $7
-      timeSearch, // $8
-    ]);
-
-    console.log("Weekly attendance rows fetched:", rows.length);
+      ORDER BY c.date_only DESC, pe.emp_id
+      `,
+      [...baseParams, limitInt, offset],
+    );
 
     /*
      * =========================================================
-     * FORMAT HELPER
+     * FORMAT
      * =========================================================
      */
 
-    function formatSecondsToHHMM(totalSeconds) {
-      const safeSeconds = Number(totalSeconds) || 0;
+    const formatSeconds = (seconds) => {
+      const s = Number(seconds) || 0;
+      const h = Math.floor(s / 3600);
+      const m = Math.floor((s % 3600) / 60);
+      return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+    };
 
-      const hours = Math.floor(safeSeconds / 3600);
+    const formatClock = (value) =>
+      value
+        ? new Date(value).toLocaleTimeString("en-IN", {
+            hour: "2-digit",
+            minute: "2-digit",
+            hour12: true,
+            timeZone: "Asia/Kolkata",
+          })
+        : "-";
 
-      const minutes = Math.floor((safeSeconds % 3600) / 60);
-
-      return `${String(hours).padStart(
-        2,
-        "0",
-      )}:${String(minutes).padStart(2, "0")}`;
-    }
-
-    /*
-     * Build the shift object (null when no shift was assigned that day)
-     */
     const buildShift = (row) =>
       row.shift_id
         ? {
@@ -1090,193 +889,51 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
           }
         : null;
 
-    /*
-     * =========================================================
-     * FORMAT ROWS
-     * =========================================================
-     */
+    const dayGroups = new Map();
+    const totalsMap = new Map();
+    let grandTotalSeconds = 0;
 
-    const formattedRows = rows.map((row) => {
-      const punchIn = row.punch_in
-        ? new Date(row.punch_in).toLocaleTimeString("en-IN", {
-          hour: "2-digit",
-          minute: "2-digit",
-          hour12: true,
-        })
-        : "-";
+    rows.forEach((row) => {
+      const seconds = Number(row.total_seconds) || 0;
 
-      const punchOut = row.punch_out
-        ? new Date(row.punch_out).toLocaleTimeString("en-IN", {
-          hour: "2-digit",
-          minute: "2-digit",
-          hour12: true,
-        })
-        : "-";
+      totalsMap.set(row.emp_id, (totalsMap.get(row.emp_id) || 0) + seconds);
+      grandTotalSeconds += seconds;
 
-      return {
-        date: row.date,
-
-        emp_id: row.emp_id,
-
-        name: row.name,
-
-        role: row.role,
-
-        first_in: punchIn,
-
-        last_out: punchOut,
-
-        total_hours: row.total_hours || "00:00",
-
-        total_seconds: Number(row.total_seconds) || 0,
-
-        expected_hours: row.expected_hours || "09:00",
-
-        late_arrival: row.late_arrival,
-
-        is_late_arrived: row.is_late_arrived,
-
-        early_go: row.early_go,
-
-        is_early_gone: row.is_early_gone,
-
-        // row versioning
-        is_regularized: row.is_regularized,
-
-        regularization_id: row.regularization_id,
-
-        status_id: row.status_id,
-
-        status: row.status,
-
-        // shift
-        shift_id: row.shift_id || null,
-
-        shift: buildShift(row),
-
-        /*
-         * Colors returned from attendance status master
-         */
-        background_color: row.background_color || "#94A3B8",
-
-        font_color: row.font_color || "#FFFFFF",
-
-        profile_image: row.profile_image || "-",
-      };
-    });
-
-    /*
-     * =========================================================
-     * GROUP BY DATE
-     * =========================================================
-     */
-
-    const grouped = {};
-
-    formattedRows.forEach((row) => {
-      if (!grouped[row.date]) {
-        grouped[row.date] = {
-          date: row.date,
-          employees: [],
-        };
+      if (!dayGroups.has(row.date)) {
+        dayGroups.set(row.date, { date: row.date, employees: [] });
       }
 
-      grouped[row.date].employees.push({
+      dayGroups.get(row.date).employees.push({
         emp_id: row.emp_id,
-
         name: row.name,
-
         role: row.role,
-
-        first_in: row.first_in,
-
-        last_out: row.last_out,
-
-        total_hours: row.total_hours,
-
-        expected_hours: row.expected_hours,
-
+        first_in: formatClock(row.punch_in),
+        last_out: formatClock(row.punch_out),
+        total_hours: formatSeconds(seconds),
+        expected_hours:
+          row.expected_seconds !== null
+            ? formatSeconds(row.expected_seconds)
+            : "09:00",
         late_arrival: row.late_arrival,
-
         is_late_arrived: row.is_late_arrived,
-
         early_go: row.early_go,
-
         is_early_gone: row.is_early_gone,
-
-        // row versioning
         is_regularized: row.is_regularized,
-
         regularization_id: row.regularization_id,
-
         status_id: row.status_id,
-
         status: row.status,
-
-        // shift
-        shift_id: row.shift_id,
-
-        shift: row.shift,
-
-        /*
-         * Return status colors
-         */
+        shift_id: row.shift_id || null,
+        shift: buildShift(row),
         background_color: row.background_color,
-
         font_color: row.font_color,
-
         profile_image: row.profile_image || "-",
       });
     });
 
-    /*
-     * =========================================================
-     * SORT GROUPED DATA BY DATE
-     * =========================================================
-     */
-
-    const result = Object.values(grouped).sort(
-      (a, b) => new Date(b.date) - new Date(a.date),
-    );
-
-    /*
-     * =========================================================
-     * TOTAL HOURS WITHIN DATE RANGE
-     * =========================================================
-     */
-
-    const employeeTotalsMap = {};
-
-    formattedRows.forEach((row) => {
-      if (!employeeTotalsMap[row.emp_id]) {
-        employeeTotalsMap[row.emp_id] = {
-          emp_id: row.emp_id,
-          name: row.name,
-          total_seconds: 0,
-        };
-      }
-
-      employeeTotalsMap[row.emp_id].total_seconds += row.total_seconds;
-    });
-
-    const employeeTotals = Object.values(employeeTotalsMap).map((e) => ({
-      emp_id: e.emp_id,
-
-      name: e.name,
-
-      total_hours: formatSecondsToHHMM(e.total_seconds),
+    const employeeTotals = [...totalsMap].map(([emp_id, seconds]) => ({
+      emp_id,
+      total_hours: formatSeconds(seconds),
     }));
-
-    /*
-     * =========================================================
-     * GRAND TOTAL HOURS
-     * =========================================================
-     */
-
-    const grandTotalSeconds = formattedRows.reduce(
-      (sum, row) => sum + row.total_seconds,
-      0,
-    );
 
     /*
      * =========================================================
@@ -1286,35 +943,22 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
 
     return res.status(200).json({
       success: true,
-
       message: "Weekly attendance fetched successfully",
+      data: [...dayGroups.values()],
 
-      data: result,
-
-      /*
-       * Pagination
-       */
       totalItems,
-
+      totalPages: Math.max(1, Math.ceil(totalItems / limitInt)),
       page: pageInt,
-
       limit: limitInt,
 
-      weekStart: fromDate,
+      totalCount,
+      statuses,
 
+      weekStart: fromDate,
       weekEnd: today,
 
-      /*
-       * Existing totals
-       */
       employeeTotals,
-
-      grandTotalHours: formatSecondsToHHMM(grandTotalSeconds),
-
-      /*
-       * Today's attendance summary
-       */
-      todaySummary,
+      grandTotalHours: formatSeconds(grandTotalSeconds),
     });
   } catch (error) {
     console.error("Weekly Attendance API Error:", error);
@@ -1325,6 +969,7 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
     });
   }
 });
+
 
 
 router.get("/late-early-report", auth, isAdmin, async (req, res) => {
