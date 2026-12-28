@@ -141,6 +141,9 @@ async function makeVersionCopy(workflow, transaction, actorId) {
   });
   const wasActive = workflow.is_active;
   const version = await nextVersion(workflow.request_type_id, transaction);
+  if (wasActive) {
+    await workflow.update({ is_active: false, updated_by: actorId }, { transaction });
+  }
   const copy = await db.ApprovalWorkflow.create(
     {
       request_type_id: workflow.request_type_id,
@@ -176,9 +179,6 @@ async function makeVersionCopy(workflow, transaction, actorId) {
       })),
       { transaction }
     );
-  }
-  if (wasActive) {
-    await workflow.update({ is_active: false, updated_by: actorId }, { transaction });
   }
   return copy;
 }

@@ -217,7 +217,7 @@ async function getManagerOrganization(org, transaction) {
  *  - chain[0] is the direct manager, chain[1] the manager's manager, ...
  *  - inactive managers are walked through but not included, so "level N" means
  *    the Nth ACTIVE manager above the employee
- *  - a loop in the data throws HIERARCHY_CYCLE
+ *  - a self-reporting manager ends the chain; other loops throw HIERARCHY_CYCLE
  *  - a reporting id that points to nobody ends the chain (brokenReason)
  */
 async function getReportingChain(employeePrId, { maxLevels = CONFIG.MAX_HIERARCHY_DEPTH, transaction } = {}) {
@@ -246,6 +246,10 @@ async function getReportingChain(employeePrId, { maxLevels = CONFIG.MAX_HIERARCH
 
     if (!manager) {
       brokenReason = "MISSING_MANAGER";
+      break;
+    }
+
+    if (String(manager.pr_id) === String(current.pr_id)) {
       break;
     }
 
