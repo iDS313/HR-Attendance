@@ -76,6 +76,9 @@ const leaveTypeRoutes = require("./routes/leaveTypeRoutes");
 const leaveStatusRoutes = require("./routes/LeaveStatusRoutes");
 const leaveProcessRoutes = require("./routes/leaveProcessRoutes");
 const leaveQuotaRoutes = require("./routes/LeaveQuotaRoutes");
+const approvalWorkflowRoutes = require("./routes/approvalWorkflowRoutes");
+const approvalRoutes = require("./routes/approvalRoutes");
+require("./services/approvalRequestHandlers");
 const salarySlipRoutes = require("./routes/salarySlip.routes");
 const bulkEmployeeUploadRoutes = require("./routes/bulkEmployeeUpload.routes");
 const hrSupportRoutes = require("./routes/hrSupport.routes");
@@ -100,6 +103,7 @@ const monthlyPayrollController = require("./controllers/monthlyPayroll.controlle
 const employeeSalaryAdjustmentRoutes = require("./routes/employeeSalaryAdjustment.routes");
 const employeeMonthlyPayrollRoutes = require("./routes/employeeMonthlyPayroll.routes");
 const unpaidLeaveAttendanceRoutes = require('./routes/unpaidLeaveAttendance.routes');
+const employeePayrollLockRoutes = require("./routes/employeePayrollLock.routes");
 
 
 require("./cron/attendance.cron");
@@ -223,6 +227,8 @@ app.use("/api/leave-status", leaveStatusRoutes);
 app.use("/api/leave", leaveProcessRoutes);
 app.use("/api/leaves/types", leavesRoutes);
 app.use("/api/leave-quota", leaveQuotaRoutes);
+app.use("/api/approval-workflows", approvalWorkflowRoutes);
+app.use("/api/approvals", approvalRoutes);
 
 app.use("/api/settings", settingsRoutes);
 app.use("/api/dashboard", dashboardRoutes);
@@ -268,6 +274,9 @@ app.use("/api/payroll/salary-adjustments", employeeSalaryAdjustmentRoutes);
 app.use("/api/employee-monthly-payroll", employeeMonthlyPayrollRoutes);
 app.use("/api/audit", require("./routes/audit.routes"));
 app.use("/api/unpaid-leave-attendance",unpaidLeaveAttendanceRoutes);
+app.use("/api/employee-payroll-lock", employeePayrollLockRoutes);
+app.use("/api/hr-support-logs", require("./routes/hrSupportLog.routes"));
+app.use("/api/master-logs", require("./routes/masterLog.routes"));
 
 app.get("/health", async (req, res) => {
   try {

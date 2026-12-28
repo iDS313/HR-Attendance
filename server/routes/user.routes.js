@@ -34,7 +34,7 @@ router.get("/employees", authMiddleware, getAllEmployeesPaginated);
 router.get("/employees/all", authMiddleware, getCountOfEmployees);
 
 router.put(
-  "/users/:id/status",
+  "/users/:id/status",authMiddleware,
   updateUserActiveOrInActiveStatus
 );
 // Change Password

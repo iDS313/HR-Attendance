@@ -81,6 +81,7 @@ router.post(
 
 router.get(
   "/activity-log/by-emp-date",
+  authMiddleware,
   controller.getActivityLogByEmpDate
 );
 

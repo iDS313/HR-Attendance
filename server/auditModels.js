@@ -39,6 +39,7 @@ const LABELS = {
   UserRoleRelation: "UserRole",
   BankAccount: "Bank",
   UserImage: "ProfileImage",
+  Login: "Password",
 };
 const profileOf = (name) => LABELS[name] || name;
 

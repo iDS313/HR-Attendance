@@ -1,5 +1,6 @@
 const service = require("../services/attendanceRegularizationService");
 const db = require("../models");
+const approvalService = require("../services/approvalService");
 const { Op } = require("sequelize");
 
 const ok = (
@@ -109,6 +110,25 @@ function getPagination(req) {
   };
 }
 
+function hasAdminRole(req) {
+  const roles = Array.isArray(req.user?.role) ? req.user.role : [req.user?.role];
+  return roles.some((role) => String(role || "").trim().toUpperCase() === "HR-ADMIN");
+}
+
+async function assertCanReadRequest(req, request) {
+  const actorPrId = getLoggedInPrId(req);
+  if (actorPrId === Number(request.ar_pr_id) || hasAdminRole(req)) return;
+  const history = await approvalService.getApprovalHistory("REGULARIZATION", request.ar_id);
+  const wasApprover = history.some((instance) =>
+    instance.steps.some((step) => Number(step.approver_pr_id) === actorPrId)
+  );
+  if (!wasApprover) {
+    const error = new Error("You are not authorized to view this request.");
+    error.statusCode = 403;
+    throw error;
+  }
+}
+
 exports.getMasters = async (
   req,
   res
@@ -152,10 +172,7 @@ exports.raiseRequest = async (
       "Regularization request raised"
     );
   } catch (err) {
-    return bad(
-      res,
-      err.message
-    );
+    return fail(res, err);
   }
 };
 
@@ -235,10 +252,7 @@ exports.cancelRequest = async (
       "Request cancelled"
     );
   } catch (err) {
-    return bad(
-      res,
-      err.message
-    );
+    return fail(res, err);
   }
 };
 
@@ -260,6 +274,7 @@ exports.getById = async (
       );
     }
 
+    await assertCanReadRequest(req, data);
     return ok(
       res,
       data,
@@ -284,39 +299,27 @@ exports.managerPending = async (
     const managerPrId =
       getLoggedInPrId(req);
 
-    const {
-      rows,
-      count,
-    } =
-      await service.getPendingForManager(
-        managerPrId,
-        {
-          limit,
-          offset,
-          status:
-            req.query.status ||
-            "PENDING_MANAGER",
-          fromDate:
-            req.query.fromDate ||
-            null,
-          toDate:
-            req.query.toDate ||
-            null,
-        }
-      );
+    const pending = await approvalService.getPendingApprovals({
+      approverPrId: managerPrId,
+      requestType: "REGULARIZATION",
+      page,
+      limit,
+      fromDate: req.query.fromDate || null,
+      toDate: req.query.toDate || null,
+    });
+    const records = await Promise.all(
+      pending.items.map((item) => service.getRequestWithItems(item.request_id))
+    );
 
     return ok(
       res,
       {
-        records: rows,
+        records,
         pagination: {
-          total: count,
+          total: pending.total,
           page,
           limit,
-          totalPages:
-            Math.ceil(
-              count / limit
-            ),
+          totalPages: pending.totalPages,
         },
       },
       "Pending requests for manager"
@@ -340,7 +343,7 @@ exports.managerAction = async (
       getLoggedInPrId(req);
 
     const data =
-      await service.managerAction(
+      await service.workflowAction(
         Number(req.params.id),
         managerPrId,
         action,
@@ -355,10 +358,7 @@ exports.managerAction = async (
       ).toLowerCase()}`
     );
   } catch (err) {
-    return bad(
-      res,
-      err.message
-    );
+    return fail(res, err);
   }
 };
 
@@ -373,40 +373,28 @@ exports.hrPending = async (
       offset,
     } = getPagination(req);
 
-    const status =
-      req.query.status ||
-      "PENDING_HR";
-
-    const {
-      rows,
-      count,
-    } =
-      await service.getPendingForHR({
-        limit,
-        offset,
-        status,
-        fromDate:
-          req.query.fromDate ||
-          null,
-        toDate:
-          req.query.toDate ||
-          null,
-      });
+    const approverPrId = getLoggedInPrId(req);
+    const pending = await approvalService.getPendingApprovals({
+      approverPrId,
+      requestType: "REGULARIZATION",
+      page,
+      limit,
+      fromDate: req.query.fromDate || null,
+      toDate: req.query.toDate || null,
+    });
+    const records = await Promise.all(
+      pending.items.map((item) => service.getRequestWithItems(item.request_id))
+    );
 
     return ok(
       res,
       {
-        records: rows,
+        records,
         pagination: {
-          total: count,
+          total: pending.total,
           page,
           limit,
-          totalPages:
-            count === 0
-              ? 0
-              : Math.ceil(
-                  count / limit
-                ),
+          totalPages: pending.totalPages,
         },
       },
       "Pending requests for HR"
@@ -430,7 +418,7 @@ exports.hrAction = async (
       getLoggedInPrId(req);
 
     const data =
-      await service.hrAction(
+      await service.workflowAction(
         Number(req.params.id),
         hrPrId,
         action,
@@ -445,10 +433,7 @@ exports.hrAction = async (
       ).toLowerCase()}`
     );
   } catch (err) {
-    return bad(
-      res,
-      err.message
-    );
+    return fail(res, err);
   }
 };
 
@@ -493,6 +478,20 @@ exports.getActivityLogByEmpDate =
           res,
           "emp_id is required"
         );
+      }
+
+      const organization = await db.Organizations.findOne({
+        where: { or_emp_id: String(emp_id).trim() },
+        attributes: ["pr_id"],
+      });
+      if (!organization) {
+        return bad(res, "Employee not found", 404);
+      }
+      if (
+        Number(organization.pr_id) !== getLoggedInPrId(req) &&
+        !hasAdminRole(req)
+      ) {
+        return bad(res, "You are not authorized to view this activity log", 403);
       }
 
       if (!punch_time) {

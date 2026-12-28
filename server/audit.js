@@ -2,19 +2,40 @@ const { AsyncLocalStorage } = require("async_hooks");
 const { sequelize } = require("./db/SequelizeDB");
 const db = require("./models");
 const { AuditLog, AUDITED, MASTERS, profileOf } = require("./auditModels");
+const { logRequestType } = require("./hrSupportAudit");
+const { logMaster } = require("./masterAudit");
 
 const context = new AsyncLocalStorage();
 const profileByModel = {}; // Sequelize model name -> profile
 const auditContext = (req, res, next) => context.run(req, next);
 
+// masters only: UserImage is an employee log, request types go to hr_support_logs
+const MASTER_PROFILES = new Set(
+  Object.keys(MASTERS)
+    .filter((name) => !AUDITED.includes(name) && name !== "HrSupportRequestType")
+    .map(profileOf)
+);
+
 // shared by the hooks and by raw SQL
-const write = ({ profile, empId, status, transaction }) => {
+const write = ({ profile, record, recordId, empId, status, transaction }) => {
   const req = context.getStore();
+  const actorId = req?.user?.id ?? null;
+
+  // HR Support request types go to hr_support_logs instead of audit_logs
+  if (profile === "HrSupportRequestType") {
+    return logRequestType(record, status, actorId, transaction);
+  }
+
+  // all masters go to the single master_logs table
+  if (MASTER_PROFILES.has(profile)) {
+    return logMaster(profile, recordId, status, actorId, transaction);
+  }
+
   return AuditLog.create({
     status,
     profile,
     change_of_emp: empId ?? null,
-    change_by_emp: req?.user?.id ?? null,
+    change_by_emp: actorId,
   }, { transaction });
 };
 
@@ -38,6 +59,8 @@ const getStatus = (keys, before, after) => {
 const save = (status, row, options) =>
   write({
     profile: profileByModel[row.constructor.name],
+    record: row.get({ plain: true }),
+    recordId: row.get(row.constructor.primaryKeyAttribute),
     empId: row.get("pr_id"),
     status,
     transaction: options.transaction,
@@ -82,6 +105,8 @@ const audited = (name, id, sql, values) => {
       if (status) {
         await write({
           profile: profileOf(name),
+          record: after,
+          recordId: after[pk],
           empId: after.pr_id,
           status,
           transaction,

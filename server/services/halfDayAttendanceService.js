@@ -79,6 +79,7 @@ async function linkHalfDayRecords(transaction) {
 /**
  * No arguments -> yesterday only. Today is never included.
  */
+/** No arguments -> yesterday only. Today is never included. */
 async function syncHalfDayAttendance({ fromDate = null, toDate = null } = {}) {
     return sequelize.transaction(async (transaction) => {
         const [status] = await sequelize.query(
@@ -96,7 +97,7 @@ async function syncHalfDayAttendance({ fromDate = null, toDate = null } = {}) {
             AND ${column} <= LEAST(COALESCE(CAST(:toDate AS DATE), ${YESTERDAY}), ${YESTERDAY})`;
         const options = { replacements, type: QueryTypes.SELECT, transaction };
 
-        // 1. Insert new Half Day rows (refresh punches / reactivate if Half Day again)
+        // 1. Insert / refresh Half Day rows with shift details
         const saved = await sequelize.query(
             `INSERT INTO public.half_day_attendance AS hd (
                 half_day_attendance_pr_id, half_day_attendance_emp_id,
@@ -104,16 +105,37 @@ async function syncHalfDayAttendance({ fromDate = null, toDate = null } = {}) {
                 half_day_attendance_punch_in, half_day_attendance_punch_out,
                 half_day_attendance_total_hours, half_day_attendance_expected_hours,
                 half_day_attendance_half_day_session, half_day_attendance_is_active,
-                half_day_attendance_created_at, half_day_attendance_updated_at
+                half_day_attendance_created_at, half_day_attendance_updated_at,
+                half_day_attendance_shift_id, half_day_attendance_shift_code,
+                half_day_attendance_shift_name, half_day_attendance_shift_start,
+                half_day_attendance_shift_end, half_day_attendance_day_status_id
              )
              SELECT DISTINCT ON (da.emp_id, da.attendance_date)
                 o.pr_id, da.emp_id, da.attendance_date, da.${DAILY_PK},
                 da.punch_in, da.punch_out, da.total_hours, da.expected_hours,
                 CASE WHEN da.punch_in::TIME >= CAST(:splitTime AS TIME)
                      THEN 'Second Half' ELSE 'First Half' END,
-                TRUE, ${IST_NOW}, ${IST_NOW}
+                TRUE, ${IST_NOW}, ${IST_NOW},
+                sm.sm_shift_id, sm.sm_shift_code, sm.sm_shift_name,
+                sm.sm_start_time, sm.sm_end_time, smd.smd_attendance_status_id
              FROM public.daily_attendance da
              LEFT JOIN public.organizations o ON TRIM(o.or_emp_id) = da.emp_id
+             LEFT JOIN LATERAL (
+                 SELECT esr.esr_shift_id
+                 FROM public.employee_shift_roster esr
+                 WHERE esr.esr_pr_id = o.pr_id
+                   AND esr.esr_isactive = TRUE
+                   AND da.attendance_date >= esr.esr_effective_from
+                   AND (esr.esr_effective_to IS NULL OR da.attendance_date <= esr.esr_effective_to)
+                 ORDER BY (esr.esr_assignment_type = 'MANUAL') DESC,
+                          esr.esr_effective_from DESC, esr.esr_roster_id DESC
+                 LIMIT 1
+             ) ros ON TRUE
+             LEFT JOIN public.shift_master sm ON sm.sm_shift_id = ros.esr_shift_id
+             LEFT JOIN public.shift_master_days smd
+                    ON smd.smd_shift_id = sm.sm_shift_id
+                   AND smd.smd_day_of_week = EXTRACT(DOW FROM da.attendance_date)
+                   AND smd.smd_isactive = TRUE
              WHERE da.is_current = TRUE
                AND da.status_id = :halfDayId
                AND ${range('da.attendance_date')}
@@ -127,14 +149,14 @@ async function syncHalfDayAttendance({ fromDate = null, toDate = null } = {}) {
                 half_day_attendance_total_hours = EXCLUDED.half_day_attendance_total_hours,
                 half_day_attendance_expected_hours = EXCLUDED.half_day_attendance_expected_hours,
                 half_day_attendance_half_day_session = EXCLUDED.half_day_attendance_half_day_session,
+                half_day_attendance_shift_id = EXCLUDED.half_day_attendance_shift_id,
+                half_day_attendance_shift_code = EXCLUDED.half_day_attendance_shift_code,
+                half_day_attendance_shift_name = EXCLUDED.half_day_attendance_shift_name,
+                half_day_attendance_shift_start = EXCLUDED.half_day_attendance_shift_start,
+                half_day_attendance_shift_end = EXCLUDED.half_day_attendance_shift_end,
+                half_day_attendance_day_status_id = EXCLUDED.half_day_attendance_day_status_id,
                 half_day_attendance_is_active = TRUE,
                 half_day_attendance_updated_at = ${IST_NOW}
-             WHERE hd.half_day_attendance_is_active = FALSE
-                OR hd.half_day_attendance_daily_attendance_id IS DISTINCT FROM EXCLUDED.half_day_attendance_daily_attendance_id
-                OR hd.half_day_attendance_punch_in IS DISTINCT FROM EXCLUDED.half_day_attendance_punch_in
-                OR hd.half_day_attendance_punch_out IS DISTINCT FROM EXCLUDED.half_day_attendance_punch_out
-                OR hd.half_day_attendance_total_hours IS DISTINCT FROM EXCLUDED.half_day_attendance_total_hours
-                OR hd.half_day_attendance_half_day_session IS DISTINCT FROM EXCLUDED.half_day_attendance_half_day_session
              RETURNING half_day_attendance_record_id`,
             options
         );

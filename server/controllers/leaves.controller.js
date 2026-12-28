@@ -1,5 +1,35 @@
 const { db } = require("../db/SequelizeDB");
 
+function legacyEmployeeId(req) {
+  const empId = req.user?.emp_id;
+  if (empId === undefined || empId === null || String(empId).trim() === "") {
+    const error = new Error("Employee information not found in authentication token.");
+    error.statusCode = 401;
+    throw error;
+  }
+  return String(empId).trim();
+}
+
+function assertLegacyOwner(req, requestedEmpId) {
+  const actorEmpId = legacyEmployeeId(req);
+  const roles = Array.isArray(req.user?.role) ? req.user.role : [req.user?.role];
+  const isAdmin = roles.some((role) =>
+    ["HR-ADMIN", "SUPER-ADMIN"].includes(String(role || "").trim().toUpperCase())
+  );
+  if (String(requestedEmpId).trim() !== actorEmpId && !isAdmin) {
+    const error = new Error("You are not authorized to access this employee's leave data.");
+    error.statusCode = 403;
+    throw error;
+  }
+}
+
+function legacyErrorResponse(res, error, message) {
+  console.error(error);
+  return res.status(error.statusCode || 500).json({
+    message: error.statusCode ? error.message : message,
+  });
+}
+
 exports.getLeaves = async (req, res) => {
   try {
     const result = await db.query(
@@ -79,6 +109,7 @@ exports.getLeaves = async (req, res) => {
 exports.getBalanceLeaves = async (req, res) => {
   try {
     const { emp_id } = req.params;
+    assertLegacyOwner(req, emp_id);
     const year = new Date().getFullYear();
 
     const balanceResult = await db.query(
@@ -147,8 +178,7 @@ exports.getBalanceLeaves = async (req, res) => {
     });
 
   } catch (error) {
-    console.error(error);
-    res.status(500).json({ message: "Failed to fetch leave balance" });
+    legacyErrorResponse(res, error, "Failed to fetch leave balance");
   }
 };
 
@@ -195,20 +225,11 @@ const calculateWorkingdays = (start,end)=>{
 
 exports.applyLeaves = async (req, res) => {
   const client = await db.connect();
-
-const { emp_id, leave_type_id, start_date, end_date, reason } = req.body;
-  
-/*
-
-
-*/
-
-    
-
+  let transactionOpen = false;
 
   try {
+    const emp_id = legacyEmployeeId(req);
     const {
-      emp_id,
       leave_type_id,
       start_date,
       end_date,
@@ -231,6 +252,7 @@ const { emp_id, leave_type_id, start_date, end_date, reason } = req.body;
 
 
     await client.query("BEGIN");
+    transactionOpen = true;
 
     // console.log("leaveId",leaveId);
     // console.log("emp_id",emp_id);
@@ -247,6 +269,7 @@ const { emp_id, leave_type_id, start_date, end_date, reason } = req.body;
 
     if(overlapRes.rowCount > 0){
       await client.query("ROLLBACK");
+      transactionOpen = false;
       return res.status(400).json({
         message:"You have already applied for leaves during this period"
       })
@@ -276,6 +299,7 @@ const { emp_id, leave_type_id, start_date, end_date, reason } = req.body;
 
     if (balanceRes.rowCount === 0) {
       await client.query("ROLLBACK");
+      transactionOpen = false;
       return res.status(400).json({ message: "No leave balance found" });
     }
 
@@ -283,6 +307,7 @@ const { emp_id, leave_type_id, start_date, end_date, reason } = req.body;
 
     if (availableBalance < parseFloat(actualTotalDays)) {
       await client.query("ROLLBACK");
+      transactionOpen = false;
       return res.status(400).json({ message: "Insufficient balance" });
     }
   
@@ -306,6 +331,7 @@ const { emp_id, leave_type_id, start_date, end_date, reason } = req.body;
 
     if (reportingRes.rowCount === 0) {
       await client.query("ROLLBACK");
+      transactionOpen = false;
       return res.status(400).json({ message: "Manager not found" });
     }
 
@@ -332,6 +358,7 @@ const { emp_id, leave_type_id, start_date, end_date, reason } = req.body;
     );
 
     await client.query("COMMIT");
+    transactionOpen = false;
 
     // REAL-TIME NOTIFICATION
     req.io.to(approverId.toString()).emit("NEW_LEAVE_REQUEST", {
@@ -347,9 +374,11 @@ const { emp_id, leave_type_id, start_date, end_date, reason } = req.body;
       leave_request_id: leaveRequestId,
     });
   } catch (error) {
-    await client.query("ROLLBACK");
-    console.error(error);
-    res.status(500).json({ message: "Leave application failed" });
+    if (transactionOpen) {
+      await client.query("ROLLBACK");
+      transactionOpen = false;
+    }
+    legacyErrorResponse(res, error, "Leave application failed");
   } finally {
     client.release();
   }
@@ -357,8 +386,8 @@ const { emp_id, leave_type_id, start_date, end_date, reason } = req.body;
 
 exports.getMyLeaves = async (req, res) => {
   try {
-
     const { emp_id } = req.params;
+    assertLegacyOwner(req, emp_id);
 
     const result = await db.query(
       `
@@ -415,18 +444,14 @@ exports.getMyLeaves = async (req, res) => {
     }  
     res.json(DistinctLeaves);
   } catch (error) {
-
-    console.error(error);
-
-    res.status(500).json({
-      message: "Failed to fetch leaves",
-    });
+    legacyErrorResponse(res, error, "Failed to fetch leaves");
 
   }
 };
 exports.getSummaryLeaves = async (req, res) => {
   try {
     const { emp_id } = req.params;
+    assertLegacyOwner(req, emp_id);
     const currentYear = new Date().getFullYear();
 
     const query = `
@@ -450,14 +475,13 @@ exports.getSummaryLeaves = async (req, res) => {
     // Return the calculated totals
     res.json(result.rows[0]);
   } catch (error) {
-    console.error("MY_SUMMARY_ERROR:", error.message);
-    res.status(500).json({ message: "Failed to load summary" });
+    legacyErrorResponse(res, error, "Failed to load summary");
   }
 }
 
 exports.getPendingLeaves = async (req, res) => {
   try {
-    const { manager_id } = req.params;
+    const manager_id = legacyEmployeeId(req);
 
     // 1. Convert to Integer to match DB type
     const managerIdParsed = parseInt(manager_id, 10);
@@ -503,8 +527,7 @@ exports.getPendingLeaves = async (req, res) => {
     res.json(result.rows);
 
   } catch (error) {
-    console.error("FETCH_PENDING_ERROR:", error.message);
-    res.status(500).json({ message: "Failed to fetch pending approvals" });
+    legacyErrorResponse(res, error, "Failed to fetch pending approvals");
   }
 }
 
@@ -537,7 +560,7 @@ exports.updateApproveLeaves = async (req, res) => {
     const currentApproval = checkStatus.rows[0];
 
     //  Ensure correct approver
-    if (currentApproval.approver_emp_id !== approver_emp_id) {
+    if (Number(currentApproval.approver_emp_id) !== Number(approver_emp_id)) {
       throw new Error("You are not authorized to approve this leave.");
     }
 
@@ -742,6 +765,7 @@ exports.finalizeLeave = async (client, approval, approval_id, status, remarks) =
 exports.getMyLeaveHistory = async (req, res) => {
   try {
     const { emp_id } = req.params;
+    assertLegacyOwner(req, emp_id);
 
     const result = await db.query(
       `
@@ -768,7 +792,6 @@ exports.getMyLeaveHistory = async (req, res) => {
 
     res.json(result.rows);
   } catch (error) {
-    console.error("HISTORY_FETCH_ERROR:", error.message);
-    res.status(500).json({ message: "Failed to fetch history" });
+    legacyErrorResponse(res, error, "Failed to fetch history");
   }
 }

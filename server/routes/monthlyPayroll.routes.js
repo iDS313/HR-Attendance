@@ -4,6 +4,7 @@ const router = express.Router();
 const controller = require("../controllers/monthlyPayroll.controller");
 
 router.get("/", controller.getAll);
+router.get("/periods", controller.getPayrollPeriods);
 
 router.get("/employee-status", controller.employeeStatus);
 router.get("/employee-month", controller.employeeMonth);
