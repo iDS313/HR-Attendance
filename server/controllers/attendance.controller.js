@@ -1581,6 +1581,151 @@ exports.getMyTodayAttendance = async (req, res) => {
   }
 };
 
+exports.getAttendanceByEmployeeAndDate = async (req, res) => {
+  try {
+    const { emp_id, attendance_date } = req.query;
+
+    if (!emp_id || !attendance_date) {
+      return res.status(400).json({
+        message: "Employee ID and attendance date are required",
+      });
+    }
+
+    // Validate YYYY-MM-DD format and calendar date
+    if (
+      !/^\d{4}-\d{2}-\d{2}$/.test(attendance_date) ||
+      new Date(`${attendance_date}T00:00:00Z`).toISOString().slice(0, 10) !== attendance_date
+    ) {
+      return res.status(400).json({
+        message: "Invalid attendance date. Use YYYY-MM-DD format.",
+      });
+    }
+
+    const formatTime = (ts) => {
+      if (!ts) return null;
+
+      return new Date(ts).toLocaleTimeString("en-IN", {
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: true,
+        timeZone: "Asia/Kolkata",
+      });
+    };
+
+    const secondsToHHMM = (seconds) => {
+      const total = Math.max(Number(seconds || 0), 0);
+      const hrs = Math.floor(total / 3600);
+      const mins = Math.floor((total % 3600) / 60);
+
+      return `${String(hrs).padStart(2, "0")}:${String(mins).padStart(2, "0")}`;
+    };
+
+    // First check generated daily attendance
+    const attendanceResult = await DailyAttendance.findOne({
+      where: {
+        emp_id,
+        attendance_date,
+      },
+      attributes: ["punch_in", "punch_out", "total_hours"],
+      raw: true,
+    });
+
+    let attendance;
+
+    if (attendanceResult) {
+      const punchIn = attendanceResult.punch_in;
+
+      const samePunch =
+        punchIn &&
+        attendanceResult.punch_out &&
+        new Date(attendanceResult.punch_out).getTime() ===
+          new Date(punchIn).getTime();
+
+      const punchOut = samePunch ? null : attendanceResult.punch_out;
+
+      let totalHours = "00:00";
+
+      if (punchIn && punchOut) {
+        const totalSeconds =
+          (new Date(punchOut) - new Date(punchIn)) / 1000;
+
+        totalHours = secondsToHHMM(totalSeconds);
+      }
+
+      attendance = {
+        punch_in: formatTime(punchIn),
+        punch_out: formatTime(punchOut),
+        total_hours: totalHours,
+        status: !punchIn
+          ? "Absent"
+          : !punchOut
+          ? "Working"
+          : "Present",
+      };
+    } else {
+      // Fallback to activity logs if daily attendance is not generated
+      const liveRow = await ActivityLog.findOne({
+        where: {
+          emp_id,
+          [Op.and]: [
+            seqWhere(
+              fn("DATE", col("punch_time")),
+              "=",
+              attendance_date
+            ),
+          ],
+        },
+        attributes: [
+          [fn("MIN", col("punch_time")), "punch_in"],
+          [fn("MAX", col("punch_time")), "punch_out"],
+        ],
+        raw: true,
+      });
+
+      if (!liveRow || !liveRow.punch_in) {
+        attendance = {
+          punch_in: null,
+          punch_out: null,
+          total_hours: "00:00",
+          status: "Absent",
+        };
+      } else {
+        const samePunch =
+          liveRow.punch_out &&
+          new Date(liveRow.punch_out).getTime() ===
+            new Date(liveRow.punch_in).getTime();
+
+        const punchOut = samePunch ? null : liveRow.punch_out;
+
+        const totalSeconds = punchOut
+          ? (new Date(punchOut) - new Date(liveRow.punch_in)) / 1000
+          : (new Date() - new Date(liveRow.punch_in)) / 1000;
+
+        attendance = {
+          punch_in: formatTime(liveRow.punch_in),
+          punch_out: formatTime(punchOut),
+          total_hours: secondsToHHMM(totalSeconds),
+          status: punchOut ? "Present" : "Working",
+        };
+      }
+    }
+
+    return res.status(200).json({
+      emp_id,
+      attendance_date,
+      attendance,
+    });
+  } catch (err) {
+    console.error("getAttendanceByEmployeeAndDate error:", err);
+
+    return res.status(500).json({
+      message: "Server error",
+      error: err.message,
+    });
+  }
+};
+
+
 /* ============================================================
    MY ATTENDANCE HISTORY (model-based)
    ============================================================ */
@@ -2075,5 +2220,206 @@ exports.exportActivityLog = async (req, res) => {
   } catch (error) {
     console.error("Export Data Error:", error);
     res.status(500).json({ success: false, message: "Export Data Error" });
+  }
+};
+
+
+exports.getEmployeeAttendanceWithShifts = async (req, res) => {
+  try {
+    const { emp_id, from_date, to_date } = req.query;
+
+    // Validate required parameters
+    if (!emp_id || !from_date || !to_date) {
+      return res.status(400).json({
+        success: false,
+        message: "Employee ID, from date and to date are required",
+      });
+    }
+
+    // Validate date format and actual calendar dates
+    const isValidDate = (date) =>
+      /^\d{4}-\d{2}-\d{2}$/.test(date) &&
+      !Number.isNaN(Date.parse(`${date}T00:00:00Z`)) &&
+      new Date(`${date}T00:00:00Z`).toISOString().slice(0, 10) === date;
+
+    if (!isValidDate(from_date) || !isValidDate(to_date)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid date. Use YYYY-MM-DD format.",
+      });
+    }
+
+    if (from_date > to_date) {
+      return res.status(400).json({
+        success: false,
+        message: "From date cannot be greater than to date",
+      });
+    }
+
+    const formatTime = (value) => {
+      if (!value) return null;
+
+      return new Date(value).toLocaleTimeString("en-IN", {
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: true,
+        timeZone: "Asia/Kolkata",
+      });
+    };
+
+    const query = `
+      WITH dates AS (
+        SELECT generate_series(
+          CAST(:from_date AS DATE),
+          CAST(:to_date AS DATE),
+          INTERVAL '1 day'
+        )::DATE AS attendance_date
+      ),
+
+      employee AS (
+        SELECT
+          o.or_emp_id AS emp_id,
+          p.pr_id,
+          CONCAT_WS(
+            ' ',
+            p.pr_first_name,
+            p.pr_last_name
+          ) AS employee_name
+        FROM public.organizations o
+        INNER JOIN public.personal p
+          ON p.pr_id = o.pr_id
+        WHERE TRIM(o.or_emp_id) = TRIM(:emp_id)
+        LIMIT 1
+      )
+
+      SELECT
+        e.emp_id,
+        e.pr_id,
+        e.employee_name,
+        d.attendance_date,
+
+        da.punch_in,
+        da.punch_out,
+        da.total_hours,
+        da.expected_hours,
+        da.status_id,
+
+        COALESCE(ast.status_name, 'Absent') AS status,
+
+        da.shift_id,
+
+        sm.sm_shift_code AS shift_code,
+        sm.sm_shift_name AS shift_name,
+        TO_CHAR(sm.sm_start_time, 'HH24:MI') AS shift_start_time,
+        TO_CHAR(sm.sm_end_time, 'HH24:MI') AS shift_end_time,
+        sm.sm_expected_hours AS shift_expected_hours,
+        sm.sm_half_day_hours AS shift_half_day_hours,
+        sm.sm_grace_in_minutes AS shift_grace_in_minutes,
+        sm.sm_grace_out_minutes AS shift_grace_out_minutes,
+        sm.sm_is_overnight AS shift_is_overnight,
+
+        COALESCE(
+          EXTRACT(EPOCH FROM da.total_hours),
+          0
+        ) AS total_seconds
+
+      FROM dates d
+
+      CROSS JOIN employee e
+
+      LEFT JOIN public.daily_attendance da
+        ON TRIM(da.emp_id) = TRIM(e.emp_id)
+        AND da.attendance_date = d.attendance_date
+        AND da.is_current = TRUE
+
+      LEFT JOIN public.attendence_status ast
+        ON ast.id = da.status_id
+        AND COALESCE(ast.is_active, TRUE) = TRUE
+
+      LEFT JOIN public.shift_master sm
+        ON sm.sm_shift_id = da.shift_id
+
+      ORDER BY d.attendance_date ASC;
+    `;
+
+    const rows = await sequelize.query(query, {
+      replacements: {
+        emp_id,
+        from_date,
+        to_date,
+      },
+      type: sequelize.QueryTypes.SELECT,
+    });
+
+    if (rows.length === 0) {
+      return res.status(404).json({
+        success: false,
+        message: "Employee not found",
+      });
+    }
+
+    const attendance = rows.map((row) => {
+      const totalSeconds = Number(row.total_seconds) || 0;
+
+      const hours = Math.floor(totalSeconds / 3600);
+      const minutes = Math.floor((totalSeconds % 3600) / 60);
+
+      return {
+        attendance_date: row.attendance_date,
+
+        punch_in: formatTime(row.punch_in),
+        punch_out: formatTime(row.punch_out),
+
+        total_hours:
+          `${String(hours).padStart(2, "0")}:` +
+          `${String(minutes).padStart(2, "0")}`,
+
+        expected_hours: row.expected_hours || null,
+
+        status_id: row.status_id || null,
+        status: row.status,
+
+        shift_id: row.shift_id || null,
+
+        shift: row.shift_id
+          ? {
+              shift_id: row.shift_id,
+              code: row.shift_code,
+              name: row.shift_name,
+              start_time: row.shift_start_time,
+              end_time: row.shift_end_time,
+              expected_hours: Number(row.shift_expected_hours),
+              half_day_hours: Number(row.shift_half_day_hours),
+              grace_in_minutes: row.shift_grace_in_minutes,
+              grace_out_minutes: row.shift_grace_out_minutes,
+              is_overnight: row.shift_is_overnight,
+            }
+          : null,
+      };
+    });
+
+    return res.status(200).json({
+      success: true,
+      employee: {
+        emp_id: rows[0].emp_id,
+        pr_id: rows[0].pr_id,
+        name: rows[0].employee_name,
+      },
+      date_range: {
+        from_date,
+        to_date,
+      },
+      total_days: attendance.length,
+      attendance,
+    });
+
+  } catch (error) {
+    console.error("getEmployeeAttendanceWithShifts error:", error);
+
+    return res.status(500).json({
+      success: false,
+      message: "Failed to fetch employee attendance and shift details",
+      error: error.message,
+    });
   }
 };

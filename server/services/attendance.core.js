@@ -13,28 +13,26 @@
  *   Each field falls back individually:
  *      COALESCE(shift_master value, attendance_settings value)
  *
- * PUNCH PAIRING (several in / out punches per day)
+ * PUNCHES (several in / out punches per day)
  *   Devices send punch_type = 'IN' for every scan, so punch_type is ignored.
  *   1. A punch closer than PUNCH_DEBOUNCE_SECONDS to the previous punch of the
  *      same day is a double scan and is dropped.
- *   2. The remaining punches are paired by order: 1st = IN, 2nd = OUT,
- *      3rd = IN, 4th = OUT, ...
- *   3. Worked time = sum of the COMPLETED sessions, each reduced by the unpaid
- *      breaks that overlap that session. Time between an OUT and the next IN
- *      never counts.
- *   4. punch_in  = first IN of the day.
- *      punch_out = last OUT of a completed pair (NULL while there is only one
- *      punch). A trailing IN with no OUT is an "open session": the employee is
- *      inside, or the OUT is missing.
+ *   2. punch_in  = first punch of the day.
+ *      punch_out = last punch of the day (NULL while there is only one punch).
+ *   3. Worked time = punch_out - punch_in, reduced by the unpaid breaks that
+ *      overlap it.
  *
  * STATUS RULE (priority order)
  *   1. Holiday
  *   2. Weekly Off
- *   3. Approved paid leave            -> Leave
- *   4. Approved unpaid leave          -> Unpaid Leave
- *   5. No punch on the date           -> Absent
- *   6. No completed IN -> OUT session -> Single Punch
- *   7. At least one completed session (worked = sum of sessions):
+ *   3. No punch + approved paid leave      -> Leave
+ *   4. No punch + approved unpaid leave    -> Unpaid Leave
+ *      No punch + approved half-day leave  -> Half Day Leave
+ *   5. No punch, no leave                  -> Absent
+ *   When there is a punch, approved leave is ignored and the punch times decide:
+ *   6. Punch far outside the shift         -> Irregular Punch
+ *   7. Only one punch                      -> Single Punch
+ *   8. Two or more punches:
  *        worked >= expected - (grace_in + grace_out)  -> Present
  *        worked >= half_day_hours                     -> Half Day
  *        otherwise                                    -> Short Attendance
@@ -42,7 +40,8 @@
  * FLAGS (never change the status)
  *   is_late_arrived : first IN > expected start + grace_in
  *   is_early_gone   : last OUT < expected end - EARLY_GO_THRESHOLD_MINUTES
- *                     (never set while there is an open session)
+ *   Both also apply on leave days that have punches. A FIRST_HALF leave skips
+ *   the late flag and a SECOND_HALF leave skips the early-go flag.
  *
  * VERSIONED ROWS (attendance regularization)
  *   The target tables keep one row per VERSION of a day. Exactly one row per
@@ -153,8 +152,8 @@ const shiftColumns = `
     COALESCE(defaults.is_working_day, TRUE) AS default_is_working_day
 `;
 
-// Non-working day (no late / early-go flags, no expected hours for holiday / weekly off).
-const EXCLUDED_DAY = `(dk.is_holiday OR dk.is_weekly_off OR dk.is_paid_leave OR dk.is_unpaid_leave)`;
+// Holiday / weekly off: no late / early-go flags.
+const EXCLUDED_DAY = `(dk.is_holiday OR dk.is_weekly_off)`;
 
 // A regularized row where HR supplied only the PUNCH IN.
 // The punch out still has to come from attendance_logs, so the cron may update it.
@@ -221,7 +220,7 @@ function buildAttendanceQuery({ table, notify = false }) {
     early_go = EXCLUDED.early_go,
     is_early_gone = EXCLUDED.is_early_gone,
     status_id = EXCLUDED.status_id,
-     shift_id = EXCLUDED.shift_id,
+    shift_id = EXCLUDED.shift_id,
     updated_at = CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata'
   /* HR-regularized rows are not overwritten, except to fill in the punch out
      when HR only regularized the punch in */
@@ -321,10 +320,6 @@ final_assigned_punches AS
     punch_local::DATE AS attendance_date
   FROM punch_data
 ),
-
-/* ---------- IN / OUT pairing ----------
-   punch_type is ignored (devices send 'IN' for every scan): the 1st punch of
-   the day is IN, the 2nd OUT, the 3rd IN, and so on. */
 
 /* drop double scans: a punch too close to the previous punch of the day */
 debounced_punches AS
@@ -830,9 +825,11 @@ calculated AS
     CASE
       WHEN dk.is_holiday THEN sid.holiday_id
       WHEN dk.is_weekly_off THEN sid.weekly_off_id
-      WHEN dk.is_paid_leave THEN sid.leave_id
-      WHEN dk.is_unpaid_leave THEN COALESCE(sid.unpaid_leave_id, sid.leave_id)
-      WHEN dk.is_half_day_leave THEN sid.half_day_leave_id
+      /* approved leave counts only when there is no punch at all */
+      WHEN p.punch_in IS NULL AND dk.is_paid_leave THEN sid.leave_id
+      WHEN p.punch_in IS NULL AND dk.is_unpaid_leave
+        THEN COALESCE(sid.unpaid_leave_id, sid.leave_id)
+      WHEN p.punch_in IS NULL AND dk.is_half_day_leave THEN sid.half_day_leave_id
       WHEN p.punch_in IS NULL THEN sid.absent_id
       /* irregular punch: first punch > 100 min before shift start, or last
          punch > 100 min after shift end (also when there is only a punch in).
@@ -859,7 +856,7 @@ calculated AS
            COALESCE(sr.sm_half_day_hours, sr.sm_expected_hours / 2.0)
         THEN sid.half_day_id
       ELSE sid.short_attendance_id
-        END AS status_id,
+    END AS status_id,
 
     sr.esr_shift_id AS shift_id
 
@@ -875,6 +872,5 @@ calculated AS
 ${tail};
 `;
 }
-
 
 module.exports = { buildAttendanceQuery, BACKFILL_START_DATE };

@@ -1,6 +1,6 @@
 const express = require("express");
 const auth = require("../middlewares/authMiddleware");
-const {getMyAttendance,getMyTodayAttendance, getMyHolidays} = require("../controllers/attendance.controller");
+const {getMyAttendance,getMyTodayAttendance, getMyHolidays, getAttendanceByEmployeeAndDat,getEmployeeAttendanceWithShiftse, getAttendanceByEmployeeAndDate, getEmployeeAttendanceWithShifts} = require("../controllers/attendance.controller");
 const {db} = require("../db/connectDB");
 const { isAdmin } = require("../middlewares/roleMiddleware");
 const authMiddleware = require("../middlewares/authMiddleware");
@@ -14,7 +14,9 @@ const router = express.Router();
 // Employ Punch In  &  Punch Out
 
 router.get("/today",auth,getMyTodayAttendance)
-
+router.get("/get-employee-punches", getAttendanceByEmployeeAndDate);
+router.get("/shift-details", getEmployeeAttendanceWithShifts);
+// router.get("/shift-details", getShiftDetails);
 // Employ all previous attendence view
 
 router.get("/history",auth,getMyAttendance);
