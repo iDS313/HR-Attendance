@@ -5,6 +5,7 @@ const { AuditLog } = require("../auditModels");
 const db = require("../models");
 const { sequelize } = require("../db/SequelizeDB");
 const crypto = require("crypto");
+const { EmployeeShiftRoster, ShiftMaster } = db;
 
 const {
   Personal,
@@ -408,168 +409,165 @@ const parseStatus = (value) => {
    GET ALL EMPLOYEES PAGINATED
 ============================================================ */
 
+// Assumes these are already imported in this file, as in your current version:
+//   Op, col, literal (from "sequelize"), db, Personal, Organizations,
+//   UserRoleRelation, UsrRoleMaster, Login, UserImage, EmployeeShiftRoster,
+//   ShiftMaster, and parseStatus(value) -> true | false | undefined
+
+const MAX_LIMIT = 10000;
+
+const hasValue = (v) => v !== undefined && v !== null && String(v).trim() !== "";
+
+const toDateStr = (v) => (v ? String(v).slice(0, 10) : null);
+
+const getLocalToday = () => {
+  const d = new Date();
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(
+    d.getDate()
+  ).padStart(2, "0")}`;
+};
+
+const fullName = (first, last) => `${first || ""} ${last || ""}`.trim();
+
+// Organizations can come back as an object or an array depending on association
+const getPrimaryOrg = (person) => {
+  const orgs = person?.organizations;
+  if (!orgs) return null;
+  return Array.isArray(orgs) ? orgs[0] || null : orgs;
+};
+
+// One search condition used for the list, the total, and the summary counts.
+// Matches name / personal email, and employee ID / org emails via a lookup
+// on the organizations table (avoids invalid column references).
+const buildSearchWhere = async (searchValue) => {
+  if (!searchValue) return {};
+
+  const like = `%${searchValue}%`;
+
+  const orgMatches = await Organizations.findAll({
+    attributes: ["pr_id"],
+    where: {
+      [Op.or]: [
+        { or_emp_id: { [Op.iLike]: like } },
+        { or_organization_email: { [Op.iLike]: like } },
+        { or_official_email: { [Op.iLike]: like } },
+      ],
+    },
+    raw: true,
+  });
+
+  const matchingPrIds = [
+    ...new Set(orgMatches.map((r) => r.pr_id).filter((v) => v !== null && v !== undefined)),
+  ];
+
+  return {
+    [Op.or]: [
+      { pr_first_name: { [Op.iLike]: like } },
+      { pr_last_name: { [Op.iLike]: like } },
+      { pr_email: { [Op.iLike]: like } },
+      { pr_id: { [Op.in]: matchingPrIds } },
+    ],
+  };
+};
+
 const getAllEmployeesPaginated = async (req, res) => {
   try {
-    const page = Math.max(parseInt(req.query.page) || 1, 1);
-    const limit = Math.max(parseInt(req.query.limit) || 10, 1);
+    const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
+    const limit = Math.min(Math.max(parseInt(req.query.limit, 10) || 10, 1), MAX_LIMIT);
     const offset = (page - 1) * limit;
 
-    const { search = "", department, designation, status } = req.query;
+    const searchValue = String(req.query.search ?? "").trim();
+    const { department, designation } = req.query;
+    const statusFilter = parseStatus(req.query.status);
 
-    const { EmployeeShiftRoster, ShiftMaster } = db;
+    const today = getLocalToday();
 
-    const searchValue = String(search).trim();
-    const statusFilter = parseStatus(status);
+    // ========================================================
+    // FILTERS
+    // ========================================================
 
-    const toDateStr = (v) => (v ? String(v).slice(0, 10) : null);
-
-    const getLocalToday = () => {
-      const d = new Date();
-
-      return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(
-        2,
-        "0"
-      )}-${String(d.getDate()).padStart(2, "0")}`;
-    };
-
-    // ============================================================
-    // PERSONAL FILTER
-    // ============================================================
-
-    const personalWhere = {};
-
-    if (searchValue) {
-      personalWhere[Op.or] = [
-        { pr_first_name: { [Op.iLike]: `%${searchValue}%` } },
-        { pr_last_name: { [Op.iLike]: `%${searchValue}%` } },
-        { pr_email: { [Op.iLike]: `%${searchValue}%` } },
-      ];
-    }
-
-    // ============================================================
-    // SUMMARY SEARCH FILTER
-    // ============================================================
-
-    const summaryPersonalWhere = {};
-
-    if (searchValue) {
-      summaryPersonalWhere[Op.or] = [
-        { pr_first_name: { [Op.iLike]: `%${searchValue}%` } },
-        { pr_last_name: { [Op.iLike]: `%${searchValue}%` } },
-        { pr_email: { [Op.iLike]: `%${searchValue}%` } },
-      ];
-    }
-
-    // ============================================================
-    // ORGANIZATION FILTER
-    // ============================================================
+    const searchWhere = await buildSearchWhere(searchValue);
 
     const orgWhere = {};
-
-    if (department !== undefined && department !== "") {
-      orgWhere.or_department_id = department;
-    }
-
-    if (designation !== undefined && designation !== "") {
-      orgWhere.or_designation_id = designation;
-    }
-
-    if (statusFilter !== undefined) {
-      orgWhere.or_is_active = statusFilter;
-    }
-
-    if (searchValue) {
-      orgWhere[Op.or] = [
-        { or_emp_id: { [Op.iLike]: `%${searchValue}%` } },
-        { or_organization_email: { [Op.iLike]: `%${searchValue}%` } },
-      ];
-    }
+    if (hasValue(department)) orgWhere.or_department_id = department;
+    if (hasValue(designation)) orgWhere.or_designation_id = designation;
+    if (statusFilter !== undefined) orgWhere.or_is_active = statusFilter;
 
     const hasOrgFilter = Object.keys(orgWhere).length > 0;
 
-    // ============================================================
-    // TOTAL EMPLOYEES
-    // ============================================================
-
-    const total = await Personal.count({
-      where: personalWhere,
-      include: [
-        {
-          model: Organizations,
-          as: "organizations",
-          required: hasOrgFilter,
-          where: hasOrgFilter ? orgWhere : undefined,
-        },
-      ],
-      distinct: true,
-      col: "pr_id",
-    });
-
-    // ============================================================
-    // ACTIVE / INACTIVE SUMMARY
-    // ============================================================
-
-    const allActive = await Organizations.count({
-      where: {
-        ...summaryPersonalWhere,
-        or_is_active: true,
-      },
-      distinct: true,
-      col: "pr_id",
-    });
-
-    const allInactive = await Organizations.count({
-      where: {
-        ...summaryPersonalWhere,
-        or_is_active: false,
-      },
-      distinct: true,
-      col: "pr_id",
-    });
-
-    // ============================================================
-    // NEW JOINERS
-    // ============================================================
+    // ========================================================
+    // TOTAL + SUMMARY (run in parallel)
+    // ========================================================
 
     const sixMonthsAgo = new Date();
     sixMonthsAgo.setMonth(sixMonthsAgo.getMonth() - 6);
 
-    const newJoiners = await Personal.count({
-      where: personalWhere,
-      include: [
-        {
-          model: Organizations,
-          as: "organizations",
-          required: true,
-          where: {
-            ...orgWhere,
-            or_is_active: true,
-            or_joining_date: {
-              [Op.ne]: null,
-              [Op.lte]: new Date(),
-              [Op.gte]: sixMonthsAgo,
+    const countByStatus = (isActive) =>
+      Personal.count({
+        where: searchWhere,
+        include: [
+          {
+            model: Organizations,
+            as: "organizations",
+            required: true,
+            attributes: [],
+            where: { or_is_active: isActive },
+          },
+        ],
+        distinct: true,
+        col: "pr_id",
+      });
+
+    const [total, allActive, allInactive, newJoiners] = await Promise.all([
+      Personal.count({
+        where: searchWhere,
+        include: [
+          {
+            model: Organizations,
+            as: "organizations",
+            required: hasOrgFilter,
+            attributes: [],
+            where: hasOrgFilter ? orgWhere : undefined,
+          },
+        ],
+        distinct: true,
+        col: "pr_id",
+      }),
+      countByStatus(true),
+      countByStatus(false),
+      Personal.count({
+        where: searchWhere,
+        include: [
+          {
+            model: Organizations,
+            as: "organizations",
+            required: true,
+            attributes: [],
+            where: {
+              ...orgWhere,
+              or_is_active: true,
+              or_joining_date: {
+                [Op.ne]: null,
+                [Op.gte]: sixMonthsAgo,
+                [Op.lte]: new Date(),
+              },
             },
           },
-        },
-      ],
-      distinct: true,
-      col: "pr_id",
-    });
+        ],
+        distinct: true,
+        col: "pr_id",
+      }),
+    ]);
 
-    // ============================================================
-    // STEP 1: FETCH UNIQUE PAGINATED EMPLOYEE IDS
-    //
-    // NOTE: the table alias in the generated SQL is lowercase
-    // ("personal"), so col() must use "personal.pr_id". Using
-    // "Personal.pr_id" causes: missing FROM-clause entry for
-    // table "Personal".
-    // ============================================================
+    // ========================================================
+    // STEP 1: PAGINATED UNIQUE EMPLOYEE IDS
+    // NOTE: the table alias is lowercase "personal", so col() uses
+    // "personal.pr_id".
+    // ========================================================
 
     const employeeIdRows = await Personal.findAll({
       attributes: ["pr_id"],
-
-      where: personalWhere,
-
+      where: searchWhere,
       include: [
         {
           model: Organizations,
@@ -579,16 +577,13 @@ const getAllEmployeesPaginated = async (req, res) => {
           where: hasOrgFilter ? orgWhere : undefined,
         },
       ],
-
       group: [col("personal.pr_id")],
-
       order: [
         [
           literal(`
             MIN(
               CASE
-                WHEN "organizations"."or_is_active" = true
-                THEN 0
+                WHEN "organizations"."or_is_active" = true THEN 0
                 ELSE 1
               END
             )
@@ -596,8 +591,7 @@ const getAllEmployeesPaginated = async (req, res) => {
           "ASC",
         ],
         [
-          // Safe cast: non-numeric employee IDs (e.g. "EMP001") become NULL
-          // instead of throwing "invalid input syntax for type bigint".
+          // Non-numeric employee IDs become NULL instead of a BIGINT cast error
           literal(`
             MIN(
               CASE
@@ -610,30 +604,23 @@ const getAllEmployeesPaginated = async (req, res) => {
         ],
         [col("personal.pr_id"), "ASC"],
       ],
-
       limit,
       offset,
       subQuery: false,
-
       raw: true,
     });
 
     const employeeIds = employeeIdRows.map((row) => row.pr_id);
 
-    // ============================================================
-    // STEP 2: FETCH COMPLETE EMPLOYEE RECORDS
-    // ============================================================
+    // ========================================================
+    // STEP 2: FULL RECORDS FOR THIS PAGE
+    // ========================================================
 
     let employees = [];
 
     if (employeeIds.length > 0) {
       employees = await Personal.findAll({
-        where: {
-          pr_id: {
-            [Op.in]: employeeIds,
-          },
-        },
-
+        where: { pr_id: { [Op.in]: employeeIds } },
         include: [
           {
             model: Organizations,
@@ -655,7 +642,7 @@ const getAllEmployeesPaginated = async (req, res) => {
             ],
           },
           {
-            // Only lg_id is needed; the password hash is never loaded.
+            // Only lg_id is needed; the password hash is never loaded
             model: Login,
             as: "login",
             required: false,
@@ -673,28 +660,48 @@ const getAllEmployeesPaginated = async (req, res) => {
         ],
       });
 
-      // ============================================================
-      // STEP 3: PRESERVE ORIGINAL EMPLOYEE ORDER
-      // ============================================================
-
+      // Keep the paginated order
       const employeeOrder = new Map(
         employeeIds.map((id, index) => [String(id), index])
       );
 
       employees.sort(
-        (a, b) =>
-          employeeOrder.get(String(a.pr_id)) -
-          employeeOrder.get(String(b.pr_id))
+        (a, b) => employeeOrder.get(String(a.pr_id)) - employeeOrder.get(String(b.pr_id))
       );
     }
 
-    // ============================================================
-    // STEP 4: FETCH CURRENT SHIFT
-    // ============================================================
+    // ========================================================
+    // STEP 3: REPORTING-TO NAMES (one query for the whole page)
+    // or_reporting_to_id references personal.pr_id
+    // ========================================================
+
+    const reportingIds = [
+      ...new Set(
+        employees
+          .map((p) => getPrimaryOrg(p)?.or_reporting_to_id)
+          .filter((v) => v !== null && v !== undefined)
+      ),
+    ];
+
+    const reportingNameById = new Map();
+
+    if (reportingIds.length > 0) {
+      const managers = await Personal.findAll({
+        attributes: ["pr_id", "pr_first_name", "pr_last_name"],
+        where: { pr_id: { [Op.in]: reportingIds } },
+        raw: true,
+      });
+
+      managers.forEach((m) => {
+        reportingNameById.set(String(m.pr_id), fullName(m.pr_first_name, m.pr_last_name));
+      });
+    }
+
+    // ========================================================
+    // STEP 4: CURRENT SHIFT ROSTERS (two queries for the whole page)
+    // ========================================================
 
     const fetchedEmployeeIds = employees.map((p) => p.pr_id);
-
-    const today = getLocalToday();
 
     const currentRosterByPr = {};
     const shiftById = {};
@@ -702,9 +709,7 @@ const getAllEmployeesPaginated = async (req, res) => {
     if (fetchedEmployeeIds.length > 0) {
       const rosters = await EmployeeShiftRoster.findAll({
         where: {
-          Esr_pr_id: {
-            [Op.in]: fetchedEmployeeIds,
-          },
+          Esr_pr_id: { [Op.in]: fetchedEmployeeIds },
           Esr_IsActive: true,
         },
         order: [["Esr_roster_id", "DESC"]],
@@ -715,11 +720,7 @@ const getAllEmployeesPaginated = async (req, res) => {
 
       if (shiftIds.length > 0) {
         const shifts = await ShiftMaster.findAll({
-          where: {
-            Sm_shift_id: {
-              [Op.in]: shiftIds,
-            },
-          },
+          where: { Sm_shift_id: { [Op.in]: shiftIds } },
           raw: true,
         });
 
@@ -728,38 +729,33 @@ const getAllEmployeesPaginated = async (req, res) => {
         });
       }
 
-  rosters.forEach((r) => {
+      // Rosters are newest first, so the first one covering today wins
+      rosters.forEach((r) => {
         const from = toDateStr(r.Esr_from_date);
         const to = toDateStr(r.Esr_to_date);
-
         const coversToday = from && from <= today && (!to || to >= today);
 
         if (coversToday && !currentRosterByPr[r.Esr_pr_id]) {
           currentRosterByPr[r.Esr_pr_id] = r;
         }
       });
-    
     }
 
-    // ============================================================
-    // STEP 5: FORMAT EMPLOYEES
-    // ============================================================
+    // ========================================================
+    // STEP 5: FORMAT
+    // ========================================================
 
     const rows = employees.map((p) => {
-      const org = p.organizations
-        ? Array.isArray(p.organizations)
-          ? p.organizations[0]
-          : p.organizations
-        : null;
-
+      const org = getPrimaryOrg(p);
       const loginRow = p.login;
-
-      const img =
-        p.userImages && p.userImages.length > 0 ? p.userImages[0] : null;
-
+      const img = p.userImages && p.userImages.length > 0 ? p.userImages[0] : null;
       const roster = currentRosterByPr[p.pr_id] || null;
-
       const shift = roster ? shiftById[roster.Esr_shift_id] || null : null;
+
+      const reportingToName =
+        org?.or_reporting_to_id !== null && org?.or_reporting_to_id !== undefined
+          ? reportingNameById.get(String(org.or_reporting_to_id)) || null
+          : null;
 
       return {
         id: p.pr_id,
@@ -769,11 +765,8 @@ const getAllEmployeesPaginated = async (req, res) => {
           email: p.pr_email,
           first_name: p.pr_first_name,
           last_name: p.pr_last_name,
-
-          full_name: `${p.pr_first_name || ""} ${p.pr_last_name || ""}`.trim(),
-
+          full_name: fullName(p.pr_first_name, p.pr_last_name),
           dob: p.pr_dob ? String(p.pr_dob).slice(0, 10) : null,
-
           gender_id: p.pr_gender_id,
           blood_group_id: p.pr_blood_group_id,
           marital_status_id: p.pr_marital_status_id,
@@ -800,6 +793,7 @@ const getAllEmployeesPaginated = async (req, res) => {
               official_email: org.or_official_email,
               official_contact: org.or_official_contact,
               reporting_to_id: org.or_reporting_to_id,
+              reporting_to_name: reportingToName,
               department_id: org.or_department_id,
               designation_id: org.or_designation_id,
               joining_date: toDateStr(org.or_joining_date),
@@ -816,7 +810,7 @@ const getAllEmployeesPaginated = async (req, res) => {
               roster_id: roster.Esr_roster_id,
               shift_id: roster.Esr_shift_id,
               shift_name: shift ? shift.Sm_shift_name : null,
-              expected_hrs: shift ? shift. Sm_expected_hours : null,
+              expected_hrs: shift ? shift.Sm_expected_hours : null,
               assignment_type: roster.Esr_assignment_type,
               from_date: toDateStr(roster.Esr_from_date),
               to_date: toDateStr(roster.Esr_to_date),
@@ -825,19 +819,13 @@ const getAllEmployeesPaginated = async (req, res) => {
 
         roles: (p.userRoles || [])
           .map((r) =>
-            r.role
-              ? {
-                  role_id: r.role.rm_role_id,
-                  role_name: r.role.rm_role_name,
-                }
-              : null
+            r.role ? { role_id: r.role.rm_role_id, role_name: r.role.rm_role_name } : null
           )
           .filter(Boolean),
 
         login: loginRow
           ? {
               login_id: loginRow.lg_id,
-              // A login row exists, so a password has been set up.
               has_password: true,
             }
           : null,
@@ -851,15 +839,11 @@ const getAllEmployeesPaginated = async (req, res) => {
       };
     });
 
-    // ============================================================
-    // PAGINATION
-    // ============================================================
+    // ========================================================
+    // PAGINATION + RESPONSE
+    // ========================================================
 
     const totalPages = Math.ceil(total / limit);
-
-    // ============================================================
-    // RESPONSE
-    // ============================================================
 
     return res.status(200).json({
       success: true,
@@ -882,13 +866,8 @@ const getAllEmployeesPaginated = async (req, res) => {
 
       filters: {
         search: searchValue || null,
-
-        department:
-          department !== undefined && department !== "" ? department : null,
-
-        designation:
-          designation !== undefined && designation !== "" ? designation : null,
-
+        department: hasValue(department) ? department : null,
+        designation: hasValue(designation) ? designation : null,
         status: statusFilter === undefined ? null : statusFilter,
       },
 
