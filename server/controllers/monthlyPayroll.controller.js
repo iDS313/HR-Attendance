@@ -1595,6 +1595,11 @@ exports.employeeStatus = async (req, res) => {
              mp.mp_payment_status,
              CAST(mp.mp_payment_date AS TEXT) AS mp_payment_date,
              CAST(mp.mp_payroll_run_date AS DATE)::text AS mp_payroll_run_date,
+             TO_CHAR(mp.mp_created_at AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD HH24:MI:SS') AS mp_configuration_time,
+
+             draft.pd_id,
+             TO_CHAR(draft.pd_updated_at AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD HH24:MI:SS') AS draft_last_change,
+             TO_CHAR(draft.pd_created_at AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD') AS draft_save_date,
 
              -- Monthly payroll lock status
              COALESCE(epl.epl_is_locked, FALSE) AS epl_is_locked
@@ -1672,6 +1677,23 @@ exports.employeeStatus = async (req, res) => {
 
         ) mp ON TRUE
 
+        -- Saved payroll draft
+        LEFT JOIN LATERAL (
+          SELECT
+                 d.pd_id,
+                 d.pd_created_at,
+                 d.pd_updated_at
+
+            FROM employee_payroll_draft d
+
+           WHERE d.pd_pr_id = e.pr_id
+             AND d.pd_year = :year
+             AND d.pd_month = :month
+
+           LIMIT 1
+
+        ) draft ON TRUE
+
         -- Monthly payroll lock
         LEFT JOIN employee_payroll_lock epl
           ON epl.epl_pr_id = e.pr_id
@@ -1724,6 +1746,8 @@ exports.employeeStatus = async (req, res) => {
         : null;
 
       const isLocked = r.epl_is_locked === true;
+      const deductions = configured ? Number(r.deductions_monthly) : null;
+      const netSalary = configured ? round2(earnings - deductions) : null;
 
       return {
         pr_id: r.pr_id,
@@ -1779,10 +1803,19 @@ exports.employeeStatus = async (req, res) => {
             ? "CONFIGURED"
             : "NOT_CONFIGURED",
           mp_id: r.mp_id || null,
+          configuration_time: r.mp_configuration_time,
         },
 
         // Actual payroll generation status
         payroll_status: payrollStatus,
+        net_salary: netSalary,
+        saved_draft: r.pd_id
+          ? {
+              pd_id: r.pd_id,
+              last_change: r.draft_last_change,
+              save_date: r.draft_save_date,
+            }
+          : null,
 
         payroll: hasGeneratedPayroll
           ? {

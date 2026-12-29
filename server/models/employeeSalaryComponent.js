@@ -49,22 +49,27 @@ module.exports = (sequelize, DataTypes) => {
         allowNull: false,
       },
 
-   escd_monthly_amount: {
-  type: DataTypes.DECIMAL(14, 2),
-  allowNull: false,
-  defaultValue: 0,
-},
+      escd_monthly_amount: {
+        type: DataTypes.DECIMAL(14, 2),
+        allowNull: false,
+        defaultValue: 0,
+      },
 
-escd_annual_amount: {
-  type: DataTypes.DECIMAL(14, 2),
-  allowNull: false,
-  defaultValue: 0,
-},
+      escd_annual_amount: {
+        type: DataTypes.DECIMAL(14, 2),
+        allowNull: false,
+        defaultValue: 0,
+      },
 
       escd_created_at: {
         type: DataTypes.DATE,
         allowNull: false,
         defaultValue: DataTypes.NOW,
+      },
+      escd_override_amount: {
+        type: DataTypes.DECIMAL(12, 2),
+        allowNull: true,
+        defaultValue: null,
       },
     },
     {

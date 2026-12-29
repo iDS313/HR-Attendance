@@ -1,5 +1,6 @@
 // db/SequelizeDB.js
-require("dotenv").config({ path: require("path").join(__dirname, "..", ".env") });
+const path = require("path");
+require("dotenv").config({ path: path.resolve(__dirname, "..", "..", ".env") });
 const { Sequelize } = require("sequelize");
 const { Pool, types } = require("pg");
 

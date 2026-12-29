@@ -1,3 +1,4 @@
+
 const { Op } = require("sequelize");
 const db = require("../models");
 
@@ -42,6 +43,7 @@ const HARMLESS_KEYS = [
   "escd_component_type",
   "escd_monthly_amount",
   "escd_annual_amount",
+  "escd_override_amount",
   "escd_created_at",
   "payrollComponent",
   "default_calculation_type",
@@ -123,7 +125,6 @@ const parseUserId = (value, field, required = false) => {
   return n;
 };
 
-
 const employeeInclude = {
   model: Personal,
   as: "employee",
@@ -137,15 +138,16 @@ const employeeInclude = {
   include: [
     {
       model: Organizations,
-      as: "organizations", // 
+      as: "organizations",
       required: false,
-      attributes: ["or_official_email"], 
+      attributes: ["or_official_email"],
       separate: false,
       limit: 1,
       order: [["or_id", "DESC"]],
     },
   ],
 };
+
 const componentInclude = {
   model: Master,
   as: "payrollComponent",
@@ -268,35 +270,7 @@ const withHint = (error) =>
     ? `${error}. To set a fixed monthly amount send override_amount`
     : error;
 
-/*
- * CALCULATION RULES
- *
- * 1. override_amount -> FIXED monthly amount.
- * 2. FIXED value -> monthly amount.
- * 3. PERCENTAGE -> percentage of annual CTC / BASIC / GROSS.
- *
- * FIXED values are monthly amounts; percentage values use annual bases.
- */
 const decideCalculation = (input, defaults) => {
-  if (hasVal(input.override_amount)) {
-    const overrideAmount = Number(input.override_amount);
-
-    if (isNaN(overrideAmount)) {
-      throw new ApiError(400, "override_amount must be a number");
-    }
-
-    if (overrideAmount < 0) {
-      throw new ApiError(400, "override_amount cannot be negative");
-    }
-
-    return {
-      calcType: "FIXED",
-      base: null,
-      value: overrideAmount,
-      note: null,
-    };
-  }
-
   const calcType = hasVal(input.calculation_type)
     ? up(input.calculation_type)
     : defaults.calcType;
@@ -315,21 +289,6 @@ const decideCalculation = (input, defaults) => {
   }
 
   if (calcType === "PERCENTAGE") {
-    if (
-      hasVal(input.value) &&
-      !isNaN(Number(input.value)) &&
-      Number(input.value) > 100
-    ) {
-      return {
-        calcType: "FIXED",
-        base: null,
-        value: input.value,
-        note: `value ${Number(
-          input.value
-        )} is above 100, so it was taken as a fixed monthly amount instead of a percentage`,
-      };
-    }
-
     const base = hasVal(input.calculation_base)
       ? up(input.calculation_base)
       : defaults.base || defaults.masterBase || null;
@@ -342,44 +301,39 @@ const decideCalculation = (input, defaults) => {
     };
   }
 
-  return {
-    calcType,
-    base: null,
-    value: rawValue,
-    note: null,
-  };
+  throw new ApiError(400, "calculation_type must be FIXED or PERCENTAGE");
 };
 
 /*
- * ANNUAL CALCULATION ENGINE
+ * Annual calculation engine.
  *
- * Every value inside the Map is an annual amount.
- *
- * FIXED:
- *   value = monthly amount (annualized for the calculation map)
- *
- * PERCENTAGE:
- *   CTC    = percentage of annual CTC
- *   BASIC  = percentage of annual BASIC
- *   GROSS  = percentage of annual gross earnings
+ * overrideAmount is a manually entered MONTHLY amount.
+ * Its annual equivalent is overrideAmount * 12.
  */
 const calculate = (items, annualCtc) => {
   const annual = new Map();
   const ctc = Number(annualCtc);
 
+  const hasOverride = (item) =>
+    item.overrideAmount !== null &&
+    item.overrideAmount !== undefined;
+
   const percentageAmount = (item, baseAmount) =>
     round2((Number(baseAmount) * Number(item.value)) / 100);
 
-  // 1. Calculate fixed monthly amounts and annualize them for the map.
+  // 1. FIXED components and manually overridden components.
   items.forEach((item) => {
-    if (item.calcType === "FIXED") {
+    if (hasOverride(item)) {
+      annual.set(item.id, round2(Number(item.overrideAmount) * 12));
+    } else if (item.calcType === "FIXED") {
       annual.set(item.id, round2(Number(item.value) * 12));
     }
   });
 
-  // 2. Calculate percentage of annual CTC.
+  // 2. Percentage of CTC.
   items.forEach((item) => {
     if (
+      !hasOverride(item) &&
       item.calcType === "PERCENTAGE" &&
       item.base === "CTC"
     ) {
@@ -387,14 +341,15 @@ const calculate = (items, annualCtc) => {
     }
   });
 
-  // 3. Calculate percentage of annual BASIC.
-  if (
-    items.some(
-      (item) =>
-        item.calcType === "PERCENTAGE" &&
-        item.base === "BASIC"
-    )
-  ) {
+  // 3. Percentage of BASIC.
+  const hasBasicPercentage = items.some(
+    (item) =>
+      !hasOverride(item) &&
+      item.calcType === "PERCENTAGE" &&
+      item.base === "BASIC"
+  );
+
+  if (hasBasicPercentage) {
     const basic = items.find(
       (item) =>
         item.code === "BASIC" &&
@@ -412,37 +367,30 @@ const calculate = (items, annualCtc) => {
 
     items.forEach((item) => {
       if (
+        !hasOverride(item) &&
         item.calcType === "PERCENTAGE" &&
         item.base === "BASIC"
       ) {
-        annual.set(
-          item.id,
-          percentageAmount(item, basicAnnual)
-        );
+        annual.set(item.id, percentageAmount(item, basicAnnual));
       }
     });
   }
 
-  // 4. Calculate annual gross earnings.
+  // 4. Annual gross earnings.
   const earningsTotal = round2(
     items
       .filter((item) => item.type === "EARNING")
-      .reduce(
-        (sum, item) => sum + (annual.get(item.id) || 0),
-        0
-      )
+      .reduce((sum, item) => sum + (annual.get(item.id) || 0), 0)
   );
 
-  // 5. Calculate percentage of annual GROSS.
+  // 5. Percentage of GROSS.
   items.forEach((item) => {
     if (
+      !hasOverride(item) &&
       item.calcType === "PERCENTAGE" &&
       item.base === "GROSS"
     ) {
-      annual.set(
-        item.id,
-        percentageAmount(item, earningsTotal)
-      );
+      annual.set(item.id, percentageAmount(item, earningsTotal));
     }
   });
 
@@ -452,12 +400,6 @@ const calculate = (items, annualCtc) => {
   };
 };
 
-/*
- * SUMMARY
- *
- * Summary continues using monthly amounts for compatibility
- * with the existing frontend.
- */
 const buildSummary = (config, rows) => {
   const monthlyCtc = Number(config.esc_monthly_ctc);
 
@@ -486,41 +428,31 @@ const buildSummary = (config, rows) => {
 
   return {
     component_count: rows.length,
-
     annual_ctc: Number(config.esc_annual_ctc),
     monthly_ctc: monthlyCtc,
-
     earnings_total_monthly: earnings,
     earnings_total_annual: earningsAnnual,
-
     deductions_total_monthly: deductions,
     deductions_total_annual: deductionsAnnual,
-
     gross_salary_monthly: earnings,
     net_salary_monthly: round2(earnings - deductions),
-
     unallocated_ctc_monthly: round2(monthlyCtc - earnings),
     unallocated_ctc_annual: round2(
       Number(config.esc_annual_ctc) - earningsAnnual
     ),
-
     is_balanced: Math.abs(monthlyCtc - earnings) < 0.01,
   };
 };
 
 const getSummary = async (escId, transaction) => {
-  const config = await Config.findByPk(escId, {
-    transaction,
-  });
+  const config = await Config.findByPk(escId, { transaction });
 
   if (!config) {
     throw new ApiError(404, "Salary configuration not found");
   }
 
   const rows = await Item.findAll({
-    where: {
-      escd_esc_id: escId,
-    },
+    where: { escd_esc_id: escId },
     attributes: [
       "escd_component_type",
       "escd_monthly_amount",
@@ -533,31 +465,19 @@ const getSummary = async (escId, transaction) => {
   return buildSummary(config, rows);
 };
 
-/*
- * RECALCULATE
- *
- * Calculation happens annually.
- *
- * escd_annual_amount = calculated annual amount
- * escd_monthly_amount = annual amount / 12
- */
 const recalculate = async (
   escId,
   transaction,
   { requireBalanced = false } = {}
 ) => {
-  const config = await Config.findByPk(escId, {
-    transaction,
-  });
+  const config = await Config.findByPk(escId, { transaction });
 
   if (!config) {
     throw new ApiError(404, "Salary configuration not found");
   }
 
   const rows = await Item.findAll({
-    where: {
-      escd_esc_id: escId,
-    },
+    where: { escd_esc_id: escId },
     include: [
       {
         model: Master,
@@ -584,46 +504,33 @@ const recalculate = async (
       calcType: row.escd_calculation_type,
       base: row.escd_calculation_base,
       value: Number(row.escd_value),
+      overrideAmount:
+        row.escd_override_amount === null ||
+        row.escd_override_amount === undefined
+          ? null
+          : Number(row.escd_override_amount),
     };
   });
 
-  // IMPORTANT: calculate using annual CTC.
-  const { annual, earningsTotal } = calculate(
-    items,
-    config.esc_annual_ctc
-  );
-  const fixedMonthlyAmounts = new Map(
-    items
-      .filter((item) => item.calcType === "FIXED")
-      .map((item) => [item.id, round2(item.value)])
-  );
-
-  if (
-    earningsTotal >
-    Number(config.esc_annual_ctc) + 0.005
-  ) {
-    throw new ApiError(
-      400,
-      `Total annual earnings (${earningsTotal}) exceed the annual CTC (${Number(
-        config.esc_annual_ctc
-      )})`
-    );
-  }
+  const { annual } = calculate(items, config.esc_annual_ctc);
 
   for (const row of rows) {
+    const item = items.find((entry) => entry.id === row.escd_id);
     const annualAmount = annual.get(row.escd_id) || 0;
-    const monthlyAmount = fixedMonthlyAmounts.has(row.escd_id)
-      ? fixedMonthlyAmounts.get(row.escd_id)
-      : round2(annualAmount / 12);
+
+    const monthlyAmount =
+      item.overrideAmount !== null
+        ? round2(item.overrideAmount)
+        : item.calcType === "FIXED"
+          ? round2(item.value)
+          : round2(annualAmount / 12);
 
     await row.update(
       {
         escd_annual_amount: annualAmount,
         escd_monthly_amount: monthlyAmount,
       },
-      {
-        transaction,
-      }
+      { transaction }
     );
   }
 
@@ -652,33 +559,15 @@ const normalizeEntry = (entry) => {
     for (const key of keys) {
       if (hasVal(entry[key])) return entry[key];
     }
-
     return undefined;
   };
 
   return {
     pcm_id: pick("pcm_id", "escd_pcm_id"),
-
-    calculation_type: pick(
-      "calculation_type",
-      "escd_calculation_type"
-    ),
-
-    calculation_base: pick(
-      "calculation_base",
-      "escd_calculation_base"
-    ),
-
-    value: pick(
-      "value",
-      "escd_value",
-      "amount"
-    ),
-
-    override_amount: pick(
-      "override_amount",
-      "modified_value"
-    ),
+    calculation_type: pick("calculation_type", "escd_calculation_type"),
+    calculation_base: pick("calculation_base", "escd_calculation_base"),
+    value: pick("value", "escd_value", "amount"),
+    override_amount: pick("override_amount", "modified_value"),
   };
 };
 
@@ -702,17 +591,11 @@ const normalizeEntries = (list, allowEmpty = false) => {
     const id = parseInt(entry.pcm_id, 10);
 
     if (isNaN(id)) {
-      throw new ApiError(
-        400,
-        "pcm_id is required for every component"
-      );
+      throw new ApiError(400, "pcm_id is required for every component");
     }
 
     if (seen.has(id)) {
-      throw new ApiError(
-        400,
-        `pcm_id ${id} is repeated in the request`
-      );
+      throw new ApiError(400, `pcm_id ${id} is repeated in the request`);
     }
 
     seen.add(id);
@@ -724,25 +607,23 @@ const normalizeEntries = (list, allowEmpty = false) => {
 const findIgnoredKeys = (list) => {
   const warnings = [];
 
-  (Array.isArray(list) ? list : []).forEach(
-    (entry, index) => {
-      if (!entry || typeof entry !== "object") return;
+  (Array.isArray(list) ? list : []).forEach((entry, index) => {
+    if (!entry || typeof entry !== "object") return;
 
-      const ignored = Object.keys(entry).filter(
-        (key) =>
-          !ENTRY_KEYS.includes(key) &&
-          !HARMLESS_KEYS.includes(key)
+    const ignored = Object.keys(entry).filter(
+      (key) =>
+        !ENTRY_KEYS.includes(key) &&
+        !HARMLESS_KEYS.includes(key)
+    );
+
+    if (ignored.length > 0) {
+      warnings.push(
+        `components[${index}]: ignored unknown field(s): ${ignored.join(
+          ", "
+        )}. Use value, amount, calculation_type, calculation_base or override_amount`
       );
-
-      if (ignored.length > 0) {
-        warnings.push(
-          `components[${index}]: ignored unknown field(s): ${ignored.join(
-            ", "
-          )}. Use value, amount, calculation_type, calculation_base or override_amount`
-        );
-      }
     }
-  );
+  });
 
   return warnings;
 };
@@ -751,27 +632,16 @@ const resolveEntry = async (entry, transaction) => {
   const pcmId = parseInt(entry.pcm_id, 10);
 
   const master = await Master.findByPk(pcmId, {
-    include: [
-      {
-        model: Type,
-        as: "componentType",
-      },
-    ],
+    include: [{ model: Type, as: "componentType" }],
     transaction,
   });
 
   if (!master) {
-    throw new ApiError(
-      400,
-      `Payroll component ${pcmId} not found`
-    );
+    throw new ApiError(400, `Payroll component ${pcmId} not found`);
   }
 
   if (!master.pcm_is_active) {
-    throw new ApiError(
-      400,
-      `${master.pcm_code} is inactive`
-    );
+    throw new ApiError(400, `${master.pcm_code} is inactive`);
   }
 
   const type = master.componentType
@@ -801,10 +671,24 @@ const resolveEntry = async (entry, transaction) => {
   });
 
   if (error) {
-    throw new ApiError(
-      400,
-      `${master.pcm_code}: ${withHint(error)}`
-    );
+    throw new ApiError(400, `${master.pcm_code}: ${error}`);
+  }
+
+  let overrideAmount = null;
+
+  if (hasVal(entry.override_amount)) {
+    overrideAmount = Number(entry.override_amount);
+
+    if (
+      !Number.isFinite(overrideAmount) ||
+      overrideAmount < 0 ||
+      overrideAmount > MAX_VALUE
+    ) {
+      throw new ApiError(
+        400,
+        `${master.pcm_code}: override_amount must be a valid non-negative amount`
+      );
+    }
   }
 
   return {
@@ -816,16 +700,12 @@ const resolveEntry = async (entry, transaction) => {
     calcType: decision.calcType,
     base: decision.base,
     value: Number(decision.value),
+    overrideAmount,
     note: decision.note,
   };
 };
 
-const insertComponents = async (
-  escId,
-  entries,
-  transaction,
-  notes = []
-) => {
+const insertComponents = async (escId, entries, transaction, notes = []) => {
   for (const entry of entries) {
     const result = await resolveEntry(entry, transaction);
 
@@ -851,16 +731,12 @@ const insertComponents = async (
         escd_component_type: result.type,
         escd_calculation_type: result.calcType,
         escd_calculation_base: result.base,
-
-        // FIXED value is the configured monthly amount.
         escd_value: result.value,
-
+        escd_override_amount: result.overrideAmount,
         escd_monthly_amount: 0,
         escd_annual_amount: 0,
       },
-      {
-        transaction,
-      }
+      { transaction }
     );
 
     if (result.note) {
@@ -881,34 +757,25 @@ const saveComponents = async (
 ) => {
   if (replace) {
     await Item.destroy({
-      where: {
-        escd_esc_id: escId,
-      },
+      where: { escd_esc_id: escId },
       transaction,
     });
   }
 
   if (entries.length > 0) {
-    await insertComponents(
-      escId,
-      entries,
-      transaction,
-      notes
-    );
+    await insertComponents(escId, entries, transaction, notes);
   }
 
-  return recalculate(escId, transaction, {
-    requireBalanced,
-  });
+  return recalculate(escId, transaction, { requireBalanced });
 };
 
+/* Updated API serializer: manual override is included in is_overridden. */
 const toApi = (row) => {
   const result = row.toJSON();
   const master = result.payrollComponent || {};
 
   if (result.escd_created_at) {
-    result.escd_created_at =
-      formatIstDateTime(result.escd_created_at);
+    result.escd_created_at = formatIstDateTime(result.escd_created_at);
   }
 
   const defaultBase = master.pcm_calculation_base || null;
@@ -924,11 +791,16 @@ const toApi = (row) => {
       ? Number(master.pcm_value)
       : null;
 
-  result.is_overridden =
-    result.escd_calculation_type !==
-      master.pcm_calculation_type ||
+  const hasMonthlyOverride =
+    result.escd_override_amount !== null &&
+    result.escd_override_amount !== undefined;
+
+  const calculationChanged =
+    result.escd_calculation_type !== master.pcm_calculation_type ||
     currentBase !== defaultBase ||
     Number(result.escd_value) !== Number(master.pcm_value);
+
+  result.is_overridden = hasMonthlyOverride || calculationChanged;
 
   return result;
 };
@@ -941,16 +813,11 @@ const loadFull = async (escId) => {
   if (!header) return null;
 
   const items = await Item.findAll({
-    where: {
-      escd_esc_id: escId,
-    },
+    where: { escd_esc_id: escId },
     include: [componentInclude],
     order: [
       [
-        {
-          model: Master,
-          as: "payrollComponent",
-        },
+        { model: Master, as: "payrollComponent" },
         "pcm_display_order",
         "ASC",
       ],
@@ -959,20 +826,16 @@ const loadFull = async (escId) => {
   });
 
   const summary = await getSummary(escId);
-
   const json = header.toJSON();
 
   if (json.esc_created_at) {
-    json.esc_created_at =
-      formatIstDateTime(json.esc_created_at);
+    json.esc_created_at = formatIstDateTime(json.esc_created_at);
   }
 
   if (json.esc_updated_at) {
-    json.esc_updated_at =
-      formatIstDateTime(json.esc_updated_at);
+    json.esc_updated_at = formatIstDateTime(json.esc_updated_at);
   }
 
-  // Flatten official_email from the latest Organization record.
   if (json.employee) {
     const orgs = Array.isArray(json.employee.organizations)
       ? json.employee.organizations
@@ -980,7 +843,6 @@ const loadFull = async (escId) => {
         ? [json.employee.organizations]
         : [];
 
-    // Pick the latest organization by or_id (highest).
     const latestOrg = orgs
       .slice()
       .sort((a, b) => Number(b.or_id) - Number(a.or_id))[0];
@@ -1019,27 +881,385 @@ const lockCurrentConfig = async (escId, transaction) => {
   });
 
   assertCurrent(config);
-
   return config;
 };
 
-const touchHeader = (
-  config,
-  updatedBy,
-  transaction
-) =>
+const touchHeader = (config, updatedBy, transaction) =>
   config.update(
     {
       esc_updated_by:
-        updatedBy !== null
-          ? updatedBy
-          : config.esc_updated_by,
+        updatedBy !== null ? updatedBy : config.esc_updated_by,
       esc_updated_at: new Date(),
     },
-    {
-      transaction,
-    }
+    { transaction }
   );
+
+/* =========================================================
+   GET ALL CONFIGURATIONS
+========================================================= */
+
+exports.getAllConfigurations = async (req, res) => {
+  try {
+    const {
+      status,
+      employee_id,
+      esc_pr_id,
+      department_id,
+      search,
+      page: pageParam,
+      limit: limitParam,
+      include_components = "true",
+      include_summary = "true",
+      sortBy,
+      sortOrder,
+    } = req.query;
+
+    const includeComponents =
+      String(include_components).toLowerCase() !== "false";
+
+    const includeSummary =
+      String(include_summary).toLowerCase() !== "false";
+
+    const paginationEnabled =
+      pageParam !== undefined || limitParam !== undefined;
+
+    const page = Math.max(parseInt(pageParam, 10) || 1, 1);
+    const limit = Math.min(Math.max(parseInt(limitParam, 10) || 20, 1), 100);
+    const offset = (page - 1) * limit;
+
+    const where = {};
+
+    const statusFilter = String(status || "all").trim().toLowerCase();
+
+    if (statusFilter === "current") where.esc_is_current = true;
+    else if (statusFilter === "past") where.esc_is_current = false;
+
+    const employeeFilter = esc_pr_id || employee_id;
+
+    if (employeeFilter) {
+      const numeric = parseInt(employeeFilter, 10);
+
+      if (!isNaN(numeric)) {
+        where.esc_pr_id = numeric;
+      } else {
+        const orgs = await Organizations.findAll({
+          where: {
+            or_emp_id: { [Op.iLike]: `%${employeeFilter}%` },
+          },
+          attributes: ["pr_id"],
+          raw: true,
+        });
+
+        const ids = [
+          ...new Set(orgs.map((o) => Number(o.pr_id)).filter(Boolean)),
+        ];
+
+        if (!ids.length) {
+          return res.status(200).json({
+            success: true,
+            message:
+              "No salary configurations found for the given employee code",
+            data: [],
+            total: 0,
+          });
+        }
+
+        where.esc_pr_id = { [Op.in]: ids };
+      }
+    }
+
+    const allowedSort = [
+      "esc_id",
+      "esc_effective_from",
+      "esc_annual_ctc",
+      "esc_created_at",
+    ];
+
+    const sortField = allowedSort.includes(sortBy)
+      ? sortBy
+      : "esc_effective_from";
+
+    const sortDir =
+      String(sortOrder).toUpperCase() === "ASC" ? "ASC" : "DESC";
+
+    const queryOptions = {
+      where,
+      order: [
+        [sortField, sortDir],
+        ["esc_id", "DESC"],
+      ],
+    };
+
+    if (paginationEnabled) {
+      queryOptions.limit = limit;
+      queryOptions.offset = offset;
+    }
+
+    const { count, rows } = await Config.findAndCountAll(queryOptions);
+
+    const configurations = await Promise.all(
+      rows.map(async (record) => {
+        const config = record.toJSON();
+
+        if (config.esc_created_at) {
+          config.esc_created_at = formatIstDateTime(config.esc_created_at);
+        }
+
+        if (config.esc_updated_at) {
+          config.esc_updated_at = formatIstDateTime(config.esc_updated_at);
+        }
+
+        let components = null;
+        let summary = null;
+
+        if (includeComponents) {
+          const items = await Item.findAll({
+            where: { escd_esc_id: record.esc_id },
+            include: [componentInclude],
+            order: [
+              [
+                { model: Master, as: "payrollComponent" },
+                "pcm_display_order",
+                "ASC",
+              ],
+              ["escd_id", "ASC"],
+            ],
+          });
+
+          components = items.map(toApi);
+        }
+
+        if (includeSummary) {
+          summary = await getSummary(record.esc_id);
+        }
+
+        return {
+          ...config,
+          status: config.esc_is_current ? "Current" : "Past",
+          components,
+          summary,
+        };
+      })
+    );
+
+    let filtered = configurations;
+
+    if (department_id) {
+      const deptNum = parseInt(department_id, 10);
+      const prIds = [...new Set(configurations.map((c) => c.esc_pr_id))];
+
+      const orgs = await Organizations.findAll({
+        where: {
+          pr_id: { [Op.in]: prIds },
+          or_department_id: deptNum,
+        },
+        attributes: ["pr_id"],
+        raw: true,
+      });
+
+      const allowed = new Set(
+        orgs.map((o) => Number(o.pr_id)).filter(Boolean)
+      );
+
+      filtered = filtered.filter((c) => allowed.has(Number(c.esc_pr_id)));
+    }
+
+    if (search && String(search).trim()) {
+      const term = String(search).trim().toLowerCase();
+      const prIds = [...new Set(filtered.map((c) => c.esc_pr_id))];
+
+      const [persons, orgs] = await Promise.all([
+        Personal.findAll({
+          where: { pr_id: { [Op.in]: prIds } },
+          attributes: ["pr_id", "pr_first_name", "pr_last_name"],
+          raw: true,
+        }),
+        Organizations.findAll({
+          where: { pr_id: { [Op.in]: prIds } },
+          attributes: ["pr_id", "or_emp_id"],
+          raw: true,
+        }),
+      ]);
+
+      const codeByEmp = new Map();
+
+      orgs.forEach((o) => {
+        const id = Number(o.pr_id);
+        if (!codeByEmp.has(id)) codeByEmp.set(id, String(o.or_emp_id || ""));
+      });
+
+      const personByEmp = new Map(
+        persons.map((p) => [Number(p.pr_id), p])
+      );
+
+      const matchedIds = new Set();
+
+      filtered.forEach((c) => {
+        const id = Number(c.esc_pr_id);
+        const p = personByEmp.get(id);
+
+        const fullName = p
+          ? `${p.pr_first_name || ""} ${p.pr_last_name || ""}`
+              .toLowerCase()
+              .trim()
+          : "";
+
+        const code = (codeByEmp.get(id) || "").toLowerCase();
+
+        if (fullName.includes(term) || code.includes(term)) {
+          matchedIds.add(id);
+        }
+      });
+
+      filtered = filtered.filter((c) =>
+        matchedIds.has(Number(c.esc_pr_id))
+      );
+    }
+
+    const prIds = [...new Set(filtered.map((c) => c.esc_pr_id))];
+
+    const [persons, orgs] = await Promise.all([
+      Personal.findAll({
+        where: { pr_id: { [Op.in]: prIds } },
+        attributes: [
+          "pr_id",
+          "pr_first_name",
+          "pr_last_name",
+          "pr_email",
+          "pr_is_active",
+        ],
+        raw: true,
+      }),
+      Organizations.findAll({
+        where: { pr_id: { [Op.in]: prIds } },
+        attributes: [
+          "pr_id",
+          "or_id",
+          "or_emp_id",
+          "or_department_id",
+          "or_joining_date",
+          "or_is_active",
+        ],
+        include: [
+          {
+            model: db.DepartmentMaster,
+            as: "department",
+            attributes: ["DepartmentId", "DepartmentName"],
+            required: false,
+          },
+        ],
+        order: [["or_id", "DESC"]],
+      }),
+    ]);
+
+    const personMap = new Map(
+      persons.map((p) => [Number(p.pr_id), p])
+    );
+
+    const latestOrgMap = new Map();
+
+    orgs.forEach((o) => {
+      const plain = o.toJSON ? o.toJSON() : o;
+      const id = Number(plain.pr_id);
+      if (id && !latestOrgMap.has(id)) latestOrgMap.set(id, plain);
+    });
+
+    const enriched = filtered.map((c) => {
+      const id = Number(c.esc_pr_id);
+      const p = personMap.get(id);
+      const org = latestOrgMap.get(id);
+
+      const departmentId = org?.or_department_id ?? null;
+      const departmentName =
+        org?.department?.DepartmentName || org?.department_name || null;
+      const joiningDate = org?.or_joining_date || null;
+      const employeeCode = org?.or_emp_id || null;
+
+      let isActive = p?.pr_is_active;
+
+      if (isActive === undefined || isActive === null) {
+        isActive = org?.or_is_active ?? null;
+      }
+
+      return {
+        ...c,
+        employee_name: p
+          ? [p.pr_first_name, p.pr_last_name].filter(Boolean).join(" ")
+          : null,
+        employee_id: employeeCode,
+        department_id: departmentId,
+        department_name: departmentName,
+        joining_date: joiningDate,
+        employee_status:
+          isActive === true
+            ? "Active"
+            : isActive === false
+              ? "Inactive"
+              : null,
+        employee: p
+          ? {
+              pr_id: p.pr_id,
+              employee_name: [p.pr_first_name, p.pr_last_name]
+                .filter(Boolean)
+                .join(" "),
+              employee_id: employeeCode,
+              pr_email: p.pr_email,
+              is_active: isActive,
+              department_id: departmentId,
+              department_name: departmentName,
+              joining_date: joiningDate,
+            }
+          : null,
+      };
+    });
+
+    const timeline = enriched.map((c) => ({
+      esc_id: c.esc_id,
+      esc_pr_id: c.esc_pr_id,
+      employee_name: c.employee_name,
+      employee_id: c.employee_id,
+      department_id: c.department_id,
+      department_name: c.department_name,
+      employee_status: c.employee_status,
+      joining_date: c.joining_date,
+      esc_effective_from: c.esc_effective_from,
+      esc_effective_to: c.esc_effective_to,
+      esc_is_current: c.esc_is_current,
+      status: c.status,
+      esc_annual_ctc: c.esc_annual_ctc,
+      esc_monthly_ctc: c.esc_monthly_ctc,
+      esc_remarks: c.esc_remarks,
+      esc_created_at: c.esc_created_at,
+      esc_updated_at: c.esc_updated_at,
+    }));
+
+    const response = {
+      success: true,
+      message: "All salary configurations fetched successfully",
+      data: enriched,
+      timeline,
+      total: count,
+      totals: {
+        returned: enriched.length,
+        current: enriched.filter((c) => c.esc_is_current).length,
+        past: enriched.filter((c) => !c.esc_is_current).length,
+      },
+    };
+
+    if (paginationEnabled) {
+      response.pagination = {
+        currentPage: page,
+        limit,
+        totalRecords: count,
+        totalPages: Math.max(Math.ceil(count / limit), 1),
+      };
+    }
+
+    return res.status(200).json(response);
+  } catch (error) {
+    return sendError(res, error, "Failed to fetch all salary configurations");
+  }
+};
 
 /* =========================================================
    GET ALL EMPLOYEE SALARY CONFIGURATIONS
@@ -1059,19 +1279,10 @@ exports.getAll = async (req, res) => {
     } = req.query;
 
     const paginationEnabled =
-      pageParam !== undefined ||
-      limitParam !== undefined;
+      pageParam !== undefined || limitParam !== undefined;
 
-    const page = Math.max(
-      parseInt(pageParam, 10) || 1,
-      1
-    );
-
-    const limit = Math.min(
-      Math.max(parseInt(limitParam, 10) || 10, 1),
-      100
-    );
-
+    const page = Math.max(parseInt(pageParam, 10) || 1, 1);
+    const limit = Math.min(Math.max(parseInt(limitParam, 10) || 10, 1), 100);
     const offset = (page - 1) * limit;
 
     const DepartmentMaster = db.DepartmentMaster;
@@ -1101,7 +1312,6 @@ exports.getAll = async (req, res) => {
     const normalizeStatus = (value) =>
       String(value || "").trim().toLowerCase();
 
-    // 1. Fetch organization records.
     const organizationRows = await Organizations.findAll({
       include: [
         {
@@ -1113,66 +1323,43 @@ exports.getAll = async (req, res) => {
       order: [["or_id", "DESC"]],
     });
 
-    // Latest organization record per employee.
     const latestOrganizationMap = new Map();
 
     organizationRows.forEach((record) => {
       const organization = record.toJSON();
       const employeeId = Number(organization.pr_id);
 
-      if (
-        employeeId &&
-        !latestOrganizationMap.has(employeeId)
-      ) {
-        latestOrganizationMap.set(
-          employeeId,
-          organization
-        );
+      if (employeeId && !latestOrganizationMap.has(employeeId)) {
+        latestOrganizationMap.set(employeeId, organization);
       }
     });
 
-    // 2. Identify inactive organization employees.
     const inactiveEmployeeIds = [];
 
-    latestOrganizationMap.forEach(
-      (organization, employeeId) => {
-        if (organization.or_is_active !== true) {
-          inactiveEmployeeIds.push(employeeId);
-        }
+    latestOrganizationMap.forEach((organization, employeeId) => {
+      if (organization.or_is_active !== true) {
+        inactiveEmployeeIds.push(employeeId);
       }
-    );
+    });
 
-    // 3. Department filter.
-    const selectedDepartmentId =
-      department_id || departmentId;
-
+    const selectedDepartmentId = department_id || departmentId;
     let departmentEmployeeIds = null;
 
     if (selectedDepartmentId) {
-      const departmentIdNumber = parseInt(
-        selectedDepartmentId,
-        10
-      );
-
+      const departmentIdNumber = parseInt(selectedDepartmentId, 10);
       departmentEmployeeIds = [];
 
-      latestOrganizationMap.forEach(
-        (organization, employeeId) => {
-          if (
-            Number(organization.or_department_id) ===
-            departmentIdNumber
-          ) {
-            departmentEmployeeIds.push(employeeId);
-          }
+      latestOrganizationMap.forEach((organization, employeeId) => {
+        if (
+          Number(organization.or_department_id) === departmentIdNumber
+        ) {
+          departmentEmployeeIds.push(employeeId);
         }
-      );
+      });
     }
 
-    // 4. Fetch current salary configurations.
     const currentConfigurations = await Config.findAll({
-      where: {
-        esc_is_current: true,
-      },
+      where: { esc_is_current: true },
       order: [
         ["esc_effective_from", "DESC"],
         ["esc_id", "DESC"],
@@ -1185,112 +1372,69 @@ exports.getAll = async (req, res) => {
       const configuration = record.toJSON();
       const employeeId = Number(configuration.esc_pr_id);
 
-      if (
-        employeeId &&
-        !configurationMap.has(employeeId)
-      ) {
-        configurationMap.set(
-          employeeId,
-          configuration
-        );
+      if (employeeId && !configurationMap.has(employeeId)) {
+        configurationMap.set(employeeId, configuration);
       }
     });
 
-    // 5. Employee filter.
-    const employeeWhere = {
-      pr_is_active: true,
-    };
-
+    const employeeWhere = { pr_is_active: true };
     const employeeIdConditions = [];
 
     if (inactiveEmployeeIds.length > 0) {
-      employeeIdConditions.push({
-        [Op.notIn]: inactiveEmployeeIds,
-      });
+      employeeIdConditions.push({ [Op.notIn]: inactiveEmployeeIds });
     }
 
     if (departmentEmployeeIds !== null) {
-      employeeIdConditions.push({
-        [Op.in]: departmentEmployeeIds,
-      });
+      employeeIdConditions.push({ [Op.in]: departmentEmployeeIds });
     }
 
-    // 6. Configuration status filter.
-    const configStatus = normalizeStatus(
-      configuration_status
-    );
-
-    const configuredIds = Array.from(
-      configurationMap.keys()
-    );
+    const configStatus = normalizeStatus(configuration_status);
+    const configuredIds = Array.from(configurationMap.keys());
 
     if (configStatus === "configured") {
-      employeeIdConditions.push({
-        [Op.in]: configuredIds,
-      });
+      employeeIdConditions.push({ [Op.in]: configuredIds });
     } else if (configStatus === "unconfigured") {
-      employeeIdConditions.push({
-        [Op.notIn]: configuredIds,
-      });
+      employeeIdConditions.push({ [Op.notIn]: configuredIds });
     }
 
     if (employeeIdConditions.length > 0) {
-      employeeWhere.pr_id = {
-        [Op.and]: employeeIdConditions,
-      };
+      employeeWhere.pr_id = { [Op.and]: employeeIdConditions };
     }
 
-    // 7. Search filter.
     if (search && String(search).trim()) {
       const searchValue = String(search).trim();
       const searchLower = searchValue.toLowerCase();
-
       const matchingOrganizationIds = [];
 
-      latestOrganizationMap.forEach(
-        (organization, employeeId) => {
-          const employeeCode = String(
-            organization.or_emp_id || ""
-          ).toLowerCase();
+      latestOrganizationMap.forEach((organization, employeeId) => {
+        const employeeCode = String(organization.or_emp_id || "").toLowerCase();
+        const departmentName = String(
+          organization.department?.DepartmentName || ""
+        ).toLowerCase();
 
-          const departmentName = String(
-            organization.department?.DepartmentName || ""
-          ).toLowerCase();
-
-          if (
-            employeeCode.includes(searchLower) ||
-            departmentName.includes(searchLower)
-          ) {
-            matchingOrganizationIds.push(employeeId);
-          }
+        if (
+          employeeCode.includes(searchLower) ||
+          departmentName.includes(searchLower)
+        ) {
+          matchingOrganizationIds.push(employeeId);
         }
-      );
+      });
 
       const matchingConfigurationIds = [];
 
-      configurationMap.forEach(
-        (configuration, employeeId) => {
-          const annualCtc = String(
-            configuration.esc_annual_ctc || ""
-          );
+      configurationMap.forEach((configuration, employeeId) => {
+        const annualCtc = String(configuration.esc_annual_ctc || "");
+        const monthlyCtc = String(configuration.esc_monthly_ctc || "");
+        const effectiveFrom = String(configuration.esc_effective_from || "");
 
-          const monthlyCtc = String(
-            configuration.esc_monthly_ctc || ""
-          );
-
-          const effectiveFrom = String(
-            configuration.esc_effective_from || ""
-          );
-
-          if (
-            annualCtc.includes(searchValue) ||
-            monthlyCtc.includes(searchValue) ||
-            effectiveFrom.includes(searchValue)
-          ) {
-            matchingConfigurationIds.push(employeeId);
-          }
+        if (
+          annualCtc.includes(searchValue) ||
+          monthlyCtc.includes(searchValue) ||
+          effectiveFrom.includes(searchValue)
+        ) {
+          matchingConfigurationIds.push(employeeId);
         }
-      );
+      });
 
       const matchingIds = [
         ...new Set([
@@ -1299,59 +1443,30 @@ exports.getAll = async (req, res) => {
         ]),
       ];
 
-      const searchConditions = [
-        {
-          pr_first_name: {
-            [Op.iLike]: `%${searchValue}%`,
-          },
-        },
-        {
-          pr_last_name: {
-            [Op.iLike]: `%${searchValue}%`,
-          },
-        },
-        {
-          pr_email: {
-            [Op.iLike]: `%${searchValue}%`,
-          },
-        },
-        {
-          pr_id: {
-            [Op.in]: matchingIds,
-          },
-        },
-      ];
-
       employeeWhere[Op.and] = [
         ...(employeeWhere[Op.and] || []),
         {
-          [Op.or]: searchConditions,
+          [Op.or]: [
+            { pr_first_name: { [Op.iLike]: `%${searchValue}%` } },
+            { pr_last_name: { [Op.iLike]: `%${searchValue}%` } },
+            { pr_email: { [Op.iLike]: `%${searchValue}%` } },
+            { pr_id: { [Op.in]: matchingIds } },
+          ],
         },
       ];
     }
 
-    // 8. Sorting.
-    const allowedSortFields = [
-      "pr_id",
-      "pr_first_name",
-    ];
-
-    const selectedSortField =
-      allowedSortFields.includes(sortBy)
-        ? sortBy
-        : "pr_id";
+    const allowedSortFields = ["pr_id", "pr_first_name"];
+    const selectedSortField = allowedSortFields.includes(sortBy)
+      ? sortBy
+      : "pr_id";
 
     const selectedSortOrder =
-      String(sortOrder).toUpperCase() === "ASC"
-        ? "ASC"
-        : "DESC";
+      String(sortOrder).toUpperCase() === "ASC" ? "ASC" : "DESC";
 
-    // 9. Fetch employees.
     const queryOptions = {
       where: employeeWhere,
-      order: [
-        [selectedSortField, selectedSortOrder],
-      ],
+      order: [[selectedSortField, selectedSortOrder]],
     };
 
     if (paginationEnabled) {
@@ -1359,95 +1474,53 @@ exports.getAll = async (req, res) => {
       queryOptions.offset = offset;
     }
 
-    const { count, rows } =
-      await Personal.findAndCountAll(queryOptions);
+    const { count, rows } = await Personal.findAndCountAll(queryOptions);
 
-    // 10. Map employee data.
     const employees = rows.map((employee) => {
       const emp = employee.toJSON();
       const employeeId = Number(emp.pr_id);
-
-      const organization =
-        latestOrganizationMap.get(employeeId) || null;
-
-      const configuration =
-        configurationMap.get(employeeId) || null;
+      const organization = latestOrganizationMap.get(employeeId) || null;
+      const configuration = configurationMap.get(employeeId) || null;
 
       const employeeIsActive =
         emp.pr_is_active === true &&
-        (
-          !organization ||
-          organization.or_is_active === true
-        );
+        (!organization || organization.or_is_active === true);
 
       return {
         pr_id: emp.pr_id,
-
-        employee_id: organization
-          ? organization.or_emp_id
-          : null,
-
+        employee_id: organization ? organization.or_emp_id : null,
         pr_first_name: emp.pr_first_name,
         pr_last_name: emp.pr_last_name,
-
-        employee_name: [
-          emp.pr_first_name,
-          emp.pr_last_name,
-        ]
+        employee_name: [emp.pr_first_name, emp.pr_last_name]
           .filter(Boolean)
           .join(" "),
-
         pr_email: emp.pr_email,
-
-        department_id: organization
-          ? organization.official_email
-          : null,
         department_id: organization
           ? organization.or_department_id
           : null,
-
         department_name: organization
           ? organization.department?.DepartmentName || null
           : null,
-
-        employee_status: employeeIsActive
-          ? "Active"
-          : "Inactive",
-
+        employee_status: employeeIsActive ? "Active" : "Inactive",
         joining_date: organization
           ? formatDate(organization.or_joining_date)
           : null,
-
         validity_date: organization
           ? formatDate(organization.or_validity_date)
           : null,
-
-        esc_id: configuration
-          ? configuration.esc_id
-          : null,
-
-        annual_ctc: configuration
-          ? configuration.esc_annual_ctc
-          : null,
-
-        monthly_ctc: configuration
-          ? configuration.esc_monthly_ctc
-          : null,
-
+        esc_id: configuration ? configuration.esc_id : null,
+        annual_ctc: configuration ? configuration.esc_annual_ctc : null,
+        monthly_ctc: configuration ? configuration.esc_monthly_ctc : null,
         effective_from: configuration
           ? formatDate(configuration.esc_effective_from)
           : null,
-
         effective_to: configuration
           ? formatDate(configuration.esc_effective_to)
           : null,
-
         is_current: configuration
           ? configuration.esc_is_current
           : false,
-
         is_configured: Boolean(configuration),
-
         configuration_status: configuration
           ? "Configured"
           : "Not Configured",
@@ -1455,15 +1528,12 @@ exports.getAll = async (req, res) => {
     });
 
     const activeEmployees = employees.filter(
-      (employee) =>
-        employee.employee_status === "Active"
+      (employee) => employee.employee_status === "Active"
     );
 
-    // 11. Response.
     const response = {
       success: true,
-      message:
-        "Employee salary configuration list fetched successfully",
+      message: "Employee salary configuration list fetched successfully",
       data: activeEmployees,
       total: count,
     };
@@ -1479,15 +1549,11 @@ exports.getAll = async (req, res) => {
 
     return res.status(200).json(response);
   } catch (error) {
-    console.error(
-      "Get employee salary configuration list error:",
-      error
-    );
+    console.error("Get employee salary configuration list error:", error);
 
     return res.status(500).json({
       success: false,
-      message:
-        "Failed to fetch employee salary configuration list",
+      message: "Failed to fetch employee salary configuration list",
       error: error.message,
     });
   }
@@ -1499,9 +1565,7 @@ exports.getAll = async (req, res) => {
 
 exports.getById = async (req, res) => {
   try {
-    const data = await loadFull(
-      parseId(req.params.id, "id")
-    );
+    const data = await loadFull(parseId(req.params.id, "id"));
 
     if (!data) {
       return res.status(404).json({
@@ -1510,16 +1574,9 @@ exports.getById = async (req, res) => {
       });
     }
 
-    return res.status(200).json({
-      success: true,
-      data,
-    });
+    return res.status(200).json({ success: true, data });
   } catch (error) {
-    return sendError(
-      res,
-      error,
-      "Failed to fetch salary configuration"
-    );
+    return sendError(res, error, "Failed to fetch salary configuration");
   }
 };
 
@@ -1529,10 +1586,7 @@ exports.getById = async (req, res) => {
 
 exports.getCurrentByEmployee = async (req, res) => {
   try {
-    const prId = parseId(
-      req.params.prId,
-      "employee id"
-    );
+    const prId = parseId(req.params.prId, "employee id");
 
     const header = await Config.findOne({
       where: {
@@ -1545,12 +1599,12 @@ exports.getCurrentByEmployee = async (req, res) => {
     if (!header) {
       return res.status(404).json({
         success: false,
-        message:
-          "No current salary configuration found for this employee",
+        message: "No current salary configuration found for this employee",
       });
     }
 
     const data = await loadFull(header.esc_id);
+
     const organization = await Organizations.findOne({
       where: { pr_id: prId },
       attributes: ["or_department_id"],
@@ -1567,13 +1621,11 @@ exports.getCurrentByEmployee = async (req, res) => {
 
     data.employee.department_id =
       organization?.or_department_id || null;
+
     data.employee.department_name =
       organization?.department?.DepartmentName || null;
 
-    return res.status(200).json({
-      success: true,
-      data,
-    });
+    return res.status(200).json({ success: true, data });
   } catch (error) {
     return sendError(
       res,
@@ -1589,9 +1641,7 @@ exports.getCurrentByEmployee = async (req, res) => {
 
 exports.preview = async (req, res) => {
   try {
-    const ctcError = validateAnnualCtc(
-      req.body.esc_annual_ctc
-    );
+    const ctcError = validateAnnualCtc(req.body.esc_annual_ctc);
 
     if (ctcError) {
       return res.status(400).json({
@@ -1600,14 +1650,8 @@ exports.preview = async (req, res) => {
       });
     }
 
-    const entries = normalizeEntries(
-      req.body.components
-    );
-
-    const annualCtc = round2(
-      req.body.esc_annual_ctc
-    );
-
+    const entries = normalizeEntries(req.body.components);
+    const annualCtc = round2(req.body.esc_annual_ctc);
     const monthlyCtc = round2(annualCtc / 12);
 
     const resolved = [];
@@ -1623,62 +1667,56 @@ exports.preview = async (req, res) => {
       calcType: result.calcType,
       base: result.base,
       value: result.value,
+      overrideAmount: result.overrideAmount,
     }));
 
-    // IMPORTANT: calculate using annual CTC.
     const { annual } = calculate(items, annualCtc);
 
     const rows = resolved
       .map((result, index) => {
         const annualAmount = annual.get(index) || 0;
+
         const monthlyAmount =
-          result.calcType === "FIXED"
-            ? round2(result.value)
-            : round2(annualAmount / 12);
+          result.overrideAmount !== null
+            ? round2(result.overrideAmount)
+            : result.calcType === "FIXED"
+              ? round2(result.value)
+              : round2(annualAmount / 12);
 
         const defaultBase =
           result.master.pcm_calculation_base || null;
+
+        const hasOverride = result.overrideAmount !== null;
+
+        const calculationChanged =
+          result.calcType !== result.master.pcm_calculation_type ||
+          (result.base || null) !== defaultBase ||
+          result.value !== Number(result.master.pcm_value);
 
         return {
           pcm_id: result.pcmId,
           pcm_code: result.code,
           pcm_name: result.name,
-
-          display_order:
-            result.master.pcm_display_order,
-
+          display_order: result.master.pcm_display_order,
           escd_component_type: result.type,
           escd_calculation_type: result.calcType,
           escd_calculation_base: result.base,
-
-          // FIXED value is the configured monthly amount.
           escd_value: result.value,
+
+          escd_override_amount: result.overrideAmount,
 
           default_calculation_type:
             result.master.pcm_calculation_type,
-
           default_calculation_base: defaultBase,
+          default_value: Number(result.master.pcm_value),
 
-          default_value: Number(
-            result.master.pcm_value
-          ),
+          is_overridden: hasOverride || calculationChanged,
 
-          is_overridden:
-            result.calcType !==
-              result.master.pcm_calculation_type ||
-            (result.base || null) !== defaultBase ||
-            result.value !==
-              Number(result.master.pcm_value),
-
-          // Both amounts are returned.
           escd_annual_amount: annualAmount,
           escd_monthly_amount: monthlyAmount,
         };
       })
-      .sort(
-        (a, b) =>
-          a.display_order - b.display_order
-      );
+      .sort((a, b) => a.display_order - b.display_order);
 
     const summary = buildSummary(
       {
@@ -1688,16 +1726,10 @@ exports.preview = async (req, res) => {
       rows
     );
 
-    const warnings = [
-      ...findIgnoredKeys(req.body.components),
-    ];
+    const warnings = [...findIgnoredKeys(req.body.components)];
 
     resolved.forEach((result) => {
-      if (result.note) {
-        warnings.push(
-          `${result.code}: ${result.note}`
-        );
-      }
+      if (result.note) warnings.push(`${result.code}: ${result.note}`);
     });
 
     if (summary.unallocated_ctc_monthly < 0) {
@@ -1722,11 +1754,7 @@ exports.preview = async (req, res) => {
       },
     });
   } catch (error) {
-    return sendError(
-      res,
-      error,
-      "Failed to calculate salary preview"
-    );
+    return sendError(res, error, "Failed to calculate salary preview");
   }
 };
 
@@ -1739,17 +1767,12 @@ const normalizeDate = (value) => {
 
   const date = String(value).trim();
 
-  // DD-MM-YYYY
   if (/^\d{2}-\d{2}-\d{4}$/.test(date)) {
     const [day, month, year] = date.split("-");
     const formatted = `${year}-${month}-${day}`;
-
-    return isValidYmd(formatted)
-      ? formatted
-      : null;
+    return isValidYmd(formatted) ? formatted : null;
   }
 
-  // YYYY-MM-DD
   if (/^\d{4}-\d{2}-\d{2}$/.test(date)) {
     return isValidYmd(date) ? date : null;
   }
@@ -1767,14 +1790,11 @@ exports.create = async (req, res) => {
       esc_pr_id,
       esc_annual_ctc,
       esc_remarks,
-      joining_date,
+      esc_effective_from,
       esc_effective_to,
     } = req.body;
 
-    const prId = parseId(
-      esc_pr_id,
-      "esc_pr_id"
-    );
+    const prId = parseId(esc_pr_id, "esc_pr_id");
 
     const createdBy = parseUserId(
       req.body.esc_created_by,
@@ -1782,9 +1802,7 @@ exports.create = async (req, res) => {
       true
     );
 
-    const ctcError = validateAnnualCtc(
-      esc_annual_ctc
-    );
+    const ctcError = validateAnnualCtc(esc_annual_ctc);
 
     if (ctcError) {
       return res.status(400).json({
@@ -1795,16 +1813,10 @@ exports.create = async (req, res) => {
 
     const entries =
       req.body.components !== undefined
-        ? normalizeEntries(
-            req.body.components,
-            true
-          )
+        ? normalizeEntries(req.body.components, true)
         : [];
 
-    const warnings = findIgnoredKeys(
-      req.body.components
-    );
-
+    const warnings = findIgnoredKeys(req.body.components);
     const notes = [];
 
     const employee = await Personal.findByPk(prId);
@@ -1812,8 +1824,7 @@ exports.create = async (req, res) => {
     if (!employee) {
       return res.status(400).json({
         success: false,
-        message:
-          "Invalid esc_pr_id: employee not found",
+        message: "Invalid esc_pr_id: employee not found",
       });
     }
 
@@ -1824,15 +1835,14 @@ exports.create = async (req, res) => {
       });
     }
 
-    const joiningDate = normalizeDate(
-      joining_date || employee.pr_joining_date
-    );
+    const todayYmd = new Date().toISOString().slice(0, 10);
+    const effectiveFrom = normalizeDate(esc_effective_from || todayYmd);
 
-    if (!joiningDate) {
+    if (!effectiveFrom) {
       return res.status(400).json({
         success: false,
         message:
-          "Valid joining_date is required (DD-MM-YYYY or YYYY-MM-DD)",
+          "Valid esc_effective_from is required (DD-MM-YYYY or YYYY-MM-DD)",
       });
     }
 
@@ -1848,38 +1858,24 @@ exports.create = async (req, res) => {
       });
     }
 
-    if (effectiveTo < joiningDate) {
-      return res.status(400).json({
-        success: false,
-        message:
-          "esc_effective_to cannot be before joining_date",
-      });
-    }
-
     const org = await Organizations.findOne({
       where: {
         pr_id: prId,
-        or_emp_id: {
-          [Op.ne]: null,
-        },
+        or_emp_id: { [Op.ne]: null },
       },
       order: [["or_id", "DESC"]],
     });
 
     const empId =
-      org && org.or_emp_id
-        ? String(org.or_emp_id).trim()
-        : "";
+      org && org.or_emp_id ? String(org.or_emp_id).trim() : "";
 
     if (!empId) {
       return res.status(400).json({
         success: false,
-        message:
-          "Employee has no organization employee id (or_emp_id)",
+        message: "Employee has no organization employee id (or_emp_id)",
       });
     }
 
-    // Annual CTC is the source of truth.
     const annual = round2(esc_annual_ctc);
     const monthly = round2(annual / 12);
 
@@ -1887,90 +1883,49 @@ exports.create = async (req, res) => {
 
     await sequelize.transaction(async (t) => {
       const latest = await Config.findOne({
-        where: {
-          esc_pr_id: prId,
-        },
-        order: [
-          ["esc_effective_from", "DESC"],
-        ],
+        where: { esc_pr_id: prId },
+        order: [["esc_effective_from", "DESC"]],
         transaction: t,
         lock: t.LOCK.UPDATE,
       });
 
-      if (latest) {
-        if (
-          joiningDate <= latest.esc_effective_from
-        ) {
-          throw new ApiError(
-            409,
-            `Joining date must be after the latest configuration start date (${latest.esc_effective_from})`
-          );
-        }
-
-        if (latest.esc_is_current) {
-          await latest.update(
-            {
-              esc_is_current: false,
-              esc_effective_to: shiftYmd(
-                joiningDate,
-                -1
-              ),
-              esc_updated_by: createdBy,
-              esc_updated_at: new Date(),
-            },
-            {
-              transaction: t,
-            }
-          );
-        } else if (
-          latest.esc_effective_to &&
-          latest.esc_effective_to >= joiningDate
-        ) {
-          throw new ApiError(
-            409,
-            `Joining date overlaps the previous configuration which ends on ${latest.esc_effective_to}`
-          );
-        }
+      if (latest && latest.esc_is_current) {
+        await latest.update(
+          {
+            esc_is_current: false,
+            esc_effective_to: shiftYmd(effectiveFrom, -1),
+            esc_updated_by: createdBy,
+            esc_updated_at: new Date(),
+          },
+          { transaction: t }
+        );
       }
 
       const header = await Config.create(
         {
           esc_emp_id: empId,
           esc_pr_id: prId,
-
           esc_annual_ctc: annual,
           esc_monthly_ctc: monthly,
-
-          esc_effective_from: joiningDate,
+          esc_effective_from: effectiveFrom,
           esc_effective_to: effectiveTo,
-
           esc_is_current: true,
-
           esc_remarks: hasVal(esc_remarks)
             ? String(esc_remarks).trim()
             : null,
-
           esc_created_by: createdBy,
         },
-        {
-          transaction: t,
-        }
+        { transaction: t }
       );
 
       createdId = header.esc_id;
 
       if (entries.length > 0) {
-        await saveComponents(
-          header.esc_id,
-          entries,
-          t,
-          {
-            replace: false,
-            requireBalanced:
-              req.body.require_balanced === true,
-            notes,
-          }
-        );
+        await saveComponents(header.esc_id, entries, t, {
+          replace: false,
+          requireBalanced: req.body.require_balanced === true,
+          notes,
+        });
       }
     });
 
@@ -1978,21 +1933,12 @@ exports.create = async (req, res) => {
 
     return res.status(201).json({
       success: true,
-      message:
-        "Annual salary configuration created successfully",
-
-      ...(warnings.length > 0
-        ? { warnings }
-        : {}),
-
+      message: "Annual salary configuration created successfully",
+      ...(warnings.length > 0 ? { warnings } : {}),
       data: await loadFull(createdId),
     });
   } catch (error) {
-    return sendError(
-      res,
-      error,
-      "Failed to create salary configuration"
-    );
+    return sendError(res, error, "Failed to create salary configuration");
   }
 };
 
@@ -2023,8 +1969,7 @@ exports.update = async (req, res) => {
     );
 
     if (esc_annual_ctc !== undefined) {
-      const ctcError =
-        validateAnnualCtc(esc_annual_ctc);
+      const ctcError = validateAnnualCtc(esc_annual_ctc);
 
       if (ctcError) {
         return res.status(400).json({
@@ -2040,13 +1985,11 @@ exports.update = async (req, res) => {
     ) {
       return res.status(400).json({
         success: false,
-        message:
-          "esc_effective_from must be YYYY-MM-DD",
+        message: "esc_effective_from must be YYYY-MM-DD",
       });
     }
 
-    const replacing =
-      req.body.components !== undefined;
+    const replacing = req.body.components !== undefined;
 
     const entries = replacing
       ? normalizeEntries(req.body.components, true)
@@ -2069,10 +2012,7 @@ exports.update = async (req, res) => {
       });
 
       if (!record) {
-        throw new ApiError(
-          404,
-          "Salary configuration not found"
-        );
+        throw new ApiError(404, "Salary configuration not found");
       }
 
       if (
@@ -2087,11 +2027,8 @@ exports.update = async (req, res) => {
 
       if (esc_annual_ctc !== undefined) {
         const annual = round2(esc_annual_ctc);
-
         record.esc_annual_ctc = annual;
-        record.esc_monthly_ctc = round2(
-          annual / 12
-        );
+        record.esc_monthly_ctc = round2(annual / 12);
       }
 
       if (
@@ -2101,25 +2038,16 @@ exports.update = async (req, res) => {
         const previous = await Config.findOne({
           where: {
             esc_pr_id: record.esc_pr_id,
-            esc_id: {
-              [Op.ne]: record.esc_id,
-            },
-            esc_effective_from: {
-              [Op.lt]: record.esc_effective_from,
-            },
+            esc_id: { [Op.ne]: record.esc_id },
+            esc_effective_from: { [Op.lt]: record.esc_effective_from },
           },
-          order: [
-            ["esc_effective_from", "DESC"],
-          ],
+          order: [["esc_effective_from", "DESC"]],
           transaction: t,
           lock: t.LOCK.UPDATE,
         });
 
         if (previous) {
-          if (
-            esc_effective_from <=
-            previous.esc_effective_from
-          ) {
+          if (esc_effective_from <= previous.esc_effective_from) {
             throw new ApiError(
               409,
               `esc_effective_from must be after the previous configuration start date (${previous.esc_effective_from})`
@@ -2128,24 +2056,18 @@ exports.update = async (req, res) => {
 
           await previous.update(
             {
-              esc_effective_to: shiftYmd(
-                esc_effective_from,
-                -1
-              ),
+              esc_effective_to: shiftYmd(esc_effective_from, -1),
               esc_updated_by:
                 updatedBy !== null
                   ? updatedBy
                   : previous.esc_updated_by,
               esc_updated_at: new Date(),
             },
-            {
-              transaction: t,
-            }
+            { transaction: t }
           );
         }
 
-        record.esc_effective_from =
-          esc_effective_from;
+        record.esc_effective_from = esc_effective_from;
       }
 
       if (esc_remarks !== undefined) {
@@ -2154,38 +2076,21 @@ exports.update = async (req, res) => {
           : null;
       }
 
-      if (updatedBy !== null) {
-        record.esc_updated_by = updatedBy;
-      }
+      if (updatedBy !== null) record.esc_updated_by = updatedBy;
 
       record.esc_updated_at = new Date();
+      await record.save({ transaction: t });
 
-      await record.save({
-        transaction: t,
-      });
-
-      const requireBalanced =
-        req.body.require_balanced === true;
+      const requireBalanced = req.body.require_balanced === true;
 
       if (replacing) {
-        await saveComponents(
-          record.esc_id,
-          entries,
-          t,
-          {
-            replace: true,
-            requireBalanced,
-            notes,
-          }
-        );
+        await saveComponents(record.esc_id, entries, t, {
+          replace: true,
+          requireBalanced,
+          notes,
+        });
       } else if (esc_annual_ctc !== undefined) {
-        await recalculate(
-          record.esc_id,
-          t,
-          {
-            requireBalanced,
-          }
-        );
+        await recalculate(record.esc_id, t, { requireBalanced });
       }
     });
 
@@ -2193,21 +2098,12 @@ exports.update = async (req, res) => {
 
     return res.status(200).json({
       success: true,
-      message:
-        "Salary configuration updated successfully",
-
-      ...(warnings.length > 0
-        ? { warnings }
-        : {}),
-
+      message: "Salary configuration updated successfully",
+      ...(warnings.length > 0 ? { warnings } : {}),
       data: await loadFull(id),
     });
   } catch (error) {
-    return sendError(
-      res,
-      error,
-      "Failed to update salary configuration"
-    );
+    return sendError(res, error, "Failed to update salary configuration");
   }
 };
 
@@ -2218,11 +2114,7 @@ exports.update = async (req, res) => {
 exports.updateStatus = async (req, res) => {
   try {
     const id = parseId(req.params.id, "id");
-
-    const {
-      is_current,
-      effective_to,
-    } = req.body;
+    const { is_current, effective_to } = req.body;
 
     const updatedBy = parseUserId(
       req.body.updated_by,
@@ -2232,19 +2124,14 @@ exports.updateStatus = async (req, res) => {
     if (typeof is_current !== "boolean") {
       return res.status(400).json({
         success: false,
-        message:
-          "is_current must be true or false",
+        message: "is_current must be true or false",
       });
     }
 
-    if (
-      hasVal(effective_to) &&
-      !isValidYmd(effective_to)
-    ) {
+    if (hasVal(effective_to) && !isValidYmd(effective_to)) {
       return res.status(400).json({
         success: false,
-        message:
-          "effective_to must be YYYY-MM-DD",
+        message: "effective_to must be YYYY-MM-DD",
       });
     }
 
@@ -2255,10 +2142,7 @@ exports.updateStatus = async (req, res) => {
       });
 
       if (!record) {
-        throw new ApiError(
-          404,
-          "Salary configuration not found"
-        );
+        throw new ApiError(404, "Salary configuration not found");
       }
 
       if (record.esc_is_current === is_current) {
@@ -2271,9 +2155,7 @@ exports.updateStatus = async (req, res) => {
       }
 
       if (is_current === false) {
-        const endDate = hasVal(effective_to)
-          ? effective_to
-          : todayIst();
+        const endDate = hasVal(effective_to) ? effective_to : todayIst();
 
         if (endDate < record.esc_effective_from) {
           throw new ApiError(
@@ -2286,19 +2168,12 @@ exports.updateStatus = async (req, res) => {
         record.esc_effective_to = endDate;
       } else {
         const latest = await Config.findOne({
-          where: {
-            esc_pr_id: record.esc_pr_id,
-          },
-          order: [
-            ["esc_effective_from", "DESC"],
-          ],
+          where: { esc_pr_id: record.esc_pr_id },
+          order: [["esc_effective_from", "DESC"]],
           transaction: t,
         });
 
-        if (
-          !latest ||
-          latest.esc_id !== record.esc_id
-        ) {
+        if (!latest || latest.esc_id !== record.esc_id) {
           throw new ApiError(
             409,
             "Only the latest salary configuration of the employee can be made current again"
@@ -2309,9 +2184,7 @@ exports.updateStatus = async (req, res) => {
           where: {
             esc_pr_id: record.esc_pr_id,
             esc_is_current: true,
-            esc_id: {
-              [Op.ne]: record.esc_id,
-            },
+            esc_id: { [Op.ne]: record.esc_id },
           },
           transaction: t,
         });
@@ -2327,15 +2200,10 @@ exports.updateStatus = async (req, res) => {
         record.esc_effective_to = null;
       }
 
-      if (updatedBy !== null) {
-        record.esc_updated_by = updatedBy;
-      }
+      if (updatedBy !== null) record.esc_updated_by = updatedBy;
 
       record.esc_updated_at = new Date();
-
-      await record.save({
-        transaction: t,
-      });
+      await record.save({ transaction: t });
     });
 
     return res.status(200).json({
@@ -2371,18 +2239,12 @@ exports.recalculateConfig = async (req, res) => {
       const config = await lockCurrentConfig(id, t);
 
       await recalculate(id, t);
-
-      await touchHeader(
-        config,
-        updatedBy,
-        t
-      );
+      await touchHeader(config, updatedBy, t);
     });
 
     return res.status(200).json({
       success: true,
-      message:
-        "Salary components recalculated successfully",
+      message: "Salary components recalculated successfully",
       data: await loadFull(id),
     });
   } catch (error) {
@@ -2400,21 +2262,11 @@ exports.recalculateConfig = async (req, res) => {
 
 exports.getComponents = async (req, res) => {
   try {
-    const escId = parseId(
-      req.params.id,
-      "id"
-    );
+    const escId = parseId(req.params.id, "id");
 
-    const page = Math.max(
-      parseInt(req.query.page, 10) || 1,
-      1
-    );
-
+    const page = Math.max(parseInt(req.query.page, 10) || 1, 1);
     const limit = Math.min(
-      Math.max(
-        parseInt(req.query.limit, 10) || 20,
-        1
-      ),
+      Math.max(parseInt(req.query.limit, 10) || 20, 1),
       100
     );
 
@@ -2422,19 +2274,12 @@ exports.getComponents = async (req, res) => {
 
     const sortMap = {
       display_order: [
-        {
-          model: Master,
-          as: "payrollComponent",
-        },
+        { model: Master, as: "payrollComponent" },
         "pcm_display_order",
       ],
       escd_id: ["escd_id"],
-      escd_monthly_amount: [
-        "escd_monthly_amount",
-      ],
-      escd_annual_amount: [
-        "escd_annual_amount",
-      ],
+      escd_monthly_amount: ["escd_monthly_amount"],
+      escd_annual_amount: ["escd_annual_amount"],
     };
 
     const sortKey = sortMap[req.query.sortBy]
@@ -2442,85 +2287,53 @@ exports.getComponents = async (req, res) => {
       : "display_order";
 
     const sortOrder =
-      String(req.query.sortOrder).toUpperCase() ===
-      "DESC"
+      String(req.query.sortOrder).toUpperCase() === "DESC"
         ? "DESC"
         : "ASC";
 
-    const where = {
-      escd_esc_id: escId,
-    };
-
+    const where = { escd_esc_id: escId };
     const type = up(req.query.type || "");
 
     if (SUPPORTED_TYPES.includes(type)) {
       where.escd_component_type = type;
     }
 
-    if (
-      req.query.search &&
-      req.query.search.trim()
-    ) {
+    if (req.query.search && req.query.search.trim()) {
       const term = `%${req.query.search.trim()}%`;
 
       where[Op.or] = [
-        {
-          "$payrollComponent.pcm_code$": {
-            [Op.iLike]: term,
-          },
-        },
-        {
-          "$payrollComponent.pcm_name$": {
-            [Op.iLike]: term,
-          },
-        },
+        { "$payrollComponent.pcm_code$": { [Op.iLike]: term } },
+        { "$payrollComponent.pcm_name$": { [Op.iLike]: term } },
       ];
     }
 
     const summary = await getSummary(escId);
 
-    const { count, rows } =
-      await Item.findAndCountAll({
-        where,
-        include: [
-          {
-            ...componentInclude,
-            required: true,
-          },
-        ],
-        limit,
-        offset,
-        order: [
-          [
-            ...sortMap[sortKey],
-            sortOrder,
-          ],
-          ["escd_id", "ASC"],
-        ],
-      });
+    const { count, rows } = await Item.findAndCountAll({
+      where,
+      include: [{ ...componentInclude, required: true }],
+      limit,
+      offset,
+      order: [
+        [...sortMap[sortKey], sortOrder],
+        ["escd_id", "ASC"],
+      ],
+    });
 
     return res.status(200).json({
       success: true,
-      message:
-        "Salary components fetched successfully",
+      message: "Salary components fetched successfully",
       data: rows.map(toApi),
       summary,
       pagination: {
         currentPage: page,
         totalItems: count,
-        totalPages: Math.max(
-          Math.ceil(count / limit),
-          1
-        ),
+        totalPages: Math.max(Math.ceil(count / limit), 1),
         limit,
       },
     });
   } catch (error) {
-    return sendError(
-      res,
-      error,
-      "Failed to fetch salary components"
-    );
+    return sendError(res, error, "Failed to fetch salary components");
   }
 };
 
@@ -2530,10 +2343,7 @@ exports.getComponents = async (req, res) => {
 
 exports.addComponents = async (req, res) => {
   try {
-    const escId = parseId(
-      req.params.id,
-      "id"
-    );
+    const escId = parseId(req.params.id, "id");
 
     const updatedBy = parseUserId(
       req.body.updated_by,
@@ -2547,57 +2357,33 @@ exports.addComponents = async (req, res) => {
     const entries = normalizeEntries(list);
 
     const warnings = findIgnoredKeys(
-      Array.isArray(req.body.components)
-        ? list
-        : []
+      Array.isArray(req.body.components) ? list : []
     );
 
     const notes = [];
 
     await sequelize.transaction(async (t) => {
-      const config = await lockCurrentConfig(
-        escId,
-        t
-      );
+      const config = await lockCurrentConfig(escId, t);
 
-      await saveComponents(
-        escId,
-        entries,
-        t,
-        {
-          replace: false,
-          requireBalanced:
-            req.body.require_balanced === true,
-          notes,
-        }
-      );
+      await saveComponents(escId, entries, t, {
+        replace: false,
+        requireBalanced: req.body.require_balanced === true,
+        notes,
+      });
 
-      await touchHeader(
-        config,
-        updatedBy,
-        t
-      );
+      await touchHeader(config, updatedBy, t);
     });
 
     warnings.push(...notes);
 
     return res.status(201).json({
       success: true,
-      message:
-        "Salary component(s) added successfully",
-
-      ...(warnings.length > 0
-        ? { warnings }
-        : {}),
-
+      message: "Salary component(s) added successfully",
+      ...(warnings.length > 0 ? { warnings } : {}),
       data: await loadFull(escId),
     });
   } catch (error) {
-    return sendError(
-      res,
-      error,
-      "Failed to add salary component"
-    );
+    return sendError(res, error, "Failed to add salary component");
   }
 };
 
@@ -2607,15 +2393,8 @@ exports.addComponents = async (req, res) => {
 
 exports.updateComponent = async (req, res) => {
   try {
-    const escId = parseId(
-      req.params.id,
-      "id"
-    );
-
-    const escdId = parseId(
-      req.params.escdId,
-      "component id"
-    );
+    const escId = parseId(req.params.id, "id");
+    const escdId = parseId(req.params.escdId, "component id");
 
     const updatedBy = parseUserId(
       req.body.updated_by,
@@ -2632,9 +2411,17 @@ exports.updateComponent = async (req, res) => {
       ? req.body.value
       : req.body.amount;
 
-    const overrideInput = hasVal(
-      req.body.override_amount
-    )
+    const overrideKeyProvided =
+      Object.prototype.hasOwnProperty.call(
+        req.body,
+        "override_amount"
+      ) ||
+      Object.prototype.hasOwnProperty.call(
+        req.body,
+        "modified_value"
+      );
+
+    const overrideInput = hasVal(req.body.override_amount)
       ? req.body.override_amount
       : req.body.modified_value;
 
@@ -2648,7 +2435,7 @@ exports.updateComponent = async (req, res) => {
 
     if (
       reset_to_default !== true &&
-      !hasVal(overrideInput) &&
+      !overrideKeyProvided &&
       !hasVal(calculation_type) &&
       !hasVal(calculation_base) &&
       !hasVal(value)
@@ -2663,10 +2450,7 @@ exports.updateComponent = async (req, res) => {
     const warnings = [];
 
     await sequelize.transaction(async (t) => {
-      const config = await lockCurrentConfig(
-        escId,
-        t
-      );
+      const config = await lockCurrentConfig(escId, t);
 
       const row = await Item.findOne({
         where: {
@@ -2674,6 +2458,7 @@ exports.updateComponent = async (req, res) => {
           escd_esc_id: escId,
         },
         transaction: t,
+        lock: t.LOCK.UPDATE,
       });
 
       if (!row) {
@@ -2683,40 +2468,36 @@ exports.updateComponent = async (req, res) => {
         );
       }
 
-      const master = await Master.findByPk(
-        row.escd_pcm_id,
-        {
-          transaction: t,
-        }
-      );
+      const master = await Master.findByPk(row.escd_pcm_id, {
+        transaction: t,
+      });
 
       if (!master) {
-        throw new ApiError(
-          400,
-          "Payroll component master not found"
-        );
+        throw new ApiError(400, "Payroll component master not found");
       }
 
       let decision;
+      let overrideAmount = row.escd_override_amount;
 
       if (reset_to_default === true) {
+        // Restore the original master calculation and remove override.
         decision = {
           calcType: master.pcm_calculation_type,
           base:
-            master.pcm_calculation_type ===
-            "PERCENTAGE"
+            master.pcm_calculation_type === "PERCENTAGE"
               ? master.pcm_calculation_base
               : null,
           value: master.pcm_value,
           note: null,
         };
+
+        overrideAmount = null;
       } else {
         decision = decideCalculation(
           {
             calculation_type,
             calculation_base,
             value,
-            override_amount: overrideInput,
           },
           {
             calcType: row.escd_calculation_type,
@@ -2725,6 +2506,38 @@ exports.updateComponent = async (req, res) => {
             masterBase: master.pcm_calculation_base,
           }
         );
+
+        if (overrideKeyProvided) {
+          // Explicit null or empty string clears the override.
+          if (!hasVal(overrideInput)) {
+            overrideAmount = null;
+          } else {
+            const parsedOverride = Number(overrideInput);
+
+            if (
+              !Number.isFinite(parsedOverride) ||
+              parsedOverride < 0 ||
+              parsedOverride > MAX_VALUE
+            ) {
+              throw new ApiError(
+                400,
+                `${master.pcm_code}: override_amount must be a valid non-negative amount`
+              );
+            }
+
+            overrideAmount = round2(parsedOverride);
+          }
+        } else {
+          // If formula metadata is edited, remove any previous override.
+          const formulaChanged =
+            hasVal(calculation_type) ||
+            hasVal(calculation_base) ||
+            hasVal(value);
+
+          if (formulaChanged) {
+            overrideAmount = null;
+          }
+        }
       }
 
       const error = validateComponent({
@@ -2746,54 +2559,31 @@ exports.updateComponent = async (req, res) => {
         {
           escd_calculation_type: decision.calcType,
           escd_calculation_base: decision.base,
-
-          // FIXED value is the configured monthly amount.
           escd_value: Number(decision.value),
+          escd_override_amount: overrideAmount,
         },
-        {
-          transaction: t,
-        }
+        { transaction: t }
       );
 
       if (decision.note) {
-        warnings.push(
-          `${master.pcm_code}: ${decision.note}`
-        );
+        warnings.push(`${master.pcm_code}: ${decision.note}`);
       }
 
-      await recalculate(
-        escId,
-        t,
-        {
-          requireBalanced:
-            req.body.require_balanced === true,
-        }
-      );
+      await recalculate(escId, t, {
+        requireBalanced: req.body.require_balanced === true,
+      });
 
-      await touchHeader(
-        config,
-        updatedBy,
-        t
-      );
+      await touchHeader(config, updatedBy, t);
     });
 
     return res.status(200).json({
       success: true,
-      message:
-        "Salary component updated successfully",
-
-      ...(warnings.length > 0
-        ? { warnings }
-        : {}),
-
+      message: "Salary component updated successfully",
+      ...(warnings.length > 0 ? { warnings } : {}),
       data: await loadFull(escId),
     });
   } catch (error) {
-    return sendError(
-      res,
-      error,
-      "Failed to update salary component"
-    );
+    return sendError(res, error, "Failed to update salary component");
   }
 };
 
@@ -2803,15 +2593,8 @@ exports.updateComponent = async (req, res) => {
 
 exports.removeComponent = async (req, res) => {
   try {
-    const escId = parseId(
-      req.params.id,
-      "id"
-    );
-
-    const escdId = parseId(
-      req.params.escdId,
-      "component id"
-    );
+    const escId = parseId(req.params.id, "id");
+    const escdId = parseId(req.params.escdId, "component id");
 
     const updatedBy = parseUserId(
       req.query.updated_by,
@@ -2819,10 +2602,7 @@ exports.removeComponent = async (req, res) => {
     );
 
     await sequelize.transaction(async (t) => {
-      const config = await lockCurrentConfig(
-        escId,
-        t
-      );
+      const config = await lockCurrentConfig(escId, t);
 
       const row = await Item.findOne({
         where: {
@@ -2839,30 +2619,18 @@ exports.removeComponent = async (req, res) => {
         );
       }
 
-      await row.destroy({
-        transaction: t,
-      });
+      await row.destroy({ transaction: t });
 
       await recalculate(escId, t);
-
-      await touchHeader(
-        config,
-        updatedBy,
-        t
-      );
+      await touchHeader(config, updatedBy, t);
     });
 
     return res.status(200).json({
       success: true,
-      message:
-        "Salary component removed successfully",
+      message: "Salary component removed successfully",
       data: await loadFull(escId),
     });
   } catch (error) {
-    return sendError(
-      res,
-      error,
-      "Failed to remove salary component"
-    );
+    return sendError(res, error, "Failed to remove salary component");
   }
 };
