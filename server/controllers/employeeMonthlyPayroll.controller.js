@@ -461,6 +461,8 @@ const adjustmentToApi = (a) => {
     esa_id: a.esa_id,
     adjustment_type: adjustmentType,
     name: adjustmentType || (nature ? titleCase(nature) : "Adjustment"),
+    component_type_id: a.esa_pct_id,
+    component_type_name: a.componentType ? a.componentType.pct_name : null,
     nature,
     amount: Number(a.esa_amount),
     applied_amount: Number(a.esa_applied_amount),
@@ -1390,21 +1392,21 @@ exports.getById = async (req, res) => {
     const payrollAdjustmentIds = payrollData.adjustment_lines
       .map((line) => line.mpd_esa_id)
       .filter((id) => id !== null);
-    const adjustments = await Adjustment.findAll({
+    const employeeAdjustmentRows = await Adjustment.findAll({
       where: {
         esa_pr_id: payroll.mp_pr_id,
         esa_payroll_month: payroll.mp_month,
         esa_payroll_year: payroll.mp_year,
-        [Op.or]: [
-          { esa_mp_id: payroll.mp_id },
-          ...(payrollAdjustmentIds.length
-            ? [{ esa_id: { [Op.in]: payrollAdjustmentIds } }]
-            : []),
-        ],
       },
       include: adjInclude,
       order: [["esa_id", "ASC"]],
     });
+    const linkedAdjustmentIds = new Set(payrollAdjustmentIds.map(String));
+    const adjustments = employeeAdjustmentRows.filter(
+      (adjustment) =>
+        String(adjustment.esa_mp_id) === String(payroll.mp_id) ||
+        linkedAdjustmentIds.has(String(adjustment.esa_id))
+    );
     const lockRow = await findLock(payroll.mp_pr_id, payroll.mp_year, payroll.mp_month);
 
     return res.status(200).json({
@@ -1416,6 +1418,7 @@ exports.getById = async (req, res) => {
         attendance: summaryToApi(summaryFromPayroll(payroll)),
         salary_configuration: configToApi(config, items),
         linked_adjustments: adjustments.map(adjustmentToApi),
+        employee_adjustments: employeeAdjustmentRows.map(adjustmentToApi),
       },
     });
   } catch (error) {
