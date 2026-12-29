@@ -8,6 +8,8 @@ router.post("/", controller.create);                   // 2. create an uncalcula
 router.put("/:id", controller.update);                 // 3. edit DRAFT payroll
 router.get("/:id", controller.getById);                // 4. get payroll by id
 router.post("/lock", controller.setLock);
+router.post("/save-draft", controller.saveDraft);
+
 
 module.exports = router;
 

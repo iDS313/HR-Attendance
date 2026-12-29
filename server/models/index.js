@@ -398,6 +398,7 @@ db.EmployeeSalaryComponent = require("./employeeSalaryComponent")(sequelize, Dat
 db.MonthlyPayroll = require("./monthlyPayroll")(sequelize, DataTypes);
 db.MonthlyPayrollDetail = require("./monthlyPayrollDetail")(sequelize, DataTypes);
 db.EmployeeSalaryAdjustment = require("./employeeSalaryAdjustment")(sequelize, DataTypes);
+db.PayrollDraft = require("./payroll_draft")(sequelize, DataTypes);
 
 /* ---------- Organizations -> Master Data ---------- */
 

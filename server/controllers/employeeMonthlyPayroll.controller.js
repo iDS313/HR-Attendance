@@ -13,6 +13,7 @@ const Master = db.PayrollComponentMaster;
 const Adjustment = db.EmployeeSalaryAdjustment;
 const Type = db.PayrollComponentType;
 const Personal = db.Personal;
+const Draft = db.PayrollDraft;
 
 /* ================================================================== */
 /* Helpers                                                            */
@@ -77,7 +78,6 @@ const parseAdjType = (v, name) => {
 
 const buildPeriod = (year, month) => {
   const totalDays = new Date(year, month, 0).getDate();
-
   return {
     from: `${year}-${pad2(month)}-01`,
     to: `${year}-${pad2(month)}-${pad2(totalDays)}`,
@@ -123,7 +123,6 @@ const loadStatuses = async (transaction) => {
   return map;
 };
 
-// Status object returned to the client. row = payroll_status row, or null when payroll is not generated
 const statusToApi = (row) => {
   if (!row) return { ps_id: null, code: "NOT_GENERATED", name: "Not Generated" };
   const code = up(row.ps_code);
@@ -146,7 +145,6 @@ const findActivePayroll = (prId, year, month, statuses, transaction, lock = fals
 /* Payroll month lock                                                 */
 /* ================================================================== */
 
-// Serializes lock/unlock and payroll writes for one employee + month
 const takeMonthMutex = (prId, year, month, transaction) =>
   sequelize.query(`SELECT pg_advisory_xact_lock(:prId, :period)`, {
     replacements: { prId, period: year * 100 + month },
@@ -163,7 +161,6 @@ const findLock = async (prId, year, month, transaction) => {
   return row || null;
 };
 
-// Call inside every transaction that changes payroll
 const assertNotLocked = async (prId, year, month, transaction) => {
   await takeMonthMutex(prId, year, month, transaction);
   const lock = await findLock(prId, year, month, transaction);
@@ -171,7 +168,6 @@ const assertNotLocked = async (prId, year, month, transaction) => {
     throw new ApiError(423, `Payroll is locked for this employee for ${pad2(month)}-${year}`);
 };
 
-// Adjust to match what your auth middleware puts on req.user
 const isAdmin = (req) => up(req.user?.role) === "ADMIN";
 
 /* ================================================================== */
@@ -252,7 +248,6 @@ const configToApi = (config, items) => {
 /* Attendance + leaves                                                */
 /* ================================================================== */
 
-// Live attendance from monthly_attendance + approved leave_requests
 const computeAttendance = async ({ prId, empId, from, to, totalDays }, transaction) => {
   const rows = await sequelize.query(
     `SELECT CAST(ma.attendance_date AS TEXT) AS date,
@@ -312,7 +307,6 @@ const computeAttendance = async ({ prId, empId, from, to, totalDays }, transacti
   return { summary, records, leaves, missingDates };
 };
 
-// Builds a consistent day summary. absentDays = null -> derived from the rest.
 const makeSummary = ({ totalDays, weeklyOffDays, holidayDays, workedDays, paidLeaveDays, unpaidLeaveDays, absentDays }) => {
   const workingDays = Math.max(round2(totalDays - weeklyOffDays - holidayDays), 0);
   const absent = absentDays === null
@@ -337,7 +331,17 @@ const summaryFromPayroll = (p) =>
     absentDays: Number(p.mp_absent_days),
   });
 
-// Manual correction of days (edit API)
+const summaryFromApi = (s) =>
+  makeSummary({
+    totalDays: Number(s.total_days),
+    weeklyOffDays: Number(s.weekly_off_days),
+    holidayDays: Number(s.holiday_days),
+    workedDays: Number(s.worked_days),
+    paidLeaveDays: Number(s.paid_leave_days),
+    unpaidLeaveDays: Number(s.unpaid_leave_days),
+    absentDays: Number(s.absent_days),
+  });
+
 const applyAttendanceOverride = (base, o) => {
   if (!o || typeof o !== "object") throw new ApiError(400, "attendance must be an object");
   const pick = (key, current) => (o[key] !== undefined ? parseNum(o[key], `attendance.${key}`, { min: 0 }) : current);
@@ -374,7 +378,6 @@ const summaryToApi = (s) => ({
 /* Payroll lines                                                      */
 /* ================================================================== */
 
-// manual = Map(code -> { adjustment, remarks }) keeps HR corrections on salary lines
 const buildRegularLines = (items, monthlyCtc, att, manual = new Map()) => {
   const factor = att.workingDays > 0 ? Math.min(1, att.paidDays / att.workingDays) : 1;
   const prorateNote = factor < 1 ? `Prorated ${att.paidDays}/${att.workingDays} paid days` : null;
@@ -382,9 +385,6 @@ const buildRegularLines = (items, monthlyCtc, att, manual = new Map()) => {
   return items.map((item) => {
     const configuredAmount = round2(Number(item.monthly || 0));
     const isFixed = up(item.calcType) === "FIXED";
-
-    // The salary configuration has already calculated the percentage
-    // or applied the override. Use its final monthly amount.
     const calculatedAmount = round2(isFixed ? configuredAmount : configuredAmount * factor);
 
     const correction = manual.get(item.code) || {};
@@ -399,12 +399,10 @@ const buildRegularLines = (items, monthlyCtc, att, manual = new Map()) => {
       mpd_component_name: item.name,
       mpd_component_type: item.type,
       mpd_calculation_type: item.calcType,
-
       mpd_configured_amount: configuredAmount,
       mpd_calculated_amount: calculatedAmount,
       mpd_adjustment_amount: manualAdjustment,
       mpd_final_amount: finalAmount,
-
       mpd_remarks: hasVal(correction.remarks)
         ? correction.remarks
         : (isFixed ? null : prorateNote),
@@ -413,7 +411,6 @@ const buildRegularLines = (items, monthlyCtc, att, manual = new Map()) => {
   });
 };
 
-// adjustment_component_map is optional: if the table is missing, adjustments use ADJ_<TYPE> codes
 const loadAdjustmentMap = async (transaction) => {
   const [check] = await sequelize.query(
     `SELECT to_regclass('public.adjustment_component_map') IS NOT NULL AS exists`,
@@ -435,14 +432,11 @@ const adjustmentToLine = (a, acmMap) => {
   const nature = up(a.componentType ? a.componentType.pct_name : "");
   const fallbackKey = nature === "EARNING" ? "OTHER_EARNING" : "OTHER_DEDUCTION";
 
-  // adjustment_type is free text (may be null)
   const raw = hasVal(a.esa_adjustment_type) ? String(a.esa_adjustment_type).trim() : null;
   const key = raw ? up(raw).replace(/\s+/g, "_") : null;
 
-  // typed text matches a mapped component -> use it; no text -> Other Earning / Other Deduction map
   const m = key ? acmMap.get(key) : acmMap.get(fallbackKey);
   const amount = round2(a.esa_balance_amount);
-
   const codeBase = (key || fallbackKey).replace(/[^A-Z0-9_]/g, "") || "CUSTOM";
 
   return {
@@ -463,11 +457,12 @@ const adjustmentToLine = (a, acmMap) => {
 const adjustmentToApi = (a) => {
   const nature = a.componentType ? up(a.componentType.pct_name) : null;
   const adjustmentType = a.esa_adjustment_type || null;
-
   return {
     esa_id: a.esa_id,
     adjustment_type: adjustmentType,
     name: adjustmentType || (nature ? titleCase(nature) : "Adjustment"),
+    component_type_id: a.esa_pct_id,
+    component_type_name: a.componentType ? a.componentType.pct_name : null,
     nature,
     amount: Number(a.esa_amount),
     applied_amount: Number(a.esa_applied_amount),
@@ -481,7 +476,6 @@ const adjustmentToApi = (a) => {
 
 const adjInclude = [{ model: Type, as: "componentType", attributes: ["pct_id", "pct_name"] }];
 
-// Adjustments that can go into a payroll: PENDING, balance > 0, same emp/month, not taken by another payroll
 const freeAdjustmentWhere = (prId, month, year, mpId = null) => ({
   esa_pr_id: prId,
   esa_payroll_month: month,
@@ -513,8 +507,6 @@ const loadAdjustmentsByIds = async (ids, prId, month, year, mpId, transaction) =
   return rows;
 };
 
-// Inserts new rows into employee_salary_adjustment (create / edit)
-// adjustment_type = free text (optional), reason = optional
 const createAdjustments = async (list, { prId, month, year, userId }, transaction, fieldName = "new_adjustments") => {
   if (list === undefined) return [];
   if (!Array.isArray(list)) throw new ApiError(400, `${fieldName} must be an array`);
@@ -531,7 +523,6 @@ const createAdjustments = async (list, { prId, month, year, userId }, transactio
     const amount = parseNum(a.amount, `${name}.amount`);
     if (amount <= 0) throw new ApiError(400, `${name}.amount must be greater than 0`);
 
-    // Earning / Deduction nature comes from pct_id
     const type = await Type.findByPk(pctId, { transaction });
     if (!type) throw new ApiError(400, `${name}.pct_id ${pctId} not found`);
 
@@ -544,7 +535,7 @@ const createAdjustments = async (list, { prId, month, year, userId }, transactio
     const row = await Adjustment.create(
       {
         esa_pr_id: prId,
-        esa_adjustment_type: adjType, // free text, may be null
+        esa_adjustment_type: adjType,
         esa_pct_id: pctId,
         esa_amount: amount,
         esa_applied_amount: 0,
@@ -552,7 +543,7 @@ const createAdjustments = async (list, { prId, month, year, userId }, transactio
         esa_payroll_month: month,
         esa_payroll_year: year,
         esa_status: "PENDING",
-        esa_reason: hasVal(a.reason) ? String(a.reason).trim() : null, // may be null
+        esa_reason: hasVal(a.reason) ? String(a.reason).trim() : null,
         esa_remarks: hasVal(a.remarks) ? String(a.remarks).trim() : null,
         esa_created_by: userId,
       },
@@ -587,7 +578,6 @@ const computeTotals = (lines) => {
   };
 };
 
-// Same lookup as the existing payroll controller: active account, latest first
 const loadBank = async (prId, transaction) => {
   const bank = await db.BankAccount.findOne({
     where: { pr_id: prId, ba_is_active: true },
@@ -626,7 +616,6 @@ const headerValues = ({ config, att, totals, bank, period }) => ({
   mp_branch_name: bank ? bank.ba_branch_name : null,
 });
 
-// Link chosen adjustments to this payroll, unlink the ones that were removed
 const linkAdjustments = async (mpId, esaIds, userId, transaction) => {
   const stamp = { esa_updated_by: userId, esa_updated_at: new Date() };
   await Adjustment.update(
@@ -644,7 +633,6 @@ const linkAdjustments = async (mpId, esaIds, userId, transaction) => {
     await Adjustment.update({ esa_mp_id: mpId, ...stamp }, { where: { esa_id: { [Op.in]: esaIds } }, transaction });
 };
 
-// "lines" input -> Map(code -> {adjustment, remarks}); line can be identified by code or mpd_id
 const mergeLineEdits = (manual, edits, existingLines) => {
   if (edits === undefined) return manual;
   if (!Array.isArray(edits)) throw new ApiError(400, "lines must be an array");
@@ -663,6 +651,28 @@ const mergeLineEdits = (manual, edits, existingLines) => {
     manual.set(code, cur);
   });
   return manual;
+};
+
+// Apply final_amount shortcut on incoming line edits.
+// Mutates `manual` map. Uses `items` + `att` to compute the prorated base.
+const applyFinalAmountShortcut = (manual, edits, items, att, existingLines = []) => {
+  if (!Array.isArray(edits)) return;
+  const factor = att.workingDays > 0 ? Math.min(1, att.paidDays / att.workingDays) : 1;
+  edits.forEach((e, i) => {
+    if (e.final_amount === undefined) return;
+    let code = hasVal(e.code) ? up(e.code) : null;
+    if (!code && hasVal(e.mpd_id)) {
+      const l = existingLines.find((x) => x.mpd_id === parseId(e.mpd_id, `lines[${i}].mpd_id`));
+      code = l ? up(l.mpd_component_code) : null;
+    }
+    const item = items.find((x) => up(x.code) === code);
+    if (!item) throw new ApiError(400, `lines[${i}]: component is not in this payroll`);
+    const finalAmount = parseNum(e.final_amount, `lines[${i}].final_amount`, { min: 0 });
+    const calculated = round2(item.monthly * factor);
+    const cur = manual.get(code) || { adjustment: 0, remarks: null };
+    cur.adjustment = round2(finalAmount - calculated);
+    manual.set(code, cur);
+  });
 };
 
 /* ================================================================== */
@@ -688,7 +698,6 @@ const payrollToApi = async (payroll) => {
   const lines = details.map((d) => d.toJSON());
   const isAdj = (l) => l.mpd_esa_id !== null;
 
-  // attach adjustment_type / reason from employee_salary_adjustment
   const esaIds = lines.filter(isAdj).map((l) => l.mpd_esa_id);
   const adjRows = esaIds.length
     ? await Adjustment.findAll({ where: { esa_id: { [Op.in]: esaIds } }, include: adjInclude })
@@ -705,7 +714,7 @@ const payrollToApi = async (payroll) => {
   });
 
   return {
-    status, // { ps_id, code: DRAFT | RELEASED | CANCELLED, name }
+    status,
     header: { ...h, status_code: status.code, status_name: status.name },
     salary_lines: {
       earnings: lines.filter((l) => !isAdj(l) && up(l.mpd_component_type) === "EARNING"),
@@ -726,13 +735,8 @@ const payrollToApi = async (payroll) => {
 /*    GET /api/employee-monthly-payroll/employee?pr_id=&month=&year=  */
 /* ================================================================== */
 
-
-
 exports.getEmployeeMonth = async (req, res) => {
   try {
-    // --------------------------------------------------
-    // 1. Validate request parameters
-    // --------------------------------------------------
     const prId = parseId(req.query.pr_id, "pr_id");
     const month = parseMonth(req.query.month);
     const year = parseYear(req.query.year);
@@ -740,557 +744,489 @@ exports.getEmployeeMonth = async (req, res) => {
     const period = buildPeriod(year, month);
     const monthEnded = period.to < todayIst();
 
-    // --------------------------------------------------
-    // 2. Load employee and payroll information
-    // --------------------------------------------------
     const { employee, empId } = await loadEmployee(prId);
-
     const statuses = await loadStatuses();
-
-    const payroll = await findActivePayroll(
-      prId,
-      year,
-      month,
-      statuses
-    );
-
+    const payroll = await findActivePayroll(prId, year, month, statuses);
     const lockRow = await findLock(prId, year, month);
+    const isLocked = !!(lockRow && lockRow.epl_is_locked);
 
-    const isLocked = !!(
-      lockRow && lockRow.epl_is_locked
-    );
+    // Saved staging draft (optional)
+    const draftRow = await Draft.findOne({
+      where: { pd_pr_id: prId, pd_year: year, pd_month: month },
+    });
 
-    // --------------------------------------------------
-    // 3. Load annual salary configuration
-    // From employee_salary_configuration
-    // --------------------------------------------------
-    const salaryConfig = await findConfigForMonth(
-      prId,
-      period.from,
-      period.to
-    );
+    const salaryConfig = await findConfigForMonth(prId, period.from, period.to);
+    const config = payroll && payroll.mp_esc_id ? await Config.findByPk(payroll.mp_esc_id) : salaryConfig;
+    const items = config ? await loadConfigItems(config.esc_id) : [];
+    const salaryConfiguration = configToApi(config, items);
 
-    // If payroll already exists, use its associated
-    // salary configuration for payroll details.
-    const config =
-      payroll && payroll.mp_esc_id
-        ? await Config.findByPk(payroll.mp_esc_id)
-        : salaryConfig;
-
-    const items = config
-      ? await loadConfigItems(config.esc_id)
-      : [];
-
-    const salaryConfiguration = configToApi(
-      config,
-      items
-    );
-
-    // --------------------------------------------------
-    // 4. Monthly configuration status
-    // From monthly_payroll table
-    //
-    // Validate using:
-    // pr_id + month + year
-    // --------------------------------------------------
     const monthlyConfiguration = {
       is_configured: !!payroll,
-
-      status: payroll
-        ? "CONFIGURED"
-        : "NOT_CONFIGURED",
-
-      configured_at: payroll
-        ? payroll.mp_created_at || null
-        : null,
-
-      mp_id: payroll
-        ? payroll.mp_id
-        : null,
-
-      payroll_status: payroll
-        ? statusToApi(payroll)
-        : null,
+      status: payroll ? "CONFIGURED" : "NOT_CONFIGURED",
+      configured_at: payroll ? payroll.mp_created_at || null : null,
+      mp_id: payroll ? payroll.mp_id : null,
+      payroll_status: payroll ? statusToApi(payroll) : null,
     };
 
-    // --------------------------------------------------
-    // 5. Load live attendance
-    // --------------------------------------------------
-    const attEmpId = config
-      ? String(config.esc_emp_id || "").trim()
-      : empId;
+    const attEmpId = config ? String(config.esc_emp_id || "").trim() : empId;
+    const live = attEmpId ? await computeAttendance({ prId, empId: attEmpId, ...period }) : null;
 
-    const live = attEmpId
-      ? await computeAttendance({
-          prId,
-          empId: attEmpId,
-          ...period,
-        })
-      : null;
-
-    // --------------------------------------------------
-    // 6. Load all employee adjustments for this month
-    // --------------------------------------------------
     const adjustmentRows = await Adjustment.findAll({
-      where: {
-        esa_pr_id: prId,
-        esa_payroll_month: month,
-        esa_payroll_year: year,
-      },
+      where: { esa_pr_id: prId, esa_payroll_month: month, esa_payroll_year: year },
       include: adjInclude,
       order: [["esa_id", "ASC"]],
     });
+    const adjustments = adjustmentRows.map(adjustmentToApi);
 
-    const adjustments = adjustmentRows.map(
-      adjustmentToApi
-    );
-
-    // --------------------------------------------------
-    // 7. Common response
-    // --------------------------------------------------
     const base = {
       success: true,
-
-      period: {
-        year,
-        month,
-        ...period,
-        month_ended: monthEnded,
-      },
-
-      employee: {
-        ...employee.toJSON(),
-        emp_id: empId,
-      },
-
+      period: { year, month, ...period, month_ended: monthEnded },
+      employee: { ...employee.toJSON(), emp_id: empId },
       salary_configuration: salaryConfiguration,
-
       monthly_configuration: monthlyConfiguration,
-
       is_locked: isLocked,
     };
 
-    // ==================================================
-    // 8. PAYROLL ALREADY GENERATED
-    // ==================================================
+    // ---------- PAYROLL ALREADY GENERATED ----------
     if (payroll && payroll.mp_esc_id) {
       const stored = summaryFromPayroll(payroll);
-
-      // Use saved payroll data.
-      // Do not recalculate generated payroll from live attendance.
       const payrollData = await payrollToApi(payroll);
 
-      // ------------------------------------------------
-      // Identify adjustments included in generated payroll
-      // ------------------------------------------------
       const payrollAdjustmentIds = new Set(
         (payrollData.adjustment_lines || [])
           .map((line) => line.mpd_esa_id)
-          .filter(
-            (id) => id !== null && id !== undefined
-          )
+          .filter((id) => id !== null && id !== undefined)
           .map(String)
       );
 
       const inThisPayroll = adjustments.filter((a) => {
         const matchedByPayrollId =
-          a.mp_id !== null &&
-          a.mp_id !== undefined &&
-          String(a.mp_id) === String(payroll.mp_id);
-
-        const matchedByDetailId =
-          payrollAdjustmentIds.has(String(a.esa_id));
-
-        return (
-          matchedByPayrollId ||
-          matchedByDetailId
-        );
+          a.mp_id !== null && a.mp_id !== undefined && String(a.mp_id) === String(payroll.mp_id);
+        const matchedByDetailId = payrollAdjustmentIds.has(String(a.esa_id));
+        return matchedByPayrollId || matchedByDetailId;
       });
 
-      const inThisPayrollIds = new Set(
-        inThisPayroll.map((a) => String(a.esa_id))
-      );
-
-      // ------------------------------------------------
-      // Available adjustments
-      // ------------------------------------------------
+      const inThisPayrollIds = new Set(inThisPayroll.map((a) => String(a.esa_id)));
       const availableToAdd = adjustments.filter(
-        (a) =>
-          !inThisPayrollIds.has(String(a.esa_id)) &&
-          a.status === "PENDING" &&
-          (a.mp_id === null || a.mp_id === undefined) &&
-          Number(a.balance_amount || 0) > 0
+        (a) => !inThisPayrollIds.has(String(a.esa_id)) && a.status === "PENDING" &&
+          (a.mp_id === null || a.mp_id === undefined) && Number(a.balance_amount || 0) > 0
       );
-
-      const availableIds = new Set(
-        availableToAdd.map((a) => String(a.esa_id))
-      );
-
+      const availableIds = new Set(availableToAdd.map((a) => String(a.esa_id)));
       const otherAdjustments = adjustments.filter(
-        (a) =>
-          !inThisPayrollIds.has(String(a.esa_id)) &&
-          !availableIds.has(String(a.esa_id))
+        (a) => !inThisPayrollIds.has(String(a.esa_id)) && !availableIds.has(String(a.esa_id))
       );
 
-      // ------------------------------------------------
-      // Generated payroll response
-      // ------------------------------------------------
       return res.status(200).json({
         ...base,
-
         payroll_generated: true,
-
         payroll_status: payrollData.status,
-
         payroll_record_id: payroll.mp_id,
-
         source: "MONTHLY_PAYROLL",
-
         message: "Payroll found for this month",
-
         attendance: {
           used_in_payroll: summaryToApi(stored),
-
-          live_now: live
-            ? summaryToApi(live.summary)
-            : null,
-
+          live_now: live ? summaryToApi(live.summary) : null,
           changed_since_payroll: live
-            ? (
-                Number(live.summary.paidDays || 0) !==
-                  Number(stored.paidDays || 0) ||
-                Number(live.summary.lopDays || 0) !==
-                  Number(stored.lopDays || 0)
-              )
+            ? (Number(live.summary.paidDays || 0) !== Number(stored.paidDays || 0) ||
+              Number(live.summary.lopDays || 0) !== Number(stored.lopDays || 0))
             : false,
-
-          missing_dates: live
-            ? live.missingDates
-            : [],
-
-          approved_leaves: live
-            ? live.leaves
-            : [],
+          missing_dates: live ? live.missingDates : [],
+          approved_leaves: live ? live.leaves : [],
         },
-
         adjustments: {
           all: adjustments,
-
           in_this_payroll: inThisPayroll,
-
           available_to_add: availableToAdd,
-
           others: otherAdjustments,
         },
-
         payroll: payrollData,
       });
     }
 
-    // ==================================================
-    // 9. PAYROLL NOT GENERATED
-    // ==================================================
-
-    // --------------------------------------------------
-    // 10. Prepare warnings
-    // --------------------------------------------------
+    // ---------- PAYROLL NOT GENERATED ----------
     const warnings = [];
+    if (isLocked) warnings.push("Payroll is locked for this month");
+    if (!salaryConfig) warnings.push("Please configure the employee salary first");
+    else if (!items.length) warnings.push("Salary configuration has no components");
+    if (!live) warnings.push("No emp_id found, attendance cannot be read");
+    else if (Number(live.summary.recordCount || 0) === 0) warnings.push("No attendance records found for this month");
+    if (!monthEnded) warnings.push("Month has not ended yet, payroll cannot be created");
+    if (draftRow) warnings.push("A saved draft exists; create will hydrate from it");
 
-    if (isLocked) {
-      warnings.push(
-        "Payroll is locked for this month"
-      );
-    }
-
-    if (!salaryConfig) {
-      warnings.push(
-        "Please configure the employee salary first"
-      );
-    } else if (!items.length) {
-      warnings.push(
-        "Salary configuration has no components"
-      );
-    }
-
-    if (!live) {
-      warnings.push(
-        "No emp_id found, attendance cannot be read"
-      );
-    } else if (
-      Number(live.summary.recordCount || 0) === 0
-    ) {
-      warnings.push(
-        "No attendance records found for this month"
-      );
-    }
-
-    if (!monthEnded) {
-      warnings.push(
-        "Month has not ended yet, payroll cannot be created"
-      );
-    }
-
-    // --------------------------------------------------
-    // 11. Find pending adjustments
-    // --------------------------------------------------
     const pendingRows = adjustmentRows.filter(
-      (a) =>
-        a.esa_status === "PENDING" &&
-        (a.esa_mp_id === null ||
-          a.esa_mp_id === undefined) &&
+      (a) => a.esa_status === "PENDING" &&
+        (a.esa_mp_id === null || a.esa_mp_id === undefined) &&
         Number(a.esa_balance_amount || 0) > 0
     );
+    const pending = pendingRows.map(adjustmentToApi);
+    const pendingIds = new Set(pending.map((a) => String(a.esa_id)));
+    const otherAdjustments = adjustments.filter((a) => !pendingIds.has(String(a.esa_id)));
 
-    const pending = pendingRows.map(
-      adjustmentToApi
-    );
-
-    const pendingIds = new Set(
-      pending.map((a) => String(a.esa_id))
-    );
-
-    const otherAdjustments = adjustments.filter(
-      (a) => !pendingIds.has(String(a.esa_id))
-    );
-
-    // ==================================================
-    // 12. Calculate payroll preview
-    // ==================================================
     let preview = null;
-
-    if (
-      salaryConfig &&
-      config &&
-      items.length > 0 &&
-      live &&
-      Number(live.summary.recordCount || 0) > 0
-    ) {
-      const adjustmentMap =
-        await loadAdjustmentMap();
-
-      // Calculate regular salary lines
-      let lines = buildRegularLines(
-        items,
-        config.monthly_ctc,
-        live.summary
-      );
-
-      // Convert pending adjustments into payroll lines
-      const adjustmentLines = pendingRows.map(
-        (adjustment) =>
-          adjustmentToLine(
-            adjustment,
-            adjustmentMap
-          )
-      );
-
-      // Combine regular salary and adjustments
-      lines = [
-        ...lines,
-        ...adjustmentLines,
-      ];
-
-      // Calculate preview totals
-      const previewTotals = computeTotals(lines);
-
+    if (salaryConfig && config && items.length > 0 && live && Number(live.summary.recordCount || 0) > 0) {
+      const adjustmentMap = await loadAdjustmentMap();
+      let lines = buildRegularLines(items, config.monthly_ctc, live.summary);
+      const adjustmentLines = pendingRows.map((a) => adjustmentToLine(a, adjustmentMap));
+      lines = [...lines, ...adjustmentLines];
       preview = {
-        note:
-          "Estimated payroll preview based on current attendance, salary configuration and pending adjustments.",
-
+        note: "Estimated payroll preview based on current attendance, salary configuration and pending adjustments.",
         lines,
-
-        totals: previewTotals,
+        totals: computeTotals(lines),
       };
     }
 
-    // --------------------------------------------------
-    // 13. Determine whether payroll can be created
-    // --------------------------------------------------
     const canCreate =
-      !payroll &&
-      !isLocked &&
-      monthEnded &&
-      !!salaryConfig &&
-      !!config &&
-      items.length > 0 &&
-      !!live &&
-      Number(live.summary.recordCount || 0) > 0;
+      !payroll && !isLocked && monthEnded && !!salaryConfig &&
+      (!!draftRow || (!!config && items.length > 0 && !!live && Number(live.summary.recordCount || 0) > 0));
 
-    // --------------------------------------------------
-    // 14. Final response
-    // --------------------------------------------------
     return res.status(200).json({
       ...base,
-
       payroll_generated: false,
-
       payroll_status: statusToApi(null),
-
       payroll_record_id: null,
-
       source: "SOURCE_TABLES",
-
       message: "Payroll not generated yet",
-
       can_create: canCreate,
-
-      totals: preview
-        ? preview.totals
-        : salaryConfiguration
-          ? salaryConfiguration.totals
-          : null,
-
-      warnings,
-
-      attendance: live
+      has_saved_draft: !!draftRow,
+      saved_draft: draftRow
         ? {
-            summary: summaryToApi(live.summary),
-
-            missing_dates: live.missingDates,
-
-            approved_leaves: live.leaves,
-          }
+          pd_id: draftRow.pd_id,
+          esc_id: draftRow.pd_esc_id,
+          totals: draftRow.pd_totals,
+          attendance: draftRow.pd_attendance,
+          line_count: Array.isArray(draftRow.pd_lines) ? draftRow.pd_lines.length : 0,
+          remarks: draftRow.pd_remarks,
+          updated_at: draftRow.pd_updated_at,
+        }
         : null,
-
-      adjustments: {
-        all: adjustments,
-
-        available_to_add: pending,
-
-        others: otherAdjustments,
-      },
-
+      totals: preview ? preview.totals : salaryConfiguration ? salaryConfiguration.totals : null,
+      warnings,
+      attendance: live
+        ? { summary: summaryToApi(live.summary), missing_dates: live.missingDates, approved_leaves: live.leaves }
+        : null,
+      adjustments: { all: adjustments, available_to_add: pending, others: otherAdjustments },
       preview,
     });
-
   } catch (error) {
-    return sendError(
-      res,
-      error,
-      "Failed to fetch employee monthly payroll"
-    );
+    return sendError(res, error, "Failed to fetch employee monthly payroll");
   }
 };
 
+/* ================================================================== */
+/* 2. SAVE DRAFT (staging only — no monthly payroll row created)      */
+/*    POST /api/employee-monthly-payroll/save-draft                   */
+/*                                                                    */
+/*    Persists attendance, salary lines (prorated), manual edits and  */
+/*    adjustments into employee_payroll_draft. Nothing is written to  */
+/*    monthly_payroll. `create` will hydrate from this draft.         */
+/* ================================================================== */
 
+exports.saveDraft = async (req, res) => {
+  try {
+    const prId = parseId(req.body.pr_id, "pr_id");
+    const month = parseMonth(req.body.month);
+    const year = parseYear(req.body.year);
+    const userId = parseId(req.body.user_id ?? req.body.created_by ?? req.body.updated_by, "user_id");
+    const remarks = hasVal(req.body.remarks) ? String(req.body.remarks).trim() : null;
+
+    if (req.body.new_adjustments !== undefined && req.body.adjustments !== undefined) {
+      throw new ApiError(400, "Send either new_adjustments or adjustments, not both");
+    }
+    const adjustmentField = req.body.new_adjustments !== undefined ? "new_adjustments" : "adjustments";
+    const adjustmentPayload = req.body.new_adjustments !== undefined ? req.body.new_adjustments : req.body.adjustments;
+
+    const addIds = parseIdList(req.body.add_esa_ids, "add_esa_ids") || [];
+    const removeIds = parseIdList(req.body.remove_esa_ids, "remove_esa_ids") || [];
+    const period = buildPeriod(year, month);
+    const recalc = req.body.recalculate !== false;
+
+    const warnings = [];
+
+    await sequelize.transaction(async (t) => {
+      await takeMonthMutex(prId, year, month, t);
+      const statuses = await loadStatuses(t);
+
+      // Block saving if a non-DRAFT payroll already exists for this month
+      const active = await findActivePayroll(prId, year, month, statuses, t, true);
+      if (active && active.mp_ps_status !== statuses.DRAFT) {
+        const code = up((await Status.findByPk(active.mp_ps_status, { transaction: t }))?.ps_code);
+        throw new ApiError(
+          409,
+          `Payroll for this month is ${code || "not DRAFT"} (mp_id ${active.mp_id}). Draft save is blocked.`
+        );
+      }
+
+      const employee = await Personal.findByPk(prId, { transaction: t });
+      if (!employee) throw new ApiError(404, "Employee not found");
+
+      const salaryConfig = await findConfigForMonth(prId, period.from, period.to, t);
+      if (!salaryConfig) throw new ApiError(400, "Please configure the employee salary first.");
+      const items = await loadConfigItems(salaryConfig.esc_id, t);
+      if (!items.length) throw new ApiError(422, "Salary configuration has no components");
+
+      // Existing staging draft (preserve manual edits)
+      let draft = await Draft.findOne({
+        where: { pd_pr_id: prId, pd_year: year, pd_month: month },
+        transaction: t,
+        lock: t.LOCK.UPDATE,
+      });
+
+      // Attendance
+      let att;
+      if (recalc || !draft || !draft.pd_attendance) {
+        const attEmpId = String(salaryConfig.esc_emp_id || "").trim();
+        if (!attEmpId) throw new ApiError(422, "Employee emp_id not found; cannot read attendance");
+        const live = await computeAttendance({ prId, empId: attEmpId, ...period }, t);
+        if (live.summary.recordCount === 0) warnings.push("No attendance records found for this month; attendance set to 0");
+        att = live.summary;
+      } else {
+        att = summaryFromApi(draft.pd_attendance);
+      }
+      if (req.body.attendance !== undefined) att = applyAttendanceOverride(att, req.body.attendance);
+
+      // Preserve manual corrections from prior draft lines
+      const priorLines = Array.isArray(draft?.pd_lines) ? draft.pd_lines : [];
+      const manual = new Map();
+      if (req.body.reset_manual !== true) {
+        priorLines
+          .filter((l) => !l.mpd_esa_id && Number(l.mpd_adjustment_amount) !== 0)
+          .forEach((l) => manual.set(up(l.mpd_component_code), {
+            adjustment: Number(l.mpd_adjustment_amount), remarks: l.mpd_remarks,
+          }));
+      }
+      mergeLineEdits(manual, req.body.lines, priorLines);
+      applyFinalAmountShortcut(manual, req.body.lines, items, att, priorLines);
+
+      // Adjustments
+      const newIds = await createAdjustments(
+        adjustmentPayload, { prId, month, year, userId }, t, adjustmentField
+      );
+      const currentIds = priorLines
+        .filter((l) => l.mpd_esa_id !== null && l.mpd_esa_id !== undefined)
+        .map((l) => l.mpd_esa_id);
+
+      const badRemove = removeIds.filter((x) => !currentIds.includes(x));
+      if (badRemove.length)
+        throw new ApiError(400, `Adjustment(s) ${badRemove.join(", ")} are not part of this draft`);
+
+      const finalIds = [...new Set([
+        ...currentIds.filter((x) => !removeIds.includes(x)),
+        ...addIds,
+        ...newIds,
+      ])];
+
+      // mpId = null: no payroll row exists yet
+      const adjRows = finalIds.length
+        ? await loadAdjustmentsByIds(finalIds, prId, month, year, null, t)
+        : [];
+      const acmMap = await loadAdjustmentMap(t);
+
+      const lines = [
+        ...buildRegularLines(items, Number(salaryConfig.esc_monthly_ctc), att, manual),
+        ...adjRows.map((a) => adjustmentToLine(a, acmMap)),
+      ];
+      const totals = computeTotals(lines);
+
+      const payload = {
+        pd_pr_id: prId,
+        pd_year: year,
+        pd_month: month,
+        pd_esc_id: salaryConfig.esc_id,
+        pd_attendance: summaryToApi(att),
+        pd_lines: lines,
+        pd_totals: totals,
+        pd_remarks: remarks,
+        pd_updated_by: userId,
+      };
+
+      if (draft) await draft.update(payload, { transaction: t });
+      else draft = await Draft.create({ ...payload, pd_created_by: userId }, { transaction: t });
+
+      // Optional: delete removed, untouched PENDING adjustments
+      if (req.body.delete_removed === true && removeIds.length) {
+        await Adjustment.destroy({
+          where: {
+            esa_id: { [Op.in]: removeIds },
+            esa_mp_id: null,
+            esa_status: "PENDING",
+            esa_applied_amount: 0,
+          },
+          transaction: t,
+        });
+      }
+    });
+
+    const draft = await Draft.findOne({ where: { pd_pr_id: prId, pd_year: year, pd_month: month } });
+
+    return res.status(200).json({
+      success: true,
+      message: "Draft saved. Call create to initialize the monthly payroll configuration.",
+      saved: true,
+      draft: {
+        pd_id: draft.pd_id,
+        pr_id: draft.pd_pr_id,
+        year: draft.pd_year,
+        month: draft.pd_month,
+        esc_id: draft.pd_esc_id,
+        totals: draft.pd_totals,
+        line_count: Array.isArray(draft.pd_lines) ? draft.pd_lines.length : 0,
+        attendance: draft.pd_attendance,
+      },
+      warnings,
+    });
+  } catch (error) {
+    return sendError(res, error, "Failed to save draft payroll");
+  }
+};
 
 /* ================================================================== */
-/* 2. CREATE                                                          */
+/* 3. DISCARD DRAFT                                                   */
+/*    POST /api/employee-monthly-payroll/discard-draft                */
+/* ================================================================== */
+
+exports.discardDraft = async (req, res) => {
+  try {
+    const prId = parseId(req.body.pr_id, "pr_id");
+    const month = parseMonth(req.body.month);
+    const year = parseYear(req.body.year);
+
+    await sequelize.transaction(async (t) => {
+      await takeMonthMutex(prId, year, month, t);
+      const draft = await Draft.findOne({
+        where: { pd_pr_id: prId, pd_year: year, pd_month: month },
+        transaction: t,
+        lock: t.LOCK.UPDATE,
+      });
+      if (!draft) throw new ApiError(404, "No saved draft for this month");
+      await draft.destroy({ transaction: t });
+    });
+
+    return res.status(200).json({ success: true, message: "Draft discarded" });
+  } catch (error) {
+    return sendError(res, error, "Failed to discard draft");
+  }
+};
+
+/* ================================================================== */
+/* 4. CREATE (hydrates from draft if present, else minimal DRAFT)     */
 /*    POST /api/employee-monthly-payroll                              */
 /* ================================================================== */
+
 exports.create = async (req, res) => {
   try {
     const prId = parseId(req.body.pr_id, "pr_id");
     const month = parseMonth(req.body.month);
     const year = parseYear(req.body.year);
     const createdBy = parseId(req.body.created_by, "created_by");
+    const remarks = hasVal(req.body.remarks) ? String(req.body.remarks).trim() : null;
 
-    const remarks = hasVal(req.body.remarks)
-      ? String(req.body.remarks).trim()
-      : null;
-
-    if (
-      req.body.new_adjustments !== undefined &&
-      req.body.adjustments !== undefined
-    ) {
-      throw new ApiError(
-        400,
-        "Send either new_adjustments or adjustments, not both"
-      );
+    if (req.body.new_adjustments !== undefined && req.body.adjustments !== undefined) {
+      throw new ApiError(400, "Send either new_adjustments or adjustments, not both");
     }
-
-    const adjustmentField =
-      req.body.new_adjustments !== undefined
-        ? "new_adjustments"
-        : "adjustments";
-
-    const adjustmentPayload =
-      req.body.new_adjustments !== undefined
-        ? req.body.new_adjustments
-        : req.body.adjustments;
+    const adjustmentField = req.body.new_adjustments !== undefined ? "new_adjustments" : "adjustments";
+    const adjustmentPayload = req.body.new_adjustments !== undefined ? req.body.new_adjustments : req.body.adjustments;
 
     const period = buildPeriod(year, month);
-
-    // Payroll can only be created after the month has ended.
     if (period.to >= todayIst()) {
-      throw new ApiError(
-        400,
-        "Payroll can be created only after the month has ended"
-      );
+      throw new ApiError(400, "Payroll can be created only after the month has ended");
     }
 
+    const warnings = [];
     let mpId;
-    let adjustmentIds = [];
+    let usedDraft = false;
 
     await sequelize.transaction(async (t) => {
-      // Check whether payroll is locked.
       await assertNotLocked(prId, year, month, t);
-
       const statuses = await loadStatuses(t);
 
-      // Check whether payroll already exists.
-      const existing = await findActivePayroll(
-        prId,
-        year,
-        month,
-        statuses,
-        t,
-        true
-      );
-
+      const existing = await findActivePayroll(prId, year, month, statuses, t, true);
       if (existing) {
-        throw new ApiError(
-          409,
-          `Payroll already exists for this month (mp_id ${existing.mp_id}). Use the edit API`
-        );
+        throw new ApiError(409, `Payroll already exists for this month (mp_id ${existing.mp_id}). Use the edit API`);
       }
 
-      // Check employee existence.
-      const employee = await Personal.findByPk(prId, {
+      const employee = await Personal.findByPk(prId, { transaction: t });
+      if (!employee) throw new ApiError(404, "Employee not found");
+
+      // ---- Draft hydration (optional) ----
+      const draft = await Draft.findOne({
+        where: { pd_pr_id: prId, pd_year: year, pd_month: month },
         transaction: t,
+        lock: t.LOCK.UPDATE,
       });
 
-      if (!employee) {
-        throw new ApiError(404, "Employee not found");
+      if (draft && (req.body.new_adjustments !== undefined || req.body.adjustments !== undefined)) {
+        throw new ApiError(400, "A saved draft already exists; do not resend adjustments");
+      }
+      if (draft && req.body.lines !== undefined) {
+        throw new ApiError(400, "A saved draft already exists; do not resend lines");
       }
 
-      // --------------------------------------------------
-      // VALIDATE EMPLOYEE SALARY CONFIGURATION
-      // --------------------------------------------------
+      const salaryConfig = await findConfigForMonth(prId, period.from, period.to, t);
+      if (!salaryConfig) throw new ApiError(400, "Please configure the employee salary first.");
 
-      const salaryConfig = await findConfigForMonth(
-        prId,
-        period.from,
-        period.to,
-        t
-      );
+      if (draft) {
+        // ---------- Hydrate from draft ----------
+        usedDraft = true;
+        const items = await loadConfigItems(salaryConfig.esc_id, t);
+        const att = summaryFromApi(draft.pd_attendance);
 
-      if (!salaryConfig) {
-        throw new ApiError(
-          400,
-          "Please configure the employee salary first."
+        const draftLines = Array.isArray(draft.pd_lines) ? draft.pd_lines : [];
+        const esaIds = draftLines
+          .filter((l) => l.mpd_esa_id !== null && l.mpd_esa_id !== undefined)
+          .map((l) => l.mpd_esa_id);
+
+        // Re-validate adjustments are still PENDING & free
+        const adjRows = esaIds.length
+          ? await loadAdjustmentsByIds(esaIds, prId, month, year, null, t)
+          : [];
+        const acmMap = await loadAdjustmentMap(t);
+
+        const manual = new Map();
+        draftLines
+          .filter((l) => !l.mpd_esa_id && Number(l.mpd_adjustment_amount) !== 0)
+          .forEach((l) => manual.set(up(l.mpd_component_code), {
+            adjustment: Number(l.mpd_adjustment_amount), remarks: l.mpd_remarks,
+          }));
+
+        const lines = [
+          ...buildRegularLines(items, Number(salaryConfig.esc_monthly_ctc), att, manual),
+          ...adjRows.map((a) => adjustmentToLine(a, acmMap)),
+        ];
+        const totals = computeTotals(lines);
+        const bank = await loadBank(prId, t);
+        if (!bank) warnings.push("No bank account found for this employee");
+
+        const payroll = await Payroll.create(
+          {
+            mp_pr_id: prId,
+            mp_esc_id: salaryConfig.esc_id,
+            mp_year: year,
+            mp_month: month,
+            ...headerValues({ config: salaryConfig, att, totals, bank, period }),
+            mp_ps_status: statuses.DRAFT,
+            mp_payment_status: "PENDING",
+            mp_remarks: draft.pd_remarks ?? remarks,
+            mp_created_by: createdBy,
+          },
+          { transaction: t }
         );
+        mpId = payroll.mp_id;
+
+        await Detail.bulkCreate(
+          lines.map((l) => ({ ...l, mpd_mp_id: mpId })),
+          { transaction: t }
+        );
+        await linkAdjustments(mpId, adjRows.map((a) => a.esa_id), createdBy, t);
+
+        // consume draft
+        await draft.destroy({ transaction: t });
+        return;
       }
 
-      // --------------------------------------------------
-      // CREATE ADJUSTMENTS
-      // --------------------------------------------------
-
-      adjustmentIds = await createAdjustments(
-        adjustmentPayload,
-        {
-          prId,
-          month,
-          year,
-          userId: createdBy,
-        },
-        t,
-        adjustmentField
+      // ---------- No draft: original direct-create path ----------
+      const adjustmentIds = await createAdjustments(
+        adjustmentPayload, { prId, month, year, userId: createdBy }, t, adjustmentField
       );
-
-      // --------------------------------------------------
-      // CREATE DRAFT PAYROLL
-      // --------------------------------------------------
 
       const payroll = await Payroll.create(
         {
@@ -1308,57 +1244,36 @@ exports.create = async (req, res) => {
           mp_remarks: remarks,
           mp_created_by: createdBy,
         },
-        {
-          transaction: t,
-        }
+        { transaction: t }
       );
-
       mpId = payroll.mp_id;
+      warnings.push("Created as a minimal DRAFT. Call generate to compute lines from live data.");
     });
 
-    // --------------------------------------------------
-    // FETCH CREATED PAYROLL
-    // --------------------------------------------------
-
     const payroll = await Payroll.findByPk(mpId);
-
     const data = await payrollToApi(payroll);
-
-    const savedAdjustments = adjustmentIds.length
-      ? await Adjustment.findAll({
-          where: {
-            esa_id: {
-              [Op.in]: adjustmentIds,
-            },
-          },
-          include: adjInclude,
-          order: [["esa_id", "ASC"]],
-        })
-      : [];
 
     return res.status(201).json({
       success: true,
-      message:
-        "Monthly payroll record created; generate payroll to calculate it",
-      payroll_generated: false,
+      message: usedDraft
+        ? "Monthly payroll created from saved draft"
+        : "Monthly payroll record created; generate payroll to calculate it",
+      used_draft: usedDraft,
+      payroll_generated: usedDraft,
       payroll_status: data.status,
-      warnings: [],
-      adjustments: savedAdjustments.map(adjustmentToApi),
+      warnings,
       data,
     });
   } catch (error) {
-    return sendError(
-      res,
-      error,
-      "Failed to create monthly payroll"
-    );
+    return sendError(res, error, "Failed to create monthly payroll");
   }
 };
 
 /* ================================================================== */
-/* 3. EDIT (DRAFT only)                                               */
+/* 5. EDIT (DRAFT only)                                               */
 /*    PUT /api/employee-monthly-payroll/:id                           */
 /* ================================================================== */
+
 exports.update = async (req, res) => {
   try {
     const id = parseId(req.params.id, "id");
@@ -1387,7 +1302,6 @@ exports.update = async (req, res) => {
       const period = buildPeriod(year, month);
       const recalc = req.body.recalculate === true;
 
-      // salary configuration: fresh on recalculate, else the one stored on the payroll
       const config = recalc || !payroll.mp_esc_id
         ? await findConfigForMonth(prId, period.from, period.to, t)
         : await Config.findByPk(payroll.mp_esc_id, { transaction: t });
@@ -1395,7 +1309,6 @@ exports.update = async (req, res) => {
       const items = await loadConfigItems(config.esc_id, t);
       if (!items.length) throw new ApiError(422, "Salary configuration has no components");
 
-      // attendance: live on recalculate, else stored; then manual override if sent
       let att;
       if (recalc) {
         const live = await computeAttendance({ prId, empId: String(config.esc_emp_id).trim(), ...period }, t);
@@ -1406,7 +1319,6 @@ exports.update = async (req, res) => {
       }
       if (req.body.attendance !== undefined) att = applyAttendanceOverride(att, req.body.attendance);
 
-      // existing lines: keep manual corrections on salary lines
       const existing = (await Detail.findAll({ where: { mpd_mp_id: id }, transaction: t })).map((d) => d.toJSON());
       const manual = new Map();
       if (req.body.reset_manual !== true) {
@@ -1417,8 +1329,8 @@ exports.update = async (req, res) => {
           }));
       }
       mergeLineEdits(manual, req.body.lines, existing);
+      applyFinalAmountShortcut(manual, req.body.lines, items, att, existing);
 
-      // adjustments: current - removed + added + newly created
       const newIds = await createAdjustments(req.body.new_adjustments, { prId, month, year, userId: updatedBy }, t);
       const currentIds = existing.filter((l) => l.mpd_esa_id !== null).map((l) => l.mpd_esa_id);
       const finalIds = [...new Set([...currentIds.filter((x) => !removeIds.includes(x)), ...addIds, ...newIds])];
@@ -1466,8 +1378,9 @@ exports.update = async (req, res) => {
 };
 
 /* ================================================================== */
-/* 4. GET BY ID   GET /api/employee-monthly-payroll/:id               */
+/* 6. GET BY ID   GET /api/employee-monthly-payroll/:id               */
 /* ================================================================== */
+
 exports.getById = async (req, res) => {
   try {
     const payroll = await Payroll.findByPk(parseId(req.params.id, "id"));
@@ -1479,21 +1392,21 @@ exports.getById = async (req, res) => {
     const payrollAdjustmentIds = payrollData.adjustment_lines
       .map((line) => line.mpd_esa_id)
       .filter((id) => id !== null);
-    const adjustments = await Adjustment.findAll({
+    const employeeAdjustmentRows = await Adjustment.findAll({
       where: {
         esa_pr_id: payroll.mp_pr_id,
         esa_payroll_month: payroll.mp_month,
         esa_payroll_year: payroll.mp_year,
-        [Op.or]: [
-          { esa_mp_id: payroll.mp_id },
-          ...(payrollAdjustmentIds.length
-            ? [{ esa_id: { [Op.in]: payrollAdjustmentIds } }]
-            : []),
-        ],
       },
       include: adjInclude,
       order: [["esa_id", "ASC"]],
     });
+    const linkedAdjustmentIds = new Set(payrollAdjustmentIds.map(String));
+    const adjustments = employeeAdjustmentRows.filter(
+      (adjustment) =>
+        String(adjustment.esa_mp_id) === String(payroll.mp_id) ||
+        linkedAdjustmentIds.has(String(adjustment.esa_id))
+    );
     const lockRow = await findLock(payroll.mp_pr_id, payroll.mp_year, payroll.mp_month);
 
     return res.status(200).json({
@@ -1505,6 +1418,7 @@ exports.getById = async (req, res) => {
         attendance: summaryToApi(summaryFromPayroll(payroll)),
         salary_configuration: configToApi(config, items),
         linked_adjustments: adjustments.map(adjustmentToApi),
+        employee_adjustments: employeeAdjustmentRows.map(adjustmentToApi),
       },
     });
   } catch (error) {
@@ -1513,7 +1427,7 @@ exports.getById = async (req, res) => {
 };
 
 /* ================================================================== */
-/* 5. EDIT COMPONENTS (DRAFT only)                                    */
+/* 7. EDIT COMPONENTS (DRAFT only)                                    */
 /*    PUT /api/employee-monthly-payroll/:id/components                */
 /* ================================================================== */
 
@@ -1526,8 +1440,6 @@ const parseCodeList = (v, name) => {
   }))];
 };
 
-// Updates adjustments already linked to this payroll.
-// adjustment_type is free text: omit = keep, null/"" = clear, text = set
 const updateLinkedAdjustments = async (list, { mpId, userId }, transaction) => {
   if (list === undefined) return;
   if (!Array.isArray(list)) throw new ApiError(400, "update_adjustments must be an array");
@@ -1548,7 +1460,6 @@ const updateLinkedAdjustments = async (list, { mpId, userId }, transaction) => {
 
     const changes = {};
 
-    // component type (Earning / Deduction)
     if (u.pct_id !== undefined) {
       const pctId = parseId(u.pct_id, `${name}.pct_id`);
       const type = await Type.findByPk(pctId, { transaction });
@@ -1559,7 +1470,6 @@ const updateLinkedAdjustments = async (list, { mpId, userId }, transaction) => {
       changes.esa_pct_id = pctId;
     }
 
-    // amount
     if (u.amount !== undefined) {
       const amount = parseNum(u.amount, `${name}.amount`);
       if (amount <= 0) throw new ApiError(400, `${name}.amount must be greater than 0`);
@@ -1569,7 +1479,6 @@ const updateLinkedAdjustments = async (list, { mpId, userId }, transaction) => {
         throw new ApiError(400, `${name}.amount must be greater than the already applied amount`);
     }
 
-    // adjustment_type: free text
     if (u.adjustment_type !== undefined)
       changes.esa_adjustment_type = parseAdjType(u.adjustment_type, `${name}.adjustment_type`);
 
@@ -1619,7 +1528,6 @@ exports.editComponents = async (req, res) => {
       const period = buildPeriod(year, month);
       const recalc = req.body.recalculate === true;
 
-      // salary configuration
       const config = recalc || !payroll.mp_esc_id
         ? await findConfigForMonth(prId, period.from, period.to, t)
         : await Config.findByPk(payroll.mp_esc_id, { transaction: t });
@@ -1627,7 +1535,6 @@ exports.editComponents = async (req, res) => {
       const allItems = await loadConfigItems(config.esc_id, t);
       if (!allItems.length) throw new ApiError(422, "Salary configuration has no components");
 
-      // attendance
       let att;
       if (recalc) {
         const live = await computeAttendance({ prId, empId: String(config.esc_emp_id).trim(), ...period }, t);
@@ -1638,7 +1545,6 @@ exports.editComponents = async (req, res) => {
       }
       if (req.body.attendance !== undefined) att = applyAttendanceOverride(att, req.body.attendance);
 
-      // existing lines
       const existing = (await Detail.findAll({ where: { mpd_mp_id: id }, transaction: t })).map((d) => d.toJSON());
       const existingSalaryCodes = new Set(existing.filter((l) => l.mpd_esa_id === null).map((l) => up(l.mpd_component_code)));
       const configCodes = new Set(allItems.map((i) => up(i.code)));
@@ -1655,7 +1561,6 @@ exports.editComponents = async (req, res) => {
           throw new ApiError(400, `Component ${c} is not in this payroll`);
       });
 
-      // which salary components stay in the payroll
       const items = allItems.filter((i) => {
         const c = up(i.code);
         if (removeCodes.includes(c)) return false;
@@ -1664,7 +1569,6 @@ exports.editComponents = async (req, res) => {
       });
       if (!items.length) throw new ApiError(400, "At least one salary component must remain in the payroll");
 
-      // manual corrections on salary lines (kept from the current payroll)
       const manual = new Map();
       if (req.body.reset_manual !== true) {
         existing
@@ -1675,28 +1579,8 @@ exports.editComponents = async (req, res) => {
       }
       removeCodes.forEach((c) => manual.delete(c));
       mergeLineEdits(manual, req.body.lines, existing);
+      applyFinalAmountShortcut(manual, req.body.lines, items, att, existing);
 
-      // final_amount shortcut: adjustment = final - prorated amount
-      if (Array.isArray(req.body.lines)) {
-        const factor = att.workingDays > 0 ? Math.min(1, att.paidDays / att.workingDays) : 1;
-        req.body.lines.forEach((e, i) => {
-          if (e.final_amount === undefined) return;
-          let code = hasVal(e.code) ? up(e.code) : null;
-          if (!code && hasVal(e.mpd_id)) {
-            const l = existing.find((x) => x.mpd_id === parseId(e.mpd_id, `lines[${i}].mpd_id`));
-            code = l ? up(l.mpd_component_code) : null;
-          }
-          const item = items.find((x) => up(x.code) === code);
-          if (!item) throw new ApiError(400, `lines[${i}]: component is not in this payroll`);
-          const finalAmount = parseNum(e.final_amount, `lines[${i}].final_amount`, { min: 0 });
-          const calculated = round2(item.monthly * factor);
-          const cur = manual.get(code) || { adjustment: 0, remarks: null };
-          cur.adjustment = round2(finalAmount - calculated);
-          manual.set(code, cur);
-        });
-      }
-
-      // adjustments: update, remove, add
       await updateLinkedAdjustments(req.body.update_adjustments, { mpId: id, userId: updatedBy }, t);
 
       const currentIds = existing.filter((l) => l.mpd_esa_id !== null).map((l) => l.mpd_esa_id);
@@ -1715,7 +1599,6 @@ exports.editComponents = async (req, res) => {
       const adjRows = await loadAdjustmentsByIds(finalIds, prId, month, year, id, t);
       const acmMap = await loadAdjustmentMap(t);
 
-      // rebuild lines and totals
       const lines = [
         ...buildRegularLines(items, Number(config.esc_monthly_ctc), att, manual),
         ...adjRows.map((a) => adjustmentToLine(a, acmMap)),
@@ -1727,9 +1610,8 @@ exports.editComponents = async (req, res) => {
 
       await Detail.destroy({ where: { mpd_mp_id: id }, transaction: t });
       await Detail.bulkCreate(lines.map((l) => ({ ...l, mpd_mp_id: id })), { transaction: t });
-      await linkAdjustments(id, adjRows.map((a) => a.esa_id), updatedBy, t); // unlinks removed ones
+      await linkAdjustments(id, adjRows.map((a) => a.esa_id), updatedBy, t);
 
-      // optional: delete removed adjustment rows completely (only untouched PENDING ones)
       if (req.body.delete_removed === true && removeEsaIds.length) {
         await Adjustment.destroy({
           where: {
@@ -1770,9 +1652,10 @@ exports.editComponents = async (req, res) => {
 };
 
 /* ================================================================== */
-/* 6. LOCK / UNLOCK   POST /api/employee-monthly-payroll/lock         */
+/* 8. LOCK / UNLOCK   POST /api/employee-monthly-payroll/lock         */
 /*    { pr_id, month, year, action: "LOCK"|"UNLOCK", user_id, remarks }*/
 /* ================================================================== */
+
 exports.setLock = async (req, res) => {
   try {
     const prId = parseId(req.body.pr_id, "pr_id");
