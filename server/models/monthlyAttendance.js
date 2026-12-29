@@ -117,6 +117,10 @@ module.exports = (sequelize, DataTypes) => {
         type: DataTypes.DATE,
         allowNull: true,
       },
+      shift_id: {
+        type: DataTypes.INTEGER, // use the same type as in DailyAttendance
+        allowNull: true,
+      },
 
       superseded_by_regularization_id: {
         type: DataTypes.INTEGER,

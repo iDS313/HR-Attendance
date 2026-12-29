@@ -873,4 +873,4 @@ ${tail};
 `;
 }
 
-module.exports = { buildAttendanceQuery, BACKFILL_START_DATE };
+module.exports = { buildAttendanceQuery, BACKFILL_START_DATE, rosterLateral, defaultsLateral, shiftColumns };

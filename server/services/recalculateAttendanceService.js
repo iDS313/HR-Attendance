@@ -1,5 +1,6 @@
 const db = require("../models");
 const { supersedeAndInsert } = require("./attendanceVersioning");
+const { rosterLateral, defaultsLateral, shiftColumns } = require("./attendance.core");
 
 const STATUS_NAME = {
   PRESENT: "present",
@@ -199,55 +200,74 @@ function applyItemsToPunches(items, base) {
 
   return { punchIn, punchOut, onDuty };
 }
-
-async function getActiveSetting(transaction) {
+async function getShift(prId, attendanceDate, transaction) {
   const [rows] = await db.sequelize.query(
-    `SELECT id, office_start_time, office_end_time, grace_period_minutes,
-            half_day_after_minutes, early_go_minutes
-     FROM public.attendance_settings
-     WHERE is_active = TRUE
-     ORDER BY id DESC
-     LIMIT 1`,
-    { transaction }
+    `SELECT ${shiftColumns}, LOWER(TRIM(st.status_name)) AS day_status
+     FROM (SELECT CAST(:day AS date) AS day) d
+     ${rosterLateral(":prId", "d.day")}
+     ${defaultsLateral("d.day")}
+     LEFT JOIN public.shift_master_days smd
+       ON smd.smd_shift_id = sm.sm_shift_id
+      AND smd.smd_day_of_week = EXTRACT(DOW FROM d.day)::int
+      AND smd.smd_isactive = TRUE
+     LEFT JOIN public.attendence_status st ON st.id = smd.smd_attendance_status_id`,
+    { replacements: { prId: Number(prId), day: attendanceDate }, transaction }
   );
 
-  if (!rows || !rows.length) {
-    throw createError("No active attendance settings configured");
+  const r = rows[0];
+  if (!r || !r.sm_start_time || !r.sm_end_time) {
+    throw createError("No shift or attendance setting configured for this date");
   }
-
-  return rows[0];
+  return r;
 }
+// async function getActiveSetting(transaction) {
+//   const [rows] = await db.sequelize.query(
+//     `SELECT id, office_start_time, office_end_time, grace_period_minutes,
+//             half_day_after_minutes, early_go_minutes
+//      FROM public.attendance_settings
+//      WHERE is_active = TRUE
+//      ORDER BY id DESC
+//      LIMIT 1`,
+//     { transaction }
+//   );
 
-async function getDayRule(attendanceDate, setting, transaction) {
-  const [y, mo, d] = attendanceDate.split("-").map(Number);
-  const jsDow = new Date(Date.UTC(y, mo - 1, d)).getUTCDay();
-  const isoDow = jsDow === 0 ? 7 : jsDow;
+//   if (!rows || !rows.length) {
+//     throw createError("No active attendance settings configured");
+//   }
 
-  const [rows] = await db.sequelize.query(
-    `SELECT is_working_day, start_time, end_time, half_day_hours, full_day_hours
-     FROM public.attendance_weekly_rules
-     WHERE attendance_setting_id = :settingId
-       AND day_of_week = :dayOfWeek
-     LIMIT 1`,
-    {
-      replacements: { settingId: setting.id, dayOfWeek: isoDow },
-      transaction,
-    }
-  );
+//   return rows[0];
+// }
 
-  const rule = rows && rows.length ? rows[0] : null;
+// async function getDayRule(attendanceDate, setting, transaction) {
+//   const [y, mo, d] = attendanceDate.split("-").map(Number);
+//   const jsDow = new Date(Date.UTC(y, mo - 1, d)).getUTCDay();
+//   const isoDow = jsDow === 0 ? 7 : jsDow;
 
-  return {
-    is_working_day: rule ? Boolean(rule.is_working_day) : true,
-    start_time: rule && rule.start_time ? rule.start_time : setting.office_start_time,
-    end_time: rule && rule.end_time ? rule.end_time : setting.office_end_time,
-    half_day_hours: rule ? rule.half_day_hours : null,
-    full_day_hours: rule ? rule.full_day_hours : null,
-    grace_period_minutes: setting.grace_period_minutes,
-    half_day_after_minutes: setting.half_day_after_minutes,
-    early_go_minutes: setting.early_go_minutes,
-  };
-}
+//   const [rows] = await db.sequelize.query(
+//     `SELECT is_working_day, start_time, end_time, half_day_hours, full_day_hours
+//      FROM public.attendance_weekly_rules
+//      WHERE attendance_setting_id = :settingId
+//        AND day_of_week = :dayOfWeek
+//      LIMIT 1`,
+//     {
+//       replacements: { settingId: setting.id, dayOfWeek: isoDow },
+//       transaction,
+//     }
+//   );
+
+//   const rule = rows && rows.length ? rows[0] : null;
+
+//   return {
+//     is_working_day: rule ? Boolean(rule.is_working_day) : true,
+//     start_time: rule && rule.start_time ? rule.start_time : setting.office_start_time,
+//     end_time: rule && rule.end_time ? rule.end_time : setting.office_end_time,
+//     half_day_hours: rule ? rule.half_day_hours : null,
+//     full_day_hours: rule ? rule.full_day_hours : null,
+//     grace_period_minutes: setting.grace_period_minutes,
+//     half_day_after_minutes: setting.half_day_after_minutes,
+//     early_go_minutes: setting.early_go_minutes,
+//   };
+// }
 
 async function getHoliday(attendanceDate, transaction) {
   return db.Holiday.findOne({
@@ -262,7 +282,7 @@ async function getHoliday(attendanceDate, transaction) {
 // Approved leave of the day, with its leave type code (LWP = unpaid leave).
 async function getLeave(prId, attendanceDate, transaction) {
   const [rows] = await db.sequelize.query(
-    `SELECT lr.lr_leave_request_id, lt.lt_leave_type_code
+    `SELECT lr.lr_leave_request_id, lt.lt_leave_type_code, lr.lr_is_half_day, lr.lr_half_day
      FROM public.leave_requests lr
      LEFT JOIN public.leave_types lt
        ON lt.lt_leave_type_id = lr.lr_leave_type_id
@@ -301,6 +321,9 @@ async function getStatusIds(transaction) {
     leave: map[STATUS_NAME.LEAVE],
     irregular_punch: map[STATUS_NAME.IRREGULAR_PUNCH],
     unpaid_leave: map[STATUS_NAME.UNPAID_LEAVE],
+    single_punch: map["single punch"],
+    short_attendance: map["short attendance"],
+    half_day_leave: map["half day leave"],
   };
 }
 
@@ -421,147 +444,95 @@ async function calculateSessions({
 
 // Shift start / end (minutes from midnight) of the employee on that day:
 // roster -> active shift_master, else the office rule (dayRule).
-async function getShiftWindow(prId, attendanceDate, dayRule, transaction) {
-  const [rows] = await db.sequelize.query(
-    `SELECT sm.sm_start_time AS start_time, sm.sm_end_time AS end_time
-     FROM public.employee_shift_roster r
-     JOIN public.shift_master sm
-       ON sm.sm_shift_id = r.esr_shift_id AND sm.sm_isactive = TRUE
-     WHERE r.esr_pr_id = :prId
-       AND r.esr_isactive = TRUE
-       AND r.esr_effective_from <= CAST(:day AS date)
-       AND (r.esr_effective_to IS NULL OR r.esr_effective_to >= CAST(:day AS date))
-     ORDER BY r.esr_effective_from DESC, r.esr_roster_id DESC
-     LIMIT 1`,
-    { replacements: { prId: Number(prId), day: attendanceDate }, transaction }
-  );
+// async function getShiftWindow(prId, attendanceDate, dayRule, transaction) {
+//   const [rows] = await db.sequelize.query(
+//     `SELECT sm.sm_start_time AS start_time, sm.sm_end_time AS end_time
+//      FROM public.employee_shift_roster r
+//      JOIN public.shift_master sm
+//        ON sm.sm_shift_id = r.esr_shift_id AND sm.sm_isactive = TRUE
+//      WHERE r.esr_pr_id = :prId
+//        AND r.esr_isactive = TRUE
+//        AND r.esr_effective_from <= CAST(:day AS date)
+//        AND (r.esr_effective_to IS NULL OR r.esr_effective_to >= CAST(:day AS date))
+//      ORDER BY r.esr_effective_from DESC, r.esr_roster_id DESC
+//      LIMIT 1`,
+//     { replacements: { prId: Number(prId), day: attendanceDate }, transaction }
+//   );
 
-  const row = rows && rows.length ? rows[0] : null;
+//   const row = rows && rows.length ? rows[0] : null;
 
-  return {
-    startMinutes: timeStringToMinutes(row && row.start_time ? row.start_time : dayRule.start_time),
-    endMinutes: timeStringToMinutes(row && row.end_time ? row.end_time : dayRule.end_time),
-  };
-}
+//   return {
+//     startMinutes: timeStringToMinutes(row && row.start_time ? row.start_time : dayRule.start_time),
+//     endMinutes: timeStringToMinutes(row && row.end_time ? row.end_time : dayRule.end_time),
+//   };
+// }
 
 function computeAttendance({
-  shiftWindow = null,
-  workedSeconds = null,
-  attendanceDate,
-  punchIn,
-  punchOut,
-  onDuty,
-  dayRule,
-  holiday,
-  leave,
-  statusIds,
+  shift, workedSeconds = null, punchIn, punchOut, onDuty, holiday, leave, statusIds,
 }) {
-  const startMinutes = timeStringToMinutes(dayRule.start_time);
-  const endMinutes = timeStringToMinutes(dayRule.end_time);
+  const start = timeStringToMinutes(shift.sm_start_time);
+  const end = timeStringToMinutes(shift.sm_end_time);
+  const graceIn = Number(shift.sm_grace_in_minutes || 0);
+  const graceOut = Number(shift.sm_grace_out_minutes || 0);
+  const expected = Number(shift.sm_expected_hours || 0);
+  const halfDay = Number(shift.sm_half_day_hours ?? expected / 2);
 
-  const isNonWorking = Boolean(holiday) || !dayRule.is_working_day;
+  const isHoliday = Boolean(holiday) || shift.day_status === "holiday";
+  const isWeeklyOff =
+    shift.day_status === "weekly off" ||
+    (!shift.esr_shift_id && shift.default_is_working_day === false);
+  const off = isHoliday || isWeeklyOff;
+  const isHalfLeave = Boolean(leave?.lr_is_half_day);
 
-  const totalHours =
-    workedSeconds === null
-      ? calculateTotalHours(punchIn, punchOut)
-      : secondsToTime(workedSeconds);
+  const inMin = punchIn ? getMinutesFromTimestamp(punchIn) : null;
+  const outMin = punchOut ? getMinutesFromTimestamp(punchOut) : null;
+  const worked =
+    workedSeconds ??
+    (punchIn && punchOut
+      ? timestampStringToEpochSeconds(punchOut) - timestampStringToEpochSeconds(punchIn)
+      : 0);
 
-  const expectedHours = isNonWorking
-    ? "00:00:00"
-    : secondsToTime((endMinutes - startMinutes) * 60);
-
-  let lateArrival = 0;
-  let isLateArrived = false;
-
-  if (punchIn && !isNonWorking) {
-    const punchInMinutes = getMinutesFromTimestamp(punchIn);
-
-    if (punchInMinutes > startMinutes) {
-      lateArrival = punchInMinutes - startMinutes;
-    }
-
-    if (punchInMinutes > startMinutes + Number(dayRule.grace_period_minutes || 0)) {
-      isLateArrived = true;
-    }
-  }
-
-  let earlyGo = 0;
-  let isEarlyGone = false;
-
-  if (punchOut && !isNonWorking) {
-    const punchOutMinutes = getMinutesFromTimestamp(punchOut);
-
-    if (punchOutMinutes < endMinutes) {
-      earlyGo = endMinutes - punchOutMinutes;
-    }
-
-    if (punchOutMinutes < endMinutes - Number(dayRule.early_go_minutes || 0)) {
-      isEarlyGone = true;
-    }
-  }
+  const lateArrival =
+    inMin === null || off || leave?.lr_half_day === "FIRST_HALF"
+      ? 0 : Math.max(0, inMin - start);
+  const earlyGo =
+    outMin === null || off || leave?.lr_half_day === "SECOND_HALF"
+      ? 0 : Math.max(0, end - outMin);
 
   let statusId;
-
-  if (holiday) {
-    statusId = statusIds.holiday;
-  } else if (!dayRule.is_working_day) {
-    statusId = statusIds.weekly_off;
-  } else if (leave) {
-    // leave type code LWP = Unpaid Leave, any other leave = Leave
-    const isLwp =
-      String(leave.lt_leave_type_code || "").trim().toUpperCase() === "LWP";
-
-    statusId = isLwp
-      ? statusIds.unpaid_leave || statusIds.leave
-      : statusIds.leave;
-  } else if (onDuty) {
-    statusId = statusIds.present;
-  } else if (!punchIn) {
-    statusId = statusIds.absent;
+  if (isHoliday) statusId = statusIds.holiday;
+  else if (isWeeklyOff) statusId = statusIds.weekly_off;
+  else if (onDuty) statusId = statusIds.present;
+  else if (!punchIn) {
+    if (!leave) statusId = statusIds.absent;
+    else if (isHalfLeave) statusId = statusIds.half_day_leave;
+    else if (String(leave.lt_leave_type_code || "").trim().toUpperCase() === "LWP") {
+      statusId = statusIds.unpaid_leave || statusIds.leave;
+    } else statusId = statusIds.leave;
   } else if (
-    // irregular punch: first punch > 100 min before shift start, or last punch
-    // > 100 min after shift end (also with only a punch in)
     statusIds.irregular_punch &&
-    shiftWindow &&
-    (getMinutesFromTimestamp(punchIn) <
-      shiftWindow.startMinutes - IRREGULAR_PUNCH_MINUTES ||
-      (punchOut &&
-        getMinutesFromTimestamp(punchOut) >
-          shiftWindow.endMinutes + IRREGULAR_PUNCH_MINUTES))
-  ) {
-    statusId = statusIds.irregular_punch;
-  } else if (
-    getMinutesFromTimestamp(punchIn) >=
-    startMinutes + Number(dayRule.half_day_after_minutes || 0)
-  ) {
-    statusId = statusIds.half_day;
-  } else if (!punchOut) {
-    statusId = statusIds.working;
-  } else if (
-    dayRule.half_day_hours &&
-    (workedSeconds ??
-      timestampStringToEpochSeconds(punchOut) -
-        timestampStringToEpochSeconds(punchIn)) <
-      Number(dayRule.half_day_hours) * 3600
-  ) {
-    statusId = statusIds.half_day;
-  } else {
+    (inMin < start - IRREGULAR_PUNCH_MINUTES ||
+      (outMin !== null && outMin > end + IRREGULAR_PUNCH_MINUTES))
+  ) statusId = statusIds.irregular_punch;
+  else if (!punchOut) statusId = statusIds.single_punch;
+  else if (expected <= 0 || worked / 3600 >= expected - (graceIn + graceOut) / 60) {
     statusId = statusIds.present;
-  }
+  } else if (worked / 3600 >= halfDay) statusId = statusIds.half_day;
+  else statusId = statusIds.short_attendance;
 
   return {
     punch_in: punchIn,
     punch_out: punchOut,
-    total_hours: totalHours,
-    expected_hours: expectedHours,
+    total_hours: secondsToTime(worked),
+    expected_hours: off ? "00:00:00" : secondsToTime(expected * (isHalfLeave ? 1800 : 3600)),
     late_arrival: lateArrival,
-    is_late_arrived: isLateArrived,
+    is_late_arrived: lateArrival > graceIn,
     early_go: earlyGo,
-    is_early_gone: isEarlyGone,
+    is_early_gone: earlyGo > 60,
     status_id: statusId,
+    shift_id: shift.esr_shift_id || null,
   };
 }
-
 /**
  * IN-PLACE upsert. Only used by applyPunchOnRaise() below.
  *
@@ -595,6 +566,7 @@ async function upsertAttendanceRow(Model, empId, attendanceDate, values, transac
     status_id: values.status_id,
     is_regularized: true,
     updated_at: now,
+    shift_id: values.shift_id,
   };
 
   if (existing) {
@@ -619,35 +591,28 @@ async function upsertAttendanceRow(Model, empId, attendanceDate, values, transac
  * Reverting is done by revertVersionedRow() in attendanceVersioning.js plus
  * deactivateRegularizationLogs() below.
  */
+// ON_DUTY without punches covers the full shift
+function fillOnDutyTimes(punchIn, punchOut, attendanceDate, shift) {
+  const toTimestamp = (time) => `${attendanceDate} ${String(time).slice(0, 8)}`;
+
+  return {
+    punchIn: punchIn || normalizeTimestampString(toTimestamp(shift.sm_start_time)),
+    punchOut: punchOut || normalizeTimestampString(toTimestamp(shift.sm_end_time)),
+  };
+}
+
 async function recalculateAttendanceForRegularization({
-  transaction,
-  prId,
-  empId,
-  attendanceDate,
-  requestId,
-  hrPrId,
-  items,
+  transaction, prId, empId, attendanceDate, requestId, hrPrId, items,
 }) {
-  if (!empId) {
-    throw createError("empId is required");
-  }
+  if (!empId) throw createError("empId is required");
+  if (!attendanceDate) throw createError("attendanceDate is required");
+  if (!requestId) throw createError("requestId is required");
 
-  if (!attendanceDate) {
-    throw createError("attendanceDate is required");
-  }
-
-  if (!requestId) {
-    throw createError("requestId is required");
-  }
-
-  const setting = await getActiveSetting(transaction);
-  const dayRule = await getDayRule(attendanceDate, setting, transaction);
+  const shift = await getShift(prId, attendanceDate, transaction);
   const holiday = await getHoliday(attendanceDate, transaction);
   const leave = await getLeave(prId, attendanceDate, transaction);
   const statusIds = await getStatusIds(transaction);
 
-  // the CURRENT rows (locked): they are the base for the new punches and the
-  // rows that get superseded
   const {
     base,
     daily: currentDaily,
@@ -655,118 +620,80 @@ async function recalculateAttendanceForRegularization({
     monthly: currentMonthly,
   } = await getBaseAttendance(empId, attendanceDate, transaction);
 
-  const { punchIn, punchOut, onDuty } = applyItemsToPunches(items || [], base);
-
-  let finalPunchIn = punchIn;
-  let finalPunchOut = punchOut;
-
-  if (onDuty) {
-    if (!finalPunchIn) {
-      const startMinutes = timeStringToMinutes(dayRule.start_time);
-
-      finalPunchIn = createTimestampString(
-        attendanceDate,
-        Math.floor(startMinutes / 60),
-        startMinutes % 60
-      );
-    }
-
-    if (!finalPunchOut) {
-      const endMinutes = timeStringToMinutes(dayRule.end_time);
-
-      finalPunchOut = createTimestampString(
-        attendanceDate,
-        Math.floor(endMinutes / 60),
-        endMinutes % 60
-      );
-    }
-  }
-
-  // same first-punch / last-punch rule as the cron (ON_DUTY keeps the full span)
+  let { punchIn, punchOut, onDuty } = applyItemsToPunches(items || [], base);
   let workedSeconds = null;
 
-  if (!onDuty) {
-    const sessions = await calculateSessions({
-      prId, empId, attendanceDate, items, base,
-      punchIn: finalPunchIn, punchOut: finalPunchOut, transaction,
-    });
-
-    finalPunchIn = sessions.punchIn;
-    finalPunchOut = sessions.punchOut;
-    workedSeconds = sessions.workedSeconds;
+  if (onDuty) {
+    ({ punchIn, punchOut } = fillOnDutyTimes(punchIn, punchOut, attendanceDate, shift));
+  } else {
+    ({ punchIn, punchOut, workedSeconds } = await calculateSessions({
+      prId, empId, attendanceDate, items, base, punchIn, punchOut, transaction,
+    }));
   }
 
-  const shiftWindow = await getShiftWindow(prId, attendanceDate, dayRule, transaction);
-
   const values = computeAttendance({
-    shiftWindow,
-    attendanceDate,
-    punchIn: finalPunchIn,
-    punchOut: finalPunchOut,
-    workedSeconds,
-    onDuty,
-    dayRule,
-    holiday,
-    leave,
-    statusIds,
+    shift, workedSeconds, punchIn, punchOut, onDuty, holiday, leave, statusIds,
   });
 
   const newRowValues = {
     emp_id: empId,
     attendance_date: attendanceDate,
-    punch_in: values.punch_in || null,
-    punch_out: values.punch_out || null,
-    total_hours: values.total_hours,
-    expected_hours: values.expected_hours,
-    late_arrival: values.late_arrival,
-    is_late_arrived: values.is_late_arrived,
-    early_go: values.early_go,
-    is_early_gone: values.is_early_gone,
-    status_id: values.status_id,
+    ...values,
   };
 
-  const daily = await supersedeAndInsert({
-    Model: db.DailyAttendance,
-    current: currentDaily,
-    values: newRowValues,
-    requestId,
-    hrPrId,
-    transaction,
-  });
+  const supersede = (Model, current) =>
+    supersedeAndInsert({
+      Model, current, values: newRowValues, requestId, hrPrId, transaction,
+    });
 
-  const weekly = await supersedeAndInsert({
-    Model: db.WeeklyAttendance,
-    current: currentWeekly,
-    values: newRowValues,
-    requestId,
-    hrPrId,
-    transaction,
-  });
-
-  const monthly = await supersedeAndInsert({
-    Model: db.MonthlyAttendance,
-    current: currentMonthly,
-    values: newRowValues,
-    requestId,
-    hrPrId,
-    transaction,
-  });
+  const daily = await supersede(db.DailyAttendance, currentDaily);
+  const weekly = await supersede(db.WeeklyAttendance, currentWeekly);
+  const monthly = await supersede(db.MonthlyAttendance, currentMonthly);
 
   await insertAttendanceLogs({
-    transaction,
-    empId,
-    attendanceDate,
-    items,
-    requestId,
+    transaction, empId, attendanceDate, items, requestId,
   });
 
   return {
-    daily: daily.toJSON ? daily.toJSON() : daily,
-    weekly: weekly.toJSON ? weekly.toJSON() : weekly,
-    monthly: monthly.toJSON ? monthly.toJSON() : monthly,
+    daily: serializeAttendance(daily),
+    weekly: serializeAttendance(weekly),
+    monthly: serializeAttendance(monthly),
   };
 }
 
+async function applyPunchOnRaise({ transaction, prId, empId, attendanceDate, items }) {
+  if (!empId) throw createError("empId is required");
+  if (!attendanceDate) throw createError("attendanceDate is required");
+
+  const shift = await getShift(prId, attendanceDate, transaction);
+  const holiday = await getHoliday(attendanceDate, transaction);
+  const leave = await getLeave(prId, attendanceDate, transaction);
+  const statusIds = await getStatusIds(transaction);
+  const { base } = await getBaseAttendance(empId, attendanceDate, transaction);
+
+  let { punchIn, punchOut, onDuty } = applyItemsToPunches(items || [], base);
+
+  if (onDuty) {
+    ({ punchIn, punchOut } = fillOnDutyTimes(punchIn, punchOut, attendanceDate, shift));
+  }
+
+  const values = computeAttendance({
+    shift, punchIn, punchOut, onDuty, holiday, leave, statusIds,
+  });
+
+  const upsert = (Model) =>
+    upsertAttendanceRow(Model, empId, attendanceDate, values, transaction);
+
+  const daily = await upsert(db.DailyAttendance);
+  const weekly = await upsert(db.WeeklyAttendance);
+  const monthly = await upsert(db.MonthlyAttendance);
+
+  return {
+    daily: serializeAttendance(daily),
+    weekly: serializeAttendance(weekly),
+    monthly: serializeAttendance(monthly),
+  };
+}
 async function applyPunchOnRaise({ transaction, prId, empId, attendanceDate, items }) {
   if (!empId) {
     throw createError("empId is required");
