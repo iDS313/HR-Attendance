@@ -25,14 +25,23 @@ const isSinglePunch = (a) => `(
 async function getActionStatusIds(transaction) {
     const [ids] = await sequelize.query(
         `SELECT
-            MAX(action_status_record_id) FILTER (WHERE LOWER(TRIM(action_status_name)) = 'pending') AS pending_id,
-            MAX(action_status_record_id) FILTER (WHERE LOWER(TRIM(action_status_name)) = 'taken') AS taken_id
+            MAX(action_status_record_id)
+                FILTER (WHERE LOWER(TRIM(action_status_name)) = 'pending') AS pending_id,
+
+            MAX(action_status_record_id)
+                FILTER (WHERE LOWER(TRIM(action_status_name)) = 'request raised') AS taken_id
+
          FROM public.action_status`,
-        { type: QueryTypes.SELECT, transaction }
+        {
+            type: QueryTypes.SELECT,
+            transaction
+        }
     );
+
     if (!ids?.pending_id || !ids?.taken_id) {
-        throw new Error("'Pending' / 'Taken' not found in action_status");
+        throw new Error("'Pending' / 'Request Raised' not found in action_status");
     }
+
     return ids;
 }
 

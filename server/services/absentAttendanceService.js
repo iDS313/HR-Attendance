@@ -14,13 +14,19 @@ const YESTERDAY = `((CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::DATE - 1)`;
 async function linkAbsentRecords(transaction) {
     const [ids] = await sequelize.query(
         `SELECT
-            MAX(action_status_record_id) FILTER (WHERE LOWER(TRIM(action_status_name)) = 'pending') AS pending_id,
-            MAX(action_status_record_id) FILTER (WHERE LOWER(TRIM(action_status_name)) = 'taken') AS taken_id
+            MAX(action_status_record_id)
+                FILTER (WHERE LOWER(TRIM(action_status_name)) = 'pending') AS pending_id,
+            MAX(action_status_record_id)
+                FILTER (WHERE LOWER(TRIM(action_status_name)) = 'request raised') AS taken_id
          FROM public.action_status`,
-        { type: QueryTypes.SELECT, transaction }
+        {
+            type: QueryTypes.SELECT,
+            transaction
+        }
     );
+
     if (!ids?.pending_id || !ids?.taken_id) {
-        throw new Error("'Pending' / 'Taken' not found in action_status");
+        throw new Error("'Pending' / 'Request Raised' not found in action_status");
     }
 
     const rows = await sequelize.query(
@@ -30,45 +36,68 @@ async function linkAbsentRecords(transaction) {
              absent_attendance_action_status = x.status_id,
              absent_attendance_updated_at = CURRENT_TIMESTAMP
          FROM (
-             SELECT a.absent_attendance_record_id AS record_id, l.leave_id, r.ar_id,
-                    CASE WHEN l.leave_id IS NOT NULL OR r.ar_id IS NOT NULL
-                         THEN CAST(:takenId AS INTEGER)
-                         ELSE CAST(:pendingId AS INTEGER)
-                    END AS status_id
+             SELECT
+                 a.absent_attendance_record_id AS record_id,
+                 l.leave_id,
+                 r.ar_id,
+                 CASE
+                     WHEN l.leave_id IS NOT NULL OR r.ar_id IS NOT NULL
+                     THEN CAST(:takenId AS INTEGER)
+                     ELSE CAST(:pendingId AS INTEGER)
+                 END AS status_id
              FROM public.absent_attendance a
+
              LEFT JOIN LATERAL (
                  SELECT lr.lr_leave_request_id AS leave_id
                  FROM public.leave_requests lr
-                 JOIN public.leave_status ls ON ls.ls_leave_status_id = lr.lr_status_id
+                 JOIN public.leave_status ls
+                   ON ls.ls_leave_status_id = lr.lr_status_id
                  WHERE lr.lr_pr_id = a.absent_attendance_pr_id
                    AND a.absent_attendance_attendance_date
                        BETWEEN lr.lr_from_date::DATE AND lr.lr_to_date::DATE
-                   AND LOWER(ls.ls_leave_status_name) IN ('pending', 'approved')
-                 ORDER BY (LOWER(ls.ls_leave_status_name) = 'approved') DESC,
-                          lr.lr_leave_request_id DESC
+                   AND LOWER(TRIM(ls.ls_leave_status_name))
+                       IN ('pending', 'approved')
+                 ORDER BY
+                     (LOWER(TRIM(ls.ls_leave_status_name)) = 'approved') DESC,
+                     lr.lr_leave_request_id DESC
                  LIMIT 1
              ) l ON TRUE
+
              LEFT JOIN LATERAL (
                  SELECT ar.ar_id
                  FROM public.attendance_regularization ar
                  WHERE ar.ar_pr_id = a.absent_attendance_pr_id
-                   AND ar.ar_attendance_date = a.absent_attendance_attendance_date
-                   AND ar.ar_status IN ('PENDING_MANAGER', 'PENDING_HR', 'APPROVED')
+                   AND ar.ar_attendance_date =
+                       a.absent_attendance_attendance_date
+                   AND ar.ar_status IN (
+                       'PENDING_MANAGER',
+                       'PENDING_HR',
+                       'APPROVED'
+                   )
                  ORDER BY ar.ar_id DESC
                  LIMIT 1
              ) r ON TRUE
          ) x
          WHERE aa.absent_attendance_record_id = x.record_id
-           AND (aa.absent_attendance_leave_request_id IS DISTINCT FROM x.leave_id
-             OR aa.absent_attendance_regularization_id IS DISTINCT FROM x.ar_id
-             OR aa.absent_attendance_action_status IS DISTINCT FROM x.status_id)
+           AND (
+               aa.absent_attendance_leave_request_id
+                   IS DISTINCT FROM x.leave_id
+               OR aa.absent_attendance_regularization_id
+                   IS DISTINCT FROM x.ar_id
+               OR aa.absent_attendance_action_status
+                   IS DISTINCT FROM x.status_id
+           )
          RETURNING aa.absent_attendance_record_id`,
         {
-            replacements: { pendingId: ids.pending_id, takenId: ids.taken_id },
+            replacements: {
+                pendingId: ids.pending_id,
+                takenId: ids.taken_id
+            },
             type: QueryTypes.SELECT,
             transaction
         }
     );
+
     return rows.length;
 }
 

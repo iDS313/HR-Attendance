@@ -654,6 +654,15 @@ async function raiseRequest(payload) {
 
     const normalizedDate = normalizeAttendanceDate(attendanceDate);
 
+    // No future dates (today is allowed)
+    const todayIST = new Date(Date.now() + 5.5 * 60 * 60 * 1000)
+      .toISOString()
+      .slice(0, 10);
+
+    if (String(normalizedDate).slice(0, 10) > todayIST) {
+      throw createError("Regularization cannot be raised for a future date");
+    }
+
     if (!Array.isArray(items) || items.length === 0) {
       throw createError("At least one regularization item is required");
     }
@@ -692,6 +701,55 @@ async function raiseRequest(payload) {
       throw createError("Employee not found", 404);
     }
 
+    // Reporting manager is mandatory
+    const organization = await db.Organizations.findOne({
+      where: { pr_id: employee.pr_id },
+      transaction: t,
+    });
+
+    if (!organization?.or_reporting_to_id) {
+      throw createError("Reporting manager is not assigned. Please contact HR.");
+    }
+
+    const managerId = organization.or_reporting_to_id;
+
+    // No holiday or weekly off
+    const [dayInfo] = await db.sequelize.query(
+      `
+      SELECT
+        EXISTS (
+          SELECT 1 FROM public.holidays h
+          WHERE h.holiday_date = :date
+            AND COALESCE(h.is_active, TRUE) = TRUE
+        ) AS is_holiday,
+        (
+          SELECT LOWER(TRIM(s.status_name))
+          FROM public.daily_attendance da
+          JOIN public.attendence_status s ON s.id = da.status_id
+          WHERE da.emp_id = TRIM(:empId)
+            AND da.attendance_date = :date
+            AND da.is_current = TRUE
+          LIMIT 1
+        ) AS status
+      `,
+      {
+        replacements: {
+          date: normalizedDate,
+          empId: organization.or_emp_id,
+        },
+        transaction: t,
+        type: db.Sequelize.QueryTypes.SELECT,
+      }
+    );
+
+    if (dayInfo.is_holiday || dayInfo.status === "holiday") {
+      throw createError("Regularization cannot be raised for a holiday");
+    }
+
+    if (dayInfo.status === "weekly off") {
+      throw createError("Regularization cannot be raised for a weekly off");
+    }
+
     const existing = await db.AttendanceRegularization.findOne({
       where: {
         ar_pr_id: Number(prId),
@@ -711,43 +769,9 @@ async function raiseRequest(payload) {
       );
     }
 
-    let managerId = null;
-
-    const organization = await db.Organizations.findOne({
-      where: { pr_id: employee.pr_id },
+    await db.sequelize.query(`SELECT pg_advisory_xact_lock(987654321)`, {
       transaction: t,
     });
-
-    if (organization && organization.or_reporting_to_id) {
-      const manager = await db.Organizations.findOne({
-        where: { or_id: organization.or_reporting_to_id },
-        transaction: t,
-      });
-      managerId = manager ? Number(manager.pr_id) : null;
-    }
-
-    await db.sequelize.query(
-      `SELECT pg_advisory_xact_lock(987654321)`,
-      { transaction: t }
-    );
-
-    const duplicateAfterLock = await db.AttendanceRegularization.findOne({
-      where: {
-        ar_pr_id: Number(prId),
-        ar_attendance_date: normalizedDate,
-        ar_status: {
-          [Op.in]: ["PENDING_MANAGER", "PENDING_HR", "APPROVED"],
-        },
-      },
-      transaction: t,
-      lock: t.LOCK.UPDATE,
-    });
-    if (duplicateAfterLock) {
-      throw createError(
-        "An active regularization request already exists for this attendance date",
-        409
-      );
-    }
 
     const istNow = new Date(
       Date.now() + 5.5 * 60 * 60 * 1000 // UTC + 5:30
@@ -775,14 +799,9 @@ async function raiseRequest(payload) {
       }
     );
 
-    const nextRequestId = Number(
-      maxReIdResult[0]?.next_request_id || 1
-    );
+    const nextRequestId = Number(maxReIdResult[0]?.next_request_id || 1);
 
-    const ar_request_id = `${datePrefix}${String(nextRequestId).padStart(
-      3,
-      "0"
-    )}`;
+    const ar_request_id = `${datePrefix}${String(nextRequestId).padStart(3, "0")}`;
 
     const request = await db.AttendanceRegularization.create(
       {
@@ -832,10 +851,7 @@ async function raiseRequest(payload) {
 
     await t.commit();
 
-    await sendRegularizationEmails(
-      request.ar_id,
-      "RAISED"
-    );
+    await sendRegularizationEmails(request.ar_id, "RAISED");
 
     return {
       ar_id: request.ar_id,
