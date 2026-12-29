@@ -1,280 +1,333 @@
 const db = require("../models");
 const { Op } = require("sequelize");
+// Single-day override. Delegates to the shared service so day rows stay in sync.
+const { applyShiftRange } = require("../services/rosterRangeService");
 const {
+  sequelize,
   ShiftMaster,
   ShiftMasterDays,
   ShiftMasterBreaks,
   EmployeeShiftRoster,
+  EmployeeShiftRosterDays,
   Personal,
   AttendanceStatus,
 } = db;
 
-const getUserId = (req) => {
-  return req.user?.pr_id || req.user?.user_id || req.user?.id || null;
-};
+const {
+  httpError,
+  getUserId,
+  formatDate,
+  isValidDateString,
+  isValidTime,
+  timeToMinutes,
+  getISTToday,
+  getPagination,
+  buildPaginationResponse,
+  getMonthWeekInfo,
+  overrideShiftForDate,
+  FAR_FUTURE,
+} = require("../services/rosterService");
 
-const getPagination = (req) => {
-  const pageValue =
-    req.query.page !== undefined ? req.query.page : req.query.Page;
-
-  const perPageValue =
-    req.query.perPage !== undefined
-      ? req.query.perPage
-      : req.query.per_page !== undefined
-        ? req.query.per_page
-        : req.query.pagePerRecords !== undefined
-          ? req.query.pagePerRecords
-          : req.query.page_per_records;
-
-  if (
-    pageValue === undefined ||
-    pageValue === null ||
-    pageValue === "" ||
-    perPageValue === undefined ||
-    perPageValue === null ||
-    perPageValue === ""
-  ) {
-    return {
-      isPaginated: false,
-      page: null,
-      perPage: null,
-      offset: null,
-      limit: null,
-    };
-  }
-
-  const page = Math.max(parseInt(pageValue, 10) || 1, 1);
-  const perPage = Math.max(parseInt(perPageValue, 10) || 10, 1);
-
-  return {
-    isPaginated: true,
-    page,
-    perPage,
-    offset: (page - 1) * perPage,
-    limit: perPage,
-  };
-};
+// =====================================================
+// HELPERS
+// =====================================================
 
 const attachAuditDetails = async (records) => {
-  const rows = Array.isArray(records) ? records : [records];
+  if (!records) return records;
 
-  if (!rows.length) {
-    return Array.isArray(records) ? [] : records;
-  }
+  const isArray = Array.isArray(records);
+  const rows = (isArray ? records : [records]).map((row) =>
+    row?.toJSON ? row.toJSON() : row
+  );
 
-  const userIds = [
-    ...new Set(
-      rows
-        .flatMap((item) => [
-          item.Sm_CreatedBy,
-          item.Sm_UpdatedBy,
-          item.Smd_CreatedBy,
-          item.Smd_UpdatedBy,
-          item.Smb_CreatedBy,
-          item.Smb_UpdatedBy,
-        ])
-        .filter((id) => id !== null && id !== undefined),
-    ),
-  ];
-
-  if (!userIds.length) {
-    return Array.isArray(records)
-      ? rows.map((item) => ({
-          ...item,
-          CreatedByDetails: null,
-          UpdatedByDetails: null,
-        }))
-      : {
-          ...rows[0],
-          CreatedByDetails: null,
-          UpdatedByDetails: null,
-        };
-  }
-
-  const users = await Personal.findAll({
-    where: {
-      pr_id: userIds,
-    },
-    attributes: ["pr_id", "pr_first_name", "pr_last_name", "pr_email"],
-    raw: true,
+  const userIds = new Set();
+  rows.forEach((row) => {
+    [
+      row.Sm_CreatedBy,
+      row.Sm_UpdatedBy,
+      row.Smd_CreatedBy,
+      row.Smd_UpdatedBy,
+      row.Smb_CreatedBy,
+      row.Smb_UpdatedBy,
+    ].forEach((id) => {
+      if (id !== null && id !== undefined) userIds.add(Number(id));
+    });
   });
+
+  const users = userIds.size
+    ? await Personal.findAll({
+        where: { pr_id: [...userIds] },
+        attributes: ["pr_id", "pr_first_name", "pr_last_name", "pr_email"],
+        raw: true,
+      })
+    : [];
 
   const userMap = new Map(users.map((user) => [Number(user.pr_id), user]));
 
-  const result = rows.map((item) => {
-    const plain = item.toJSON ? item.toJSON() : item;
-
-    const createdBy =
-      plain.Sm_CreatedBy ?? plain.Smd_CreatedBy ?? plain.Smb_CreatedBy ?? null;
-
-    const updatedBy =
-      plain.Sm_UpdatedBy ?? plain.Smd_UpdatedBy ?? plain.Smb_UpdatedBy ?? null;
+  const result = rows.map((row) => {
+    const createdBy = row.Sm_CreatedBy ?? row.Smd_CreatedBy ?? row.Smb_CreatedBy ?? null;
+    const updatedBy = row.Sm_UpdatedBy ?? row.Smd_UpdatedBy ?? row.Smb_UpdatedBy ?? null;
 
     return {
-      ...plain,
-      CreatedByDetails: createdBy
-        ? userMap.get(Number(createdBy)) || null
-        : null,
-      UpdatedByDetails: updatedBy
-        ? userMap.get(Number(updatedBy)) || null
-        : null,
+      ...row,
+      CreatedByDetails:
+        createdBy !== null ? userMap.get(Number(createdBy)) || null : null,
+      UpdatedByDetails:
+        updatedBy !== null ? userMap.get(Number(updatedBy)) || null : null,
     };
   });
 
-  return Array.isArray(records) ? result : result[0];
+  return isArray ? result : result[0];
 };
 
-const buildPaginationResponse = (rows, count, pagination) => {
-  if (!pagination.isPaginated) {
-    return {
-      records: rows,
-      totalRecords: count,
-      page: null,
-      perPage: null,
-      totalPages: 1,
-    };
+const pick = (body, existing, key, fallback) => {
+  if (body[key] !== undefined) return body[key];
+  if (existing && existing[key] !== undefined && existing[key] !== null) {
+    return existing[key];
   }
-
-  return {
-    records: rows,
-    totalRecords: count,
-    page: pagination.page,
-    perPage: pagination.perPage,
-    totalPages: Math.ceil(count / pagination.perPage),
-  };
+  return fallback;
 };
 
-const validateShiftHours = (expectedHours, halfDayHours) => {
-  const expected = Number(expectedHours);
-  const halfDay = Number(halfDayHours);
+const shiftLength = (start, end) =>
+  (timeToMinutes(end) - timeToMinutes(start) + 1440) % 1440;
 
-  if (!Number.isFinite(expected) || expected <= 0) {
-    return {
-      valid: false,
-      message: "Sm_expected_hours must be greater than 0.",
-    };
+const offsetFromStart = (time, start) =>
+  (timeToMinutes(time) - timeToMinutes(start) + 1440) % 1440;
+
+const shiftWindow = (shift) => ({
+  start: shift.Sm_start_time,
+  end: shift.Sm_end_time,
+});
+
+// Validates shift timing and hours. Pass existing when updating.
+const validateShiftInput = (body, existing = null) => {
+  const start = pick(body, existing, "Sm_start_time", undefined);
+  const end = pick(body, existing, "Sm_end_time", undefined);
+  const overnight = pick(body, existing, "Sm_is_overnight", false);
+  const expected = Number(pick(body, existing, "Sm_expected_hours", 9));
+  const halfDay = Number(pick(body, existing, "Sm_half_day_hours", 5));
+
+  if (!isValidTime(start) || !isValidTime(end)) {
+    throw httpError(400, "Start and end time must be HH:mm or HH:mm:ss.");
   }
 
-  if (!Number.isFinite(halfDay) || halfDay < 0) {
-    return {
-      valid: false,
-      message: "Sm_half_day_hours cannot be negative.",
-    };
+  if (typeof overnight !== "boolean") {
+    throw httpError(400, "Sm_is_overnight must be true or false.");
   }
 
-  if (halfDay > expected) {
-    return {
-      valid: false,
-      message: "Sm_half_day_hours cannot be greater than Sm_expected_hours.",
-    };
+  if (!overnight && timeToMinutes(end) <= timeToMinutes(start)) {
+    throw httpError(400, "End time must be after start time unless the shift is overnight.");
   }
 
-  return {
-    valid: true,
-    expected,
-    halfDay,
-  };
+  if (overnight && timeToMinutes(end) >= timeToMinutes(start)) {
+    throw httpError(400, "An overnight shift must end earlier in the day than it starts.");
+  }
+
+  if (!Number.isFinite(expected) || expected <= 0 || expected > 24) {
+    throw httpError(400, "Sm_expected_hours must be greater than 0 and at most 24.");
+  }
+
+  if (!Number.isFinite(halfDay) || halfDay < 0 || halfDay > expected) {
+    throw httpError(400, "Sm_half_day_hours must be between 0 and Sm_expected_hours.");
+  }
+
+  for (const key of ["Sm_grace_in_minutes", "Sm_grace_out_minutes"]) {
+    const value = Number(pick(body, existing, key, 0));
+    if (!Number.isInteger(value) || value < 0) {
+      throw httpError(400, `${key} must be a whole number of minutes, 0 or more.`);
+    }
+  }
+
+  return { start, end, overnight, expected, halfDay };
 };
+
+const validateDays = (days) => {
+  if (!Array.isArray(days)) {
+    throw httpError(400, "days must be an array.");
+  }
+
+  const seen = new Set();
+
+  for (const day of days) {
+    const weekday = Number(day.Smd_day_of_week);
+
+    if (!Number.isInteger(weekday) || weekday < 1 || weekday > 7) {
+      throw httpError(400, "Smd_day_of_week must be 1 (Monday) to 7 (Sunday).");
+    }
+    if (seen.has(weekday)) {
+      throw httpError(400, `Weekday ${weekday} is listed more than once.`);
+    }
+    seen.add(weekday);
+
+    if (!day.Smd_day_name) {
+      throw httpError(400, "Smd_day_name is required.");
+    }
+
+    const statusId = Number(day.Smd_attendance_status_id);
+    if (!Number.isInteger(statusId) || statusId < 1) {
+      throw httpError(400, "Smd_attendance_status_id is required.");
+    }
+  }
+};
+
+// Breaks must have valid times, sit inside the shift window, and not overlap each other
+const validateBreaks = (breaks, { start, end }) => {
+  if (!Array.isArray(breaks)) {
+    throw httpError(400, "breaks must be an array.");
+  }
+
+  const length = shiftLength(start, end);
+  const ranges = [];
+
+  for (const item of breaks) {
+    if (!item.Smb_break_name) {
+      throw httpError(400, "Smb_break_name is required.");
+    }
+    if (!isValidTime(item.Smb_start_time) || !isValidTime(item.Smb_end_time)) {
+      throw httpError(400, `Break "${item.Smb_break_name}" needs valid start and end times.`);
+    }
+
+    const s = offsetFromStart(item.Smb_start_time, start);
+    const e = offsetFromStart(item.Smb_end_time, start);
+
+    if (e <= s) {
+      throw httpError(400, `Break "${item.Smb_break_name}" must end after it starts.`);
+    }
+    if (s >= length || e > length) {
+      throw httpError(400, `Break "${item.Smb_break_name}" must fall inside the shift window.`);
+    }
+
+    ranges.push({ name: item.Smb_break_name, s, e });
+  }
+
+  ranges.sort((a, b) => a.s - b.s);
+
+  for (let i = 1; i < ranges.length; i++) {
+    if (ranges[i].s < ranges[i - 1].e) {
+      throw httpError(
+        400,
+        `Breaks "${ranges[i - 1].name}" and "${ranges[i].name}" overlap.`
+      );
+    }
+  }
+};
+
+// Compares values loosely: "09:00" vs "09:00:00", 9 vs "9.00"
+const sameValue = (a, b) => {
+  const na = Number(a);
+  const nb = Number(b);
+  if (a !== null && b !== null && a !== "" && b !== "" && !Number.isNaN(na) && !Number.isNaN(nb)) {
+    return na === nb;
+  }
+  return String(a ?? "").slice(0, 5) === String(b ?? "").slice(0, 5);
+};
+
+const TIMING_KEYS = [
+  "Sm_start_time",
+  "Sm_end_time",
+  "Sm_is_overnight",
+  "Sm_expected_hours",
+  "Sm_half_day_hours",
+  "Sm_grace_in_minutes",
+  "Sm_grace_out_minutes",
+  "Sm_half_day_after_minutes",
+  "Sm_early_go_minutes",
+];
+
+const formatDDMMYYYY = (dateValue) => {
+  const [y, m, d] = String(dateValue).slice(0, 10).split("-");
+  return `${d}-${m}-${y}`;
+};
+
+// =====================================================
+// SHIFT MASTER
+// =====================================================
 
 exports.createShift = async (req, res) => {
+  const transaction = await sequelize.transaction();
+
   try {
     const userId = getUserId(req);
 
     const {
       Sm_shift_code,
       Sm_shift_name,
-      Sm_start_time,
-      Sm_end_time,
-      Sm_CreatedBy,
-      Sm_expected_hours = 9.0,
-      Sm_half_day_hours = 5.0,
       Sm_grace_in_minutes = 0,
       Sm_grace_out_minutes = 0,
       Sm_half_day_after_minutes = null,
       Sm_early_go_minutes = null,
-      Sm_is_overnight = false,
       days = [],
       breaks = [],
     } = req.body;
 
-    if (!Sm_shift_code || !Sm_shift_name || !Sm_start_time || !Sm_end_time) {
-      return res.status(400).json({
-        success: false,
-        message:
-          "Sm_shift_code, Sm_shift_name, Sm_start_time and Sm_end_time are required.",
-      });
+    if (!Sm_shift_code || !Sm_shift_name) {
+      throw httpError(400, "Sm_shift_code and Sm_shift_name are required.");
     }
 
-    const hourValidation = validateShiftHours(
-      Sm_expected_hours,
-      Sm_half_day_hours,
-    );
+    const { start, end, overnight, expected, halfDay } = validateShiftInput(req.body);
 
-    if (!hourValidation.valid) {
-      return res.status(400).json({
-        success: false,
-        message: hourValidation.message,
-      });
-    }
+    validateDays(days);
+    validateBreaks(breaks, { start, end });
 
     const existingShift = await ShiftMaster.findOne({
-      where: {
-        Sm_shift_code,
-      },
+      where: { Sm_shift_code },
+      transaction,
     });
-
     if (existingShift) {
-      return res.status(409).json({
-        success: false,
-        message: "Shift code already exists.",
-      });
+      throw httpError(409, "Shift code already exists.");
     }
 
-    const shift = await ShiftMaster.create({
-      Sm_shift_code,
-      Sm_shift_name,
-      Sm_start_time,
-      Sm_end_time,
-      Sm_expected_hours: hourValidation.expected,
-      Sm_half_day_hours: hourValidation.halfDay,
-      Sm_grace_in_minutes,
-      Sm_grace_out_minutes,
-      Sm_half_day_after_minutes,
-      Sm_early_go_minutes,
-      Sm_is_overnight,
-      Sm_CreatedBy,
-      Sm_IsActive: true,
-    });
+    const shift = await ShiftMaster.create(
+      {
+        Sm_shift_code,
+        Sm_shift_name,
+        Sm_start_time: start,
+        Sm_end_time: end,
+        Sm_expected_hours: expected,
+        Sm_half_day_hours: halfDay,
+        Sm_grace_in_minutes: Number(Sm_grace_in_minutes),
+        Sm_grace_out_minutes: Number(Sm_grace_out_minutes),
+        Sm_half_day_after_minutes,
+        Sm_early_go_minutes,
+        Sm_is_overnight: overnight,
+        Sm_CreatedBy: userId,
+        Sm_IsActive: true,
+      },
+      { transaction }
+    );
 
-    if (Array.isArray(days) && days.length) {
-      const dayRecords = days.map((day) => ({
-        Smd_shift_id: shift.Sm_shift_id,
-        Smd_day_of_week: day.Smd_day_of_week,
-        Smd_day_name: day.Smd_day_name,
-        Smd_attendance_status_id: day.Smd_attendance_status_id,
-        Smd_CreatedBy: Sm_CreatedBy,
-        Smd_IsActive: true,
-      }));
-
-      await ShiftMasterDays.bulkCreate(dayRecords);
+    if (days.length) {
+      await ShiftMasterDays.bulkCreate(
+        days.map((day) => ({
+          Smd_shift_id: shift.Sm_shift_id,
+          Smd_day_of_week: Number(day.Smd_day_of_week),
+          Smd_day_name: day.Smd_day_name,
+          Smd_attendance_status_id: Number(day.Smd_attendance_status_id),
+          Smd_CreatedBy: userId,
+          Smd_IsActive: true,
+        })),
+        { transaction }
+      );
     }
 
-    if (Array.isArray(breaks) && breaks.length) {
-      const breakRecords = breaks.map((item) => ({
-        Smb_shift_id: shift.Sm_shift_id,
-        Smb_break_name: item.Smb_break_name,
-        Smb_start_time: item.Smb_start_time,
-        Smb_end_time: item.Smb_end_time,
-        Smb_is_paid: item.Smb_is_paid === undefined ? true : item.Smb_is_paid,
-        Smb_CreatedBy: Sm_CreatedBy,
-        Smb_IsActive: true,
-      }));
-
-      await ShiftMasterBreaks.bulkCreate(breakRecords);
+    if (breaks.length) {
+      await ShiftMasterBreaks.bulkCreate(
+        breaks.map((item) => ({
+          Smb_shift_id: shift.Sm_shift_id,
+          Smb_break_name: item.Smb_break_name,
+          Smb_start_time: item.Smb_start_time,
+          Smb_end_time: item.Smb_end_time,
+          Smb_is_paid: item.Smb_is_paid === undefined ? true : item.Smb_is_paid,
+          Smb_CreatedBy: userId,
+          Smb_IsActive: true,
+        })),
+        { transaction }
+      );
     }
+
+    await transaction.commit();
 
     const createdShift = await ShiftMaster.findByPk(shift.Sm_shift_id);
-
     const result = await attachAuditDetails(createdShift);
 
     return res.status(201).json({
@@ -283,9 +336,11 @@ exports.createShift = async (req, res) => {
       data: result,
     });
   } catch (error) {
-    console.error(error);
+    if (!transaction.finished) await transaction.rollback();
 
-    return res.status(500).json({
+    console.error("createShift error:", error);
+
+    return res.status(error.status || 500).json({
       success: false,
       message: "Failed to create shift.",
       error: error.message,
@@ -309,7 +364,6 @@ exports.getShifts = async (req, res) => {
     }
 
     const result = await ShiftMaster.findAndCountAll(options);
-
     const records = await attachAuditDetails(result.rows);
 
     return res.status(200).json({
@@ -317,7 +371,7 @@ exports.getShifts = async (req, res) => {
       ...buildPaginationResponse(records, result.count, pagination),
     });
   } catch (error) {
-    console.error(error);
+    console.error("getShifts error:", error);
 
     return res.status(500).json({
       success: false,
@@ -328,56 +382,28 @@ exports.getShifts = async (req, res) => {
 };
 
 exports.getShiftById = async (req, res) => {
-  const { id } = req.params;
-
-  console.log("--------------------by id---------", id);
-
-  if (!id) {
-    return res.status(400).json({
-      success: false,
-      message: "Shift ID is required.",
-    });
-  }
-
   try {
-    const shift = await ShiftMaster.findByPk(id);
+    const { id } = req.params;
 
-    if (!shift) {
-      return res.status(404).json({
-        success: false,
-        message: "Shift not found.",
-      });
-    }
+    if (!id) throw httpError(400, "Shift ID is required.");
+
+    const shift = await ShiftMaster.findByPk(id);
+    if (!shift) throw httpError(404, "Shift not found.");
 
     const days = await ShiftMasterDays.findAll({
-      where: {
-        Smd_shift_id: id,
-      },
-      include: [
-        {
-          model: AttendanceStatus,
-          as: "attendanceStatus",
-          required: false,
-        },
-      ],
+      where: { Smd_shift_id: id },
+      include: [{ model: AttendanceStatus, as: "attendanceStatus", required: false }],
       order: [["Smd_shift_day_id", "DESC"]],
     });
 
     const breaks = await ShiftMasterBreaks.findAll({
-      where: {
-        Smb_shift_id: id,
-      },
+      where: { Smb_shift_id: id, Smb_IsActive: true },
       order: [["Smb_shift_break_id", "DESC"]],
     });
 
-    // Convert Sequelize instances to plain objects
-    const shiftData = shift.toJSON();
-    const daysData = days.map((day) => day.toJSON());
-    const breaksData = breaks.map((item) => item.toJSON());
-
-    const shiftDetails = await attachAuditDetails(shiftData);
-    const dayDetails = await attachAuditDetails(daysData);
-    const breakDetails = await attachAuditDetails(breaksData);
+    const shiftDetails = await attachAuditDetails(shift.toJSON());
+    const dayDetails = await attachAuditDetails(days);
+    const breakDetails = await attachAuditDetails(breaks);
 
     return res.status(200).json({
       success: true,
@@ -390,7 +416,7 @@ exports.getShiftById = async (req, res) => {
   } catch (error) {
     console.error("getShiftById error:", error);
 
-    return res.status(500).json({
+    return res.status(error.status || 500).json({
       success: false,
       message: "Failed to fetch shift.",
       error: error.message,
@@ -399,246 +425,154 @@ exports.getShiftById = async (req, res) => {
 };
 
 exports.updateShift = async (req, res) => {
-  const transaction = await ShiftMaster.sequelize.transaction();
+  const transaction = await sequelize.transaction();
 
   try {
     const userId = getUserId(req);
     const { shift_id } = req.params;
-
-    if (!shift_id) {
-      await transaction.rollback();
-
-      return res.status(400).json({
-        success: false,
-        message: "Shift ID is required.",
-      });
-    }
+    const body = req.body || {};
 
     const shift = await ShiftMaster.findByPk(shift_id, {
       transaction,
+      lock: transaction.LOCK.UPDATE,
     });
+    if (!shift) throw httpError(404, "Shift not found.");
 
-    if (!shift) {
-      await transaction.rollback();
-
-      return res.status(404).json({
-        success: false,
-        message: "Shift not found.",
-      });
+    if (body.Sm_IsActive !== undefined && typeof body.Sm_IsActive !== "boolean") {
+      throw httpError(400, "Sm_IsActive must be true or false.");
     }
 
-    const {
-      Sm_shift_code,
-      Sm_shift_name,
-      Sm_start_time,
-      Sm_end_time,
-      Sm_expected_hours,
-      Sm_half_day_hours,
-      Sm_grace_in_minutes,
-      Sm_grace_out_minutes,
-      Sm_half_day_after_minutes,
-      Sm_early_go_minutes,
-      Sm_is_overnight,
-      Sm_IsActive,
-      days,
-      breaks,
-      Sm_UpdatedBy
-    } = req.body;
-
-    // Reject strings like "false", since they are truthy in JavaScript and SQL
-    if (Sm_IsActive !== undefined && typeof Sm_IsActive !== "boolean") {
-      await transaction.rollback();
-
-      return res.status(400).json({
-        success: false,
-        message: "Sm_IsActive must be true or false.",
-      });
-    }
-
-    if (Sm_shift_code !== undefined && Sm_shift_code !== shift.Sm_shift_code) {
-      const existingShift = await ShiftMaster.findOne({
-        where: {
-          Sm_shift_code,
-        },
+    if (body.Sm_shift_code !== undefined && body.Sm_shift_code !== shift.Sm_shift_code) {
+      const duplicate = await ShiftMaster.findOne({
+        where: { Sm_shift_code: body.Sm_shift_code },
         transaction,
       });
-
-      if (
-        existingShift &&
-        Number(existingShift.Sm_shift_id) !== Number(shift_id)
-      ) {
-        await transaction.rollback();
-
-        return res.status(409).json({
-          success: false,
-          message: "Shift code already exists.",
-        });
+      if (duplicate && Number(duplicate.Sm_shift_id) !== Number(shift_id)) {
+        throw httpError(409, "Shift code already exists.");
       }
     }
 
-    const finalExpectedHours =
-      Sm_expected_hours !== undefined
-        ? Sm_expected_hours
-        : shift.Sm_expected_hours;
+    const { start, end, overnight, expected, halfDay } = validateShiftInput(body, shift);
 
-    const finalHalfDayHours =
-      Sm_half_day_hours !== undefined
-        ? Sm_half_day_hours
-        : shift.Sm_half_day_hours;
-
-    const hourValidation = validateShiftHours(
-      finalExpectedHours,
-      finalHalfDayHours,
+    // Timing changes are blocked if this shift already drove a past day, or today after the start
+    const timingChanged = TIMING_KEYS.some(
+      (key) => body[key] !== undefined && !sameValue(body[key], shift[key])
     );
 
-    if (!hourValidation.valid) {
-      await transaction.rollback();
+    if (timingChanged) {
+      const today = getISTToday();
+      const todayStarted = today.minutes >= timeToMinutes(shift.Sm_start_time);
 
-      return res.status(400).json({
-        success: false,
-        message: hourValidation.message,
-      });
-    }
-
-    const updateData = {};
-
-    if (Sm_shift_code !== undefined) {
-      updateData.Sm_shift_code = Sm_shift_code;
-    }
-
-    if (Sm_shift_name !== undefined) {
-      updateData.Sm_shift_name = Sm_shift_name;
-    }
-
-    if (Sm_start_time !== undefined) {
-      updateData.Sm_start_time = Sm_start_time;
-    }
-
-    if (Sm_end_time !== undefined) {
-      updateData.Sm_end_time = Sm_end_time;
-    }
-
-    if (Sm_expected_hours !== undefined) {
-      updateData.Sm_expected_hours = hourValidation.expected;
-    }
-
-    if (Sm_half_day_hours !== undefined) {
-      updateData.Sm_half_day_hours = hourValidation.halfDay;
-    }
-
-    if (Sm_grace_in_minutes !== undefined) {
-      updateData.Sm_grace_in_minutes = Sm_grace_in_minutes;
-    }
-
-    if (Sm_grace_out_minutes !== undefined) {
-      updateData.Sm_grace_out_minutes = Sm_grace_out_minutes;
-    }
-
-    if (Sm_half_day_after_minutes !== undefined) {
-      updateData.Sm_half_day_after_minutes = Sm_half_day_after_minutes;
-    }
-
-    if (Sm_early_go_minutes !== undefined) {
-      updateData.Sm_early_go_minutes = Sm_early_go_minutes;
-    }
-
-    if (Sm_is_overnight !== undefined) {
-      updateData.Sm_is_overnight = Sm_is_overnight;
-    }
-
-    if (Sm_IsActive !== undefined) {
-      updateData.Sm_IsActive = Sm_IsActive;
-    }
-
-    updateData.Sm_UpdatedBy = Sm_UpdatedBy !== undefined ? Sm_UpdatedBy : userId;
-
-    await shift.update(updateData, {
-      transaction,
-    });
-
-    if (Array.isArray(days)) {
-      await ShiftMasterDays.destroy({
+      const lockedDays = await EmployeeShiftRosterDays.count({
         where: {
-          Smd_shift_id: shift_id,
+          esrd_shift_id: shift_id,
+          [Op.or]: [
+            { esrd_date: { [Op.lt]: today.date } },
+            ...(todayStarted ? [{ esrd_date: today.date }] : []),
+          ],
         },
         transaction,
       });
 
-      if (days.length > 0) {
-        const dayRecords = days.map((day) => ({
-          Smd_shift_id: shift_id,
-          Smd_day_of_week: day.Smd_day_of_week,
-          Smd_day_name: day.Smd_day_name,
-          Smd_attendance_status_id: day.Smd_attendance_status_id,
-          Smd_CreatedBy: day.Smd_CreatedBy !== undefined ? day.Smd_CreatedBy : userId,
-          Smd_IsActive:
-            day.Smd_IsActive === undefined ? true : day.Smd_IsActive,
-        }));
-
-        await ShiftMasterDays.bulkCreate(dayRecords, {
-          transaction,
-        });
+      if (lockedDays > 0) {
+        throw httpError(
+          409,
+          "This shift already has roster days on or before today. Create a new shift for the new timings instead."
+        );
       }
     }
 
-    if (Array.isArray(breaks)) {
-      await ShiftMasterBreaks.destroy({
-        where: {
-          Smb_shift_id: shift_id,
-        },
+    if (body.breaks !== undefined) {
+      validateBreaks(body.breaks, { start, end });
+    } else if (timingChanged) {
+      const existingBreaks = await ShiftMasterBreaks.findAll({
+        where: { Smb_shift_id: shift_id, Smb_IsActive: true },
+        raw: true,
+        transaction,
+      });
+      validateBreaks(existingBreaks, { start, end });
+    }
+
+    if (body.days !== undefined) {
+      validateDays(body.days);
+    }
+
+    const updateData = { Sm_UpdatedBy: userId };
+
+    if (body.Sm_shift_code !== undefined) updateData.Sm_shift_code = body.Sm_shift_code;
+    if (body.Sm_shift_name !== undefined) updateData.Sm_shift_name = body.Sm_shift_name;
+    if (body.Sm_start_time !== undefined) updateData.Sm_start_time = start;
+    if (body.Sm_end_time !== undefined) updateData.Sm_end_time = end;
+    if (body.Sm_is_overnight !== undefined) updateData.Sm_is_overnight = overnight;
+    if (body.Sm_expected_hours !== undefined) updateData.Sm_expected_hours = expected;
+    if (body.Sm_half_day_hours !== undefined) updateData.Sm_half_day_hours = halfDay;
+    if (body.Sm_grace_in_minutes !== undefined) updateData.Sm_grace_in_minutes = Number(body.Sm_grace_in_minutes);
+    if (body.Sm_grace_out_minutes !== undefined) updateData.Sm_grace_out_minutes = Number(body.Sm_grace_out_minutes);
+    if (body.Sm_half_day_after_minutes !== undefined) updateData.Sm_half_day_after_minutes = body.Sm_half_day_after_minutes;
+    if (body.Sm_early_go_minutes !== undefined) updateData.Sm_early_go_minutes = body.Sm_early_go_minutes;
+    if (body.Sm_IsActive !== undefined) updateData.Sm_IsActive = body.Sm_IsActive;
+
+    await shift.update(updateData, { transaction });
+
+    if (Array.isArray(body.days)) {
+      await ShiftMasterDays.destroy({
+        where: { Smd_shift_id: shift_id },
         transaction,
       });
 
-      if (breaks.length > 0) {
-        const breakRecords = breaks.map((item) => ({
-          Smb_shift_id: shift_id,
-          Smb_break_name: item.Smb_break_name,
-          Smb_start_time: item.Smb_start_time,
-          Smb_end_time: item.Smb_end_time,
-          Smb_is_paid: item.Smb_is_paid === undefined ? true : item.Smb_is_paid,
-          Smb_CreatedBy: item.Smb_CreatedBy !== undefined ? item.Smb_CreatedBy : userId,
-          Smb_IsActive:
-            item.Smb_IsActive === undefined ? true : item.Smb_IsActive,
-        }));
+      if (body.days.length) {
+        await ShiftMasterDays.bulkCreate(
+          body.days.map((day) => ({
+            Smd_shift_id: shift_id,
+            Smd_day_of_week: Number(day.Smd_day_of_week),
+            Smd_day_name: day.Smd_day_name,
+            Smd_attendance_status_id: Number(day.Smd_attendance_status_id),
+            Smd_CreatedBy: userId,
+            Smd_IsActive: day.Smd_IsActive === undefined ? true : day.Smd_IsActive,
+          })),
+          { transaction }
+        );
+      }
+    }
 
-        await ShiftMasterBreaks.bulkCreate(breakRecords, {
-          transaction,
-        });
+    if (Array.isArray(body.breaks)) {
+      await ShiftMasterBreaks.destroy({
+        where: { Smb_shift_id: shift_id },
+        transaction,
+      });
+
+      if (body.breaks.length) {
+        await ShiftMasterBreaks.bulkCreate(
+          body.breaks.map((item) => ({
+            Smb_shift_id: shift_id,
+            Smb_break_name: item.Smb_break_name,
+            Smb_start_time: item.Smb_start_time,
+            Smb_end_time: item.Smb_end_time,
+            Smb_is_paid: item.Smb_is_paid === undefined ? true : item.Smb_is_paid,
+            Smb_CreatedBy: userId,
+            Smb_IsActive: item.Smb_IsActive === undefined ? true : item.Smb_IsActive,
+          })),
+          { transaction }
+        );
       }
     }
 
     await transaction.commit();
 
     const updatedShift = await ShiftMaster.findByPk(shift_id);
-
     const updatedDays = await ShiftMasterDays.findAll({
-      where: {
-        Smd_shift_id: shift_id,
-      },
-      include: [
-        {
-          model: AttendanceStatus,
-          as: "attendanceStatus",
-          required: false,
-        },
-      ],
+      where: { Smd_shift_id: shift_id },
+      include: [{ model: AttendanceStatus, as: "attendanceStatus", required: false }],
       order: [["Smd_shift_day_id", "DESC"]],
     });
-
     const updatedBreaks = await ShiftMasterBreaks.findAll({
-      where: {
-        Smb_shift_id: shift_id,
-      },
+      where: { Smb_shift_id: shift_id },
       order: [["Smb_shift_break_id", "DESC"]],
     });
 
-    const shiftPlain = updatedShift ? updatedShift.get({ plain: true }) : null;
-    const daysPlain = updatedDays.map((item) => item.get({ plain: true }));
-    const breaksPlain = updatedBreaks.map((item) => item.get({ plain: true }));
-
-    const shiftDetails = await attachAuditDetails(shiftPlain);
-    const dayDetails = await attachAuditDetails(daysPlain);
-    const breakDetails = await attachAuditDetails(breaksPlain);
+    const shiftDetails = await attachAuditDetails(updatedShift.toJSON());
+    const dayDetails = await attachAuditDetails(updatedDays);
+    const breakDetails = await attachAuditDetails(updatedBreaks);
 
     return res.status(200).json({
       success: true,
@@ -650,13 +584,11 @@ exports.updateShift = async (req, res) => {
       },
     });
   } catch (error) {
-    try {
-      await transaction.rollback();
-    } catch (rollbackError) {}
+    if (!transaction.finished) await transaction.rollback();
 
     console.error("updateShift error:", error);
 
-    return res.status(500).json({
+    return res.status(error.status || 500).json({
       success: false,
       message: "Failed to update shift.",
       error: error.message,
@@ -669,23 +601,31 @@ exports.deleteShift = async (req, res) => {
     const userId = getUserId(req);
     const { shift_id } = req.params;
 
-    if (!shift_id) {
-      return res.status(400).json({
-        success: false,
-        message: "Shift ID is required.",
-      });
-    }
+    if (!shift_id) throw httpError(400, "Shift ID is required.");
 
     const shift = await ShiftMaster.findByPk(shift_id);
-
-    if (!shift) {
-      return res.status(404).json({
-        success: false,
-        message: "Shift not found.",
-      });
-    }
+    if (!shift) throw httpError(404, "Shift not found.");
 
     const newStatus = !shift.Sm_IsActive;
+
+    if (!newStatus) {
+      const today = getISTToday().date;
+
+      const activeUses = await EmployeeShiftRoster.count({
+        where: {
+          Esr_shift_id: shift.Sm_shift_id,
+          Esr_IsActive: true,
+          [Op.or]: [{ Esr_to_date: null }, { Esr_to_date: { [Op.gte]: today } }],
+        },
+      });
+
+      if (activeUses > 0) {
+        throw httpError(
+          409,
+          "Shift is still assigned to active employees. Reassign them before deactivating."
+        );
+      }
+    }
 
     await shift.update({
       Sm_IsActive: newStatus,
@@ -705,7 +645,7 @@ exports.deleteShift = async (req, res) => {
   } catch (error) {
     console.error("deleteShift error:", error);
 
-    return res.status(500).json({
+    return res.status(error.status || 500).json({
       success: false,
       message: "Failed to update shift status.",
       error: error.message,
@@ -713,292 +653,80 @@ exports.deleteShift = async (req, res) => {
   }
 };
 
+// =====================================================
+// EMPLOYEE SHIFT DAYS (reads materialized roster days, the single source of truth)
+// =====================================================
 
 exports.getShiftDays = async (req, res) => {
   try {
     const { shift_id } = req.params;
     const { pr_id, fromDate, toDate } = req.query;
 
-    // Validate shift ID
-    if (!shift_id) {
-      return res.status(400).json({
-        success: false,
-        message: "Shift ID is required.",
-      });
+    if (!shift_id) throw httpError(400, "Shift ID is required.");
+    if (!pr_id) throw httpError(400, "Employee ID (pr_id) is required.");
+
+    if ((fromDate && !isValidDateString(fromDate)) || (toDate && !isValidDateString(toDate))) {
+      throw httpError(400, "Date format must be YYYY-MM-DD.");
     }
-
-    // Validate employee ID
-    if (!pr_id) {
-      return res.status(400).json({
-        success: false,
-        message: "Employee ID (pr_id) is required.",
-      });
-    }
-
-    // Validate date format
-    const isValidDate = (value) => {
-      if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) {
-        return false;
-      }
-
-      const date = new Date(`${value}T00:00:00.000Z`);
-
-      return (
-        !Number.isNaN(date.getTime()) &&
-        date.toISOString().slice(0, 10) === value
-      );
-    };
-
-    if (
-      (fromDate && !isValidDate(fromDate)) ||
-      (toDate && !isValidDate(toDate))
-    ) {
-      return res.status(400).json({
-        success: false,
-        message: "Date format must be YYYY-MM-DD.",
-      });
-    }
-
     if (fromDate && toDate && fromDate > toDate) {
-      return res.status(400).json({
-        success: false,
-        message: "fromDate cannot be greater than toDate.",
-      });
+      throw httpError(400, "fromDate cannot be greater than toDate.");
     }
 
-    // Get shift details
     const shift = await ShiftMaster.findByPk(shift_id);
+    if (!shift) throw httpError(404, "Shift not found.");
 
-    if (!shift) {
-      return res.status(404).json({
-        success: false,
-        message: "Shift not found.",
-      });
+    const where = {
+      esrd_pr_id: pr_id,
+      esrd_shift_id: shift_id,
+    };
+
+    if (fromDate || toDate) {
+      where.esrd_date = {};
+      if (fromDate) where.esrd_date[Op.gte] = fromDate;
+      if (toDate) where.esrd_date[Op.lte] = toDate;
     }
 
-    // Get employee's active shift assignments
-    const assignments = await EmployeeShiftRoster.findAll({
-      where: {
-        Esr_pr_id: pr_id,
-        Esr_shift_id: shift_id,
-        Esr_IsActive: true,
-      },
-      order: [["Esr_from_date", "ASC"]],
-    });
-
-    if (!assignments.length) {
-      return res.status(200).json({
-        success: true,
-        message: "No active shift assignment found for this employee.",
-        records: [],
-        totalRecords: 0,
-        page: 1,
-        perPage: 0,
-        totalPages: 1,
-      });
-    }
-
-    // Get configured shift weekdays
-    const shiftDays = await ShiftMasterDays.findAll({
-      where: {
-        Smd_shift_id: shift_id,
-        Smd_IsActive: true,
-      },
-      order: [["Smd_shift_day_id", "ASC"]],
-    });
-
-    const configuredDays = await attachAuditDetails(shiftDays);
-
-    // Monday = 1, Tuesday = 2 ... Sunday = 7
-    const weekdayMap = {
-      1: "Monday",
-      2: "Tuesday",
-      3: "Wednesday",
-      4: "Thursday",
-      5: "Friday",
-      6: "Saturday",
-      7: "Sunday",
-    };
-
-    // Group configured shift days
-    const dayMap = new Map();
-
-    configuredDays.forEach((day) => {
-      const dayNumber = Number(day.Smd_day_of_week);
-
-      if (dayNumber < 1 || dayNumber > 7) {
-        return;
-      }
-
-      if (!dayMap.has(dayNumber)) {
-        dayMap.set(dayNumber, []);
-      }
-
-      dayMap.get(dayNumber).push(day);
-    });
-
-    // Format date as dd-mm-yyyy
-    const formatDate = (date) => {
-      const day = String(date.getUTCDate()).padStart(2, "0");
-      const month = String(date.getUTCMonth() + 1).padStart(2, "0");
-      const year = date.getUTCFullYear();
-
-      return `${day}-${month}-${year}`;
-    };
-
-    // Convert database date into UTC date
-    const toUTCDate = (value) => {
-      const dateString = String(value).slice(0, 10);
-
-      return new Date(`${dateString}T00:00:00.000Z`);
-    };
-
-    const records = [];
-
-    // Generate dates based on employee assignment period
-    assignments.forEach((assignment) => {
-      const roster = assignment.toJSON();
-
-      let startDate = toUTCDate(roster.Esr_from_date);
-      let endDate = toUTCDate(roster.Esr_to_date);
-
-      // Apply optional fromDate filter
-      if (fromDate) {
-        const filterStart = toUTCDate(fromDate);
-
-        if (filterStart > startDate) {
-          startDate = filterStart;
-        }
-      }
-
-      // Apply optional toDate filter
-      if (toDate) {
-        const filterEnd = toUTCDate(toDate);
-
-        if (filterEnd < endDate) {
-          endDate = filterEnd;
-        }
-      }
-
-      // Validate assignment date range
-      if (
-        Number.isNaN(startDate.getTime()) ||
-        Number.isNaN(endDate.getTime()) ||
-        startDate > endDate
-      ) {
-        return;
-      }
-
-      // Check whether this assignment covers only one date
-      const isSingleDateAssignment =
-        String(roster.Esr_from_date).slice(0, 10) ===
-        String(roster.Esr_to_date).slice(0, 10);
-
-      const currentDate = new Date(startDate);
-
-      while (currentDate <= endDate) {
-        const jsDay = currentDate.getUTCDay();
-
-        // Convert Sunday=0 to Sunday=7
-        // Monday=1 ... Sunday=7
-        const dayNumber = jsDay === 0 ? 7 : jsDay;
-
-        const matchingDays = dayMap.get(dayNumber) || [];
-
-        /*
-         * IMPORTANT:
-         * If the assignment is for a single date,
-         * include that date even if its weekday
-         * is not configured in ShiftMasterDays.
-         */
-        const daysToReturn =
-          matchingDays.length > 0
-            ? matchingDays
-            : isSingleDateAssignment
-              ? [null]
-              : [];
-
-        daysToReturn.forEach((day) => {
-          const formattedDate = formatDate(currentDate);
-
-          // Actual calendar day name
-          const actualDayName = weekdayMap[dayNumber];
-
-          // Week number within the month
-          const weekNumber = Math.ceil(
-            currentDate.getUTCDate() / 7
-          );
-
-          records.push({
-            ...(day
-              ? day.toJSON
-                ? day.toJSON()
-                : day
-              : {}),
-
-            // Generated date and day name
-            date: formattedDate,
-            dayName: actualDayName,
-
-            // Employee assignment details
-            Esr_pr_id: roster.Esr_pr_id,
-            Esr_from_date: roster.Esr_from_date,
-            Esr_to_date: roster.Esr_to_date,
-
-            // Shift details
-            Sm_shift_id: shift.Sm_shift_id,
-            Sm_shift_code: shift.Sm_shift_code,
-            Sm_shift_name: shift.Sm_shift_name,
-            Sm_start_time: shift.Sm_start_time,
-            Sm_end_time: shift.Sm_end_time,
-
-            week: `${weekNumber} Week`,
-          });
-        });
-
-        // Move to next date
-        currentDate.setUTCDate(
-          currentDate.getUTCDate() + 1
-        );
-      }
-    });
-
-    // Sort records by actual date
-    records.sort((a, b) => {
-      const dateA = a.date.split("-").reverse().join("-");
-      const dateB = b.date.split("-").reverse().join("-");
-
-      return dateA.localeCompare(dateB);
-    });
-
-    // Pagination
     const pagination = getPagination(req);
 
-    const totalRecords = records.length;
+    const options = {
+      where,
+      order: [["esrd_date", "ASC"], ["esrd_id", "ASC"]],
+    };
 
-    const paginatedRecords = pagination.isPaginated
-      ? records.slice(
-          pagination.offset,
-          pagination.offset + pagination.limit
-        )
-      : records;
+    if (pagination.isPaginated) {
+      options.limit = pagination.limit;
+      options.offset = pagination.offset;
+    }
+
+    const result = await EmployeeShiftRosterDays.findAndCountAll(options);
+
+    const records = result.rows.map((row) => {
+      const day = row.toJSON();
+      const dayOfMonth = Number(String(day.esrd_date).slice(8, 10));
+
+      return {
+        ...day,
+        date: formatDDMMYYYY(day.esrd_date),
+        dayName: day.esrd_day_name,
+        week: `${Math.ceil(dayOfMonth / 7)} Week`,
+        ...getMonthWeekInfo(day.esrd_date),
+        Sm_shift_id: shift.Sm_shift_id,
+        Sm_shift_code: shift.Sm_shift_code,
+        Sm_shift_name: shift.Sm_shift_name,
+        Sm_start_time: shift.Sm_start_time,
+        Sm_end_time: shift.Sm_end_time,
+      };
+    });
 
     return res.status(200).json({
       success: true,
       message: "Assigned shift days fetched successfully.",
-      records: paginatedRecords,
-      totalRecords,
-      page: pagination.page,
-      perPage: pagination.perPage,
-      totalPages: pagination.isPaginated
-        ? Math.ceil(totalRecords / pagination.perPage)
-        : 1,
+      ...buildPaginationResponse(records, result.count, pagination),
     });
-
   } catch (error) {
     console.error("getShiftDays error:", error);
 
-    return res.status(500).json({
+    return res.status(error.status || 500).json({
       success: false,
       message: "Failed to fetch assigned shift days.",
       error: error.message,
@@ -1007,73 +735,52 @@ exports.getShiftDays = async (req, res) => {
 };
 
 exports.updateShiftDays = async (req, res) => {
+  const transaction = await sequelize.transaction();
+
   try {
     const userId = getUserId(req);
     const { shiftId } = req.params;
     const { days } = req.body;
 
-    if (!Array.isArray(days)) {
-      return res.status(400).json({
-        success: false,
-        message: "days must be an array.",
-      });
-    }
+    validateDays(days);
 
-    const shift = await ShiftMaster.findByPk(shiftId);
-
-    if (!shift) {
-      return res.status(404).json({
-        success: false,
-        message: "Shift not found.",
-      });
-    }
+    const shift = await ShiftMaster.findByPk(shiftId, { transaction });
+    if (!shift) throw httpError(404, "Shift not found.");
 
     for (const day of days) {
-      if (
-        day.Smd_day_of_week === undefined ||
-        day.Smd_day_of_week === null ||
-        !day.Smd_day_name ||
-        !day.Smd_attendance_status_id
-      ) {
-        return res.status(400).json({
-          success: false,
-          message:
-            "Smd_day_of_week, Smd_day_name and Smd_attendance_status_id are required.",
-        });
-      }
-
       const existing = await ShiftMasterDays.findOne({
         where: {
           Smd_shift_id: shiftId,
-          Smd_day_of_week: day.Smd_day_of_week,
+          Smd_day_of_week: Number(day.Smd_day_of_week),
         },
+        transaction,
       });
 
+      const values = {
+        Smd_day_name: day.Smd_day_name,
+        Smd_attendance_status_id: Number(day.Smd_attendance_status_id),
+        Smd_IsActive: day.Smd_IsActive === undefined ? true : day.Smd_IsActive,
+      };
+
       if (existing) {
-        await existing.update({
-          Smd_day_name: day.Smd_day_name,
-          Smd_attendance_status_id: day.Smd_attendance_status_id,
-          Smd_UpdatedBy: userId,
-          Smd_IsActive:
-            day.Smd_IsActive === undefined ? true : day.Smd_IsActive,
-        });
+        await existing.update({ ...values, Smd_UpdatedBy: userId }, { transaction });
       } else {
-        await ShiftMasterDays.create({
-          Smd_shift_id: shiftId,
-          Smd_day_of_week: day.Smd_day_of_week,
-          Smd_day_name: day.Smd_day_name,
-          Smd_attendance_status_id: day.Smd_attendance_status_id,
-          Smd_CreatedBy: userId,
-          Smd_IsActive:
-            day.Smd_IsActive === undefined ? true : day.Smd_IsActive,
-        });
+        await ShiftMasterDays.create(
+          {
+            ...values,
+            Smd_shift_id: shiftId,
+            Smd_day_of_week: Number(day.Smd_day_of_week),
+            Smd_CreatedBy: userId,
+          },
+          { transaction }
+        );
       }
     }
 
+    await transaction.commit();
+
     const updatedDays = await ShiftMasterDays.findAll({
-      where: {
-        Smd_shift_id: shiftId,
-      },
+      where: { Smd_shift_id: shiftId },
       order: [["Smd_shift_day_id", "DESC"]],
     });
 
@@ -1085,9 +792,11 @@ exports.updateShiftDays = async (req, res) => {
       data: result,
     });
   } catch (error) {
-    console.error(error);
+    if (!transaction.finished) await transaction.rollback();
 
-    return res.status(500).json({
+    console.error("updateShiftDays error:", error);
+
+    return res.status(error.status || 500).json({
       success: false,
       message: "Failed to update shift days.",
       error: error.message,
@@ -1097,31 +806,16 @@ exports.updateShiftDays = async (req, res) => {
 
 exports.deleteShiftDay = async (req, res) => {
   try {
-    console.log("DELETE URL:", req.originalUrl);
-    console.log("DELETE PARAMS:", req.params);
-
     const userId = getUserId(req);
-
-    // Support both parameter naming conventions
     const shift_id = req.params.shift_id || req.params.shiftId;
-    const dayId = req.params.dayId;
+    const { dayId } = req.params;
 
     if (!shift_id || !dayId) {
-      return res.status(400).json({
-        success: false,
-        message: "Shift ID and Shift Day ID are required.",
-        receivedParams: req.params,
-      });
+      throw httpError(400, "Shift ID and Shift Day ID are required.");
     }
 
     const shift = await ShiftMaster.findByPk(shift_id);
-
-    if (!shift) {
-      return res.status(404).json({
-        success: false,
-        message: "Shift not found.",
-      });
-    }
+    if (!shift) throw httpError(404, "Shift not found.");
 
     const shiftDay = await ShiftMasterDays.findOne({
       where: {
@@ -1129,19 +823,10 @@ exports.deleteShiftDay = async (req, res) => {
         Smd_shift_id: shift_id,
       },
     });
-
-    if (!shiftDay) {
-      return res.status(404).json({
-        success: false,
-        message: "Shift day record not found.",
-      });
-    }
+    if (!shiftDay) throw httpError(404, "Shift day record not found.");
 
     if (!shiftDay.Smd_IsActive) {
-      return res.status(400).json({
-        success: false,
-        message: "Shift day is already inactive.",
-      });
+      throw httpError(400, "Shift day is already inactive.");
     }
 
     await shiftDay.update({
@@ -1161,7 +846,7 @@ exports.deleteShiftDay = async (req, res) => {
   } catch (error) {
     console.error("deleteShiftDay error:", error);
 
-    return res.status(500).json({
+    return res.status(error.status || 500).json({
       success: false,
       message: "Failed to delete shift day.",
       error: error.message,
@@ -1169,261 +854,29 @@ exports.deleteShiftDay = async (req, res) => {
   }
 };
 
-exports.updateEmployeeShiftForDate = async (req, res) => {
-  let transaction;
 
+
+exports.updateEmployeeShiftForDate = async (req, res) => {
   try {
-    const userId = getUserId(req);
     const { pr_id, date, shift_id } = req.body;
 
-    // 1. Validate employee ID
-    if (!pr_id) {
-      return res.status(400).json({
-        success: false,
-        message: "Employee ID (pr_id) is required.",
-      });
-    }
-
-    // 2. Validate shift ID
-    if (!shift_id) {
-      return res.status(400).json({
-        success: false,
-        message: "Shift ID is required.",
-      });
-    }
-
-    // 3. Validate date
-    if (!date) {
-      return res.status(400).json({
-        success: false,
-        message: "Date is required.",
-      });
-    }
-
-    // 4. Validate date format (YYYY-MM-DD)
-    const isValidDate = (value) => {
-      if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
-        return false;
-      }
-
-      const parsedDate = new Date(`${value}T00:00:00.000Z`);
-
-      return (
-        !Number.isNaN(parsedDate.getTime()) &&
-        parsedDate.toISOString().slice(0, 10) === value
-      );
-    };
-
-    if (!isValidDate(date)) {
-      return res.status(400).json({
-        success: false,
-        message: "Date format must be YYYY-MM-DD.",
-      });
-    }
-
-    // 5. Check whether selected shift exists
-    const shift = await ShiftMaster.findByPk(shift_id);
-
-    if (!shift) {
-      return res.status(404).json({
-        success: false,
-        message: "Shift not found.",
-      });
-    }
-
-    // 6. Start transaction
-    transaction = await ShiftMaster.sequelize.transaction();
-
-    // 7. Find active employee assignment covering selected date
-    const assignments = await EmployeeShiftRoster.findAll({
-      where: {
-        Esr_pr_id: pr_id,
-        Esr_IsActive: true,
-        Esr_from_date: {
-          [Op.lte]: date,
-        },
-        Esr_to_date: {
-          [Op.gte]: date,
-        },
-      },
-      order: [["Esr_from_date", "ASC"]],
-      transaction,
-      lock: transaction.LOCK.UPDATE,
+    const result = await applyShiftRange({
+      pr_id,
+      shift_id: shift_id ?? null,
+      from: date,
+      to: date,
+      userId: getUserId(req),
     });
 
-    // 8. Check assignment availability
-    if (!assignments.length) {
-      await transaction.rollback();
-
-      return res.status(404).json({
-        success: false,
-        message:
-          "No active shift assignment found for this employee on this date.",
-      });
-    }
-
-    if (assignments.length > 1) {
-      await transaction.rollback();
-
-      return res.status(409).json({
-        success: false,
-        message:
-          "Multiple active shift assignments found for this date.",
-      });
-    }
-
-    const assignment = assignments[0];
-
-    // 9. Get original assignment details
-    const originalFrom = String(assignment.Esr_from_date).slice(0, 10);
-    const originalTo = String(assignment.Esr_to_date).slice(0, 10);
-
-    // FIX: Correct variable name
-    const originalShiftId = assignment.Esr_shift_id;
-
-    // 10. Check whether the selected shift is already assigned
-    if (Number(originalShiftId) === Number(shift_id)) {
-      await transaction.rollback();
-
-      return res.status(200).json({
-        success: true,
-        message: "Selected shift is already assigned for this date.",
-      });
-    }
-
-    // 11. Date helper
-    const addDays = (value, days) => {
-      const d = new Date(`${value}T00:00:00.000Z`);
-      d.setUTCDate(d.getUTCDate() + days);
-
-      return d.toISOString().slice(0, 10);
-    };
-
-    const previousDate = addDays(date, -1);
-    const nextDate = addDays(date, 1);
-
-    // 12. Create new employee shift assignment
-    const createAssignment = async (fromDate, toDate, newShiftId) => {
-      return EmployeeShiftRoster.create(
-        {
-          Esr_pr_id: pr_id,
-          Esr_shift_id: newShiftId,
-          Esr_from_date: fromDate,
-          Esr_to_date: toDate,
-          Esr_IsActive: true,
-          Esr_CreatedBy: userId,
-        },
-        { transaction }
-      );
-    };
-
-    // 13. Determine whether selected date is in the middle,
-    // first date, last date, or the only date.
-    const hasPrevious = originalFrom < date;
-    const hasNext = originalTo > date;
-
-    // CASE 1: Selected date is in the middle
-    if (hasPrevious && hasNext) {
-      // Original shift before selected date
-      await assignment.update(
-        {
-          Esr_to_date: previousDate,
-          Esr_UpdatedBy: userId,
-        },
-        { transaction }
-      );
-
-      // Original shift after selected date
-      await createAssignment(
-        nextDate,
-        originalTo,
-        originalShiftId
-      );
-
-      // New shift only on selected date
-      await createAssignment(
-        date,
-        date,
-        shift_id
-      );
-    }
-
-    // CASE 2: Selected date is the last date
-    else if (hasPrevious) {
-      await assignment.update(
-        {
-          Esr_to_date: previousDate,
-          Esr_UpdatedBy: userId,
-        },
-        { transaction }
-      );
-
-      await createAssignment(
-        date,
-        date,
-        shift_id
-      );
-    }
-
-    // CASE 3: Selected date is the first date
-    else if (hasNext) {
-      await assignment.update(
-        {
-          Esr_from_date: nextDate,
-          Esr_UpdatedBy: userId,
-        },
-        { transaction }
-      );
-
-      await createAssignment(
-        date,
-        date,
-        shift_id
-      );
-    }
-
-    // CASE 4: Assignment contains only selected date
-    else {
-      await assignment.update(
-        {
-          Esr_shift_id: shift_id,
-          Esr_UpdatedBy: userId,
-        },
-        { transaction }
-      );
-    }
-
-    // 14. Commit transaction
-    await transaction.commit();
-
-    // 15. Fetch updated employee assignments
-    const updatedAssignments = await EmployeeShiftRoster.findAll({
-      where: {
-        Esr_pr_id: pr_id,
-        Esr_IsActive: true,
-      },
-      order: [["Esr_from_date", "ASC"]],
-    });
-
-    // 16. Attach audit details
-    const records = await attachAuditDetails(updatedAssignments);
-
-    // 17. Success response
     return res.status(200).json({
       success: true,
-      message: "Employee shift updated successfully.",
-      records,
-      totalRecords: records.length,
+      message: "Employee shift updated for the selected date.",
+      data: result,
     });
   } catch (error) {
-    // Rollback if transaction is still active
-    if (transaction && !transaction.finished) {
-      await transaction.rollback();
-    }
-
     console.error("updateEmployeeShiftForDate error:", error);
 
-    return res.status(500).json({
+    return res.status(error.status || 500).json({
       success: false,
       message: "Failed to update employee shift.",
       error: error.message,
@@ -1431,12 +884,16 @@ exports.updateEmployeeShiftForDate = async (req, res) => {
   }
 };
 
+// =====================================================
+// BREAKS
+// =====================================================
 
 exports.createBreak = async (req, res) => {
+  const transaction = await sequelize.transaction();
+
   try {
     const userId = getUserId(req);
     const { shiftId } = req.params;
-
     const {
       Smb_break_name,
       Smb_start_time,
@@ -1444,32 +901,34 @@ exports.createBreak = async (req, res) => {
       Smb_is_paid = true,
     } = req.body;
 
-    const shift = await ShiftMaster.findByPk(shiftId);
+    const shift = await ShiftMaster.findByPk(shiftId, { transaction });
+    if (!shift) throw httpError(404, "Shift not found.");
 
-    if (!shift) {
-      return res.status(404).json({
-        success: false,
-        message: "Shift not found.",
-      });
-    }
-
-    if (!Smb_break_name || !Smb_start_time || !Smb_end_time) {
-      return res.status(400).json({
-        success: false,
-        message:
-          "Smb_break_name, Smb_start_time and Smb_end_time are required.",
-      });
-    }
-
-    const breakRecord = await ShiftMasterBreaks.create({
-      Smb_shift_id: shiftId,
-      Smb_break_name,
-      Smb_start_time,
-      Smb_end_time,
-      Smb_is_paid,
-      Smb_CreatedBy: userId,
-      Smb_IsActive: true,
+    const existing = await ShiftMasterBreaks.findAll({
+      where: { Smb_shift_id: shiftId, Smb_IsActive: true },
+      raw: true,
+      transaction,
     });
+
+    validateBreaks(
+      [...existing, { Smb_break_name, Smb_start_time, Smb_end_time }],
+      shiftWindow(shift)
+    );
+
+    const breakRecord = await ShiftMasterBreaks.create(
+      {
+        Smb_shift_id: shiftId,
+        Smb_break_name,
+        Smb_start_time,
+        Smb_end_time,
+        Smb_is_paid,
+        Smb_CreatedBy: userId,
+        Smb_IsActive: true,
+      },
+      { transaction }
+    );
+
+    await transaction.commit();
 
     const result = await attachAuditDetails(breakRecord);
 
@@ -1479,9 +938,11 @@ exports.createBreak = async (req, res) => {
       data: result,
     });
   } catch (error) {
-    console.error(error);
+    if (!transaction.finished) await transaction.rollback();
 
-    return res.status(500).json({
+    console.error("createBreak error:", error);
+
+    return res.status(error.status || 500).json({
       success: false,
       message: "Failed to create break.",
       error: error.message,
@@ -1495,9 +956,7 @@ exports.getBreaks = async (req, res) => {
     const pagination = getPagination(req);
 
     const options = {
-      where: {
-        Smb_shift_id: shiftId,
-      },
+      where: { Smb_shift_id: shiftId, Smb_IsActive: true },
       order: [["Smb_shift_break_id", "DESC"]],
     };
 
@@ -1507,7 +966,6 @@ exports.getBreaks = async (req, res) => {
     }
 
     const result = await ShiftMasterBreaks.findAndCountAll(options);
-
     const records = await attachAuditDetails(result.rows);
 
     return res.status(200).json({
@@ -1515,7 +973,7 @@ exports.getBreaks = async (req, res) => {
       ...buildPaginationResponse(records, result.count, pagination),
     });
   } catch (error) {
-    console.error(error);
+    console.error("getBreaks error:", error);
 
     return res.status(500).json({
       success: false,
@@ -1526,40 +984,48 @@ exports.getBreaks = async (req, res) => {
 };
 
 exports.updateBreak = async (req, res) => {
+  const transaction = await sequelize.transaction();
+
   try {
     const userId = getUserId(req);
     const { id } = req.params;
 
-    const breakRecord = await ShiftMasterBreaks.findByPk(id);
+    const breakRecord = await ShiftMasterBreaks.findByPk(id, { transaction });
+    if (!breakRecord) throw httpError(404, "Break not found.");
 
-    if (!breakRecord) {
-      return res.status(404).json({
-        success: false,
-        message: "Break not found.",
-      });
-    }
+    const shift = await ShiftMaster.findByPk(breakRecord.Smb_shift_id, { transaction });
+    if (!shift) throw httpError(404, "Shift not found.");
 
-    const { Smb_break_name, Smb_start_time, Smb_end_time, Smb_is_paid } =
-      req.body;
+    const { Smb_break_name, Smb_start_time, Smb_end_time, Smb_is_paid } = req.body;
 
-    const updateData = {};
+    const merged = {
+      Smb_break_name: Smb_break_name ?? breakRecord.Smb_break_name,
+      Smb_start_time: Smb_start_time ?? breakRecord.Smb_start_time,
+      Smb_end_time: Smb_end_time ?? breakRecord.Smb_end_time,
+    };
 
-    if (Smb_break_name !== undefined)
-      updateData.Smb_break_name = Smb_break_name;
+    const others = await ShiftMasterBreaks.findAll({
+      where: {
+        Smb_shift_id: breakRecord.Smb_shift_id,
+        Smb_IsActive: true,
+        Smb_shift_break_id: { [Op.ne]: id },
+      },
+      raw: true,
+      transaction,
+    });
 
-    if (Smb_start_time !== undefined)
-      updateData.Smb_start_time = Smb_start_time;
+    validateBreaks([...others, merged], shiftWindow(shift));
 
+    const updateData = { Smb_UpdatedBy: userId };
+    if (Smb_break_name !== undefined) updateData.Smb_break_name = Smb_break_name;
+    if (Smb_start_time !== undefined) updateData.Smb_start_time = Smb_start_time;
     if (Smb_end_time !== undefined) updateData.Smb_end_time = Smb_end_time;
-
     if (Smb_is_paid !== undefined) updateData.Smb_is_paid = Smb_is_paid;
 
-    updateData.Smb_UpdatedBy = userId;
-
-    await breakRecord.update(updateData);
+    await breakRecord.update(updateData, { transaction });
+    await transaction.commit();
 
     const updatedBreak = await ShiftMasterBreaks.findByPk(id);
-
     const result = await attachAuditDetails(updatedBreak);
 
     return res.status(200).json({
@@ -1568,9 +1034,11 @@ exports.updateBreak = async (req, res) => {
       data: result,
     });
   } catch (error) {
-    console.error(error);
+    if (!transaction.finished) await transaction.rollback();
 
-    return res.status(500).json({
+    console.error("updateBreak error:", error);
+
+    return res.status(error.status || 500).json({
       success: false,
       message: "Failed to update break.",
       error: error.message,
@@ -1584,13 +1052,7 @@ exports.deleteBreak = async (req, res) => {
     const { id } = req.params;
 
     const breakRecord = await ShiftMasterBreaks.findByPk(id);
-
-    if (!breakRecord) {
-      return res.status(404).json({
-        success: false,
-        message: "Break not found.",
-      });
-    }
+    if (!breakRecord) throw httpError(404, "Break not found.");
 
     await breakRecord.update({
       Smb_IsActive: false,
@@ -1602,9 +1064,9 @@ exports.deleteBreak = async (req, res) => {
       message: "Break deleted successfully.",
     });
   } catch (error) {
-    console.error(error);
+    console.error("deleteBreak error:", error);
 
-    return res.status(500).json({
+    return res.status(error.status || 500).json({
       success: false,
       message: "Failed to delete break.",
       error: error.message,
