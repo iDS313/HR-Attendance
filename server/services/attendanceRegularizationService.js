@@ -719,10 +719,16 @@ async function raiseRequest(payload) {
     });
 
     if (organization && organization.or_reporting_to_id) {
-      const manager = await db.Organizations.findOne({
+      let manager = await db.Organizations.findOne({
         where: { or_id: organization.or_reporting_to_id },
         transaction: t,
       });
+      if (!manager) {
+        manager = await db.Organizations.findOne({
+          where: { pr_id: organization.or_reporting_to_id },
+          transaction: t,
+        });
+      }
       managerId = manager ? Number(manager.pr_id) : null;
     }
 

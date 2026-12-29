@@ -206,9 +206,19 @@ async function getManagerOrganization(org, transaction) {
   if (ref === null || ref === undefined) return null;
 
   if (CONFIG.REPORTING_TO_REFERENCES === "OR_ID") {
-    return db.Organizations.findOne({ where: { or_id: Number(ref) }, transaction });
+    const byOrId = await db.Organizations.findOne({
+      where: { or_id: Number(ref) },
+      transaction,
+    });
+    if (byOrId) return byOrId;
+
+    return getOrganizationByPrId(ref, transaction);
   }
-  return getOrganizationByPrId(ref, transaction);
+
+  const byPrId = await getOrganizationByPrId(ref, transaction);
+  if (byPrId) return byPrId;
+
+  return db.Organizations.findOne({ where: { or_id: Number(ref) }, transaction });
 }
 
 /**
@@ -374,7 +384,27 @@ async function resolveApprovers(step, ctx) {
     ? resolved
     : resolved.filter((id) => id !== ctx.employeePrId);
 
-  return { approverPrIds, selfExcluded: resolved.length > approverPrIds.length };
+  let topLevelEmployee = false;
+  if (
+    typeCode === APPROVER_TYPE.REPORTING_LEVEL &&
+    !approverPrIds.length &&
+    !resolved.length
+  ) {
+    const { employee, chain } = await ctx.getChain();
+    const reportingTo = employee?.or_reporting_to_id;
+    topLevelEmployee =
+      chain.length === 0 &&
+      reportingTo !== null &&
+      reportingTo !== undefined &&
+      (Number(reportingTo) === Number(employee.or_id) ||
+        Number(reportingTo) === Number(employee.pr_id));
+  }
+
+  return {
+    approverPrIds,
+    selfExcluded: resolved.length > approverPrIds.length,
+    topLevelEmployee,
+  };
 }
 
 function describeStep(step) {
@@ -406,7 +436,11 @@ async function resolveWorkflowApprovers(steps, employeePrId, transaction) {
     const resolved = await resolveApprovers(step, ctx);
     results.push({ step, ...resolved });
 
-    if (!resolved.approverPrIds.length && step.is_mandatory) {
+    if (
+      !resolved.approverPrIds.length &&
+      step.is_mandatory &&
+      !resolved.topLevelEmployee
+    ) {
       problems.push({
         stepId: Number(step.id),
         stepName: step.step_name,
