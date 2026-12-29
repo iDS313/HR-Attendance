@@ -5,11 +5,24 @@
   <title>Attendance Report</title>
   <style>
     @media screen and (max-width: 600px) {
-      .main-content { padding: 10px !important; }
-      .header-title { font-size: 18px !important; display: block !important; }
-      .header-time { display: block !important; border-left: none !important; padding-left: 0 !important; margin-top: 5px; }
-      /* Allow table to be scrollable if it exceeds screen width */
-      .table-container { overflow-x: auto !important; width: 100% !important; }
+      .main-content {padding: 10px !important; }
+
+      .header-title {
+        font-size: 18px !important;
+        display: block !important;
+      }
+
+      .header-time {
+        display: block !important;
+        border-left: none !important;
+        padding-left: 0 !important;
+        margin-top: 5px;
+      }
+
+      .table-container {
+        overflow-x: auto !important;
+        width: 100% !important;
+      }
     }
   </style>
 </head>
@@ -17,31 +30,122 @@
   <table role="presentation" width="100%" cellspacing="0" cellpadding="0" border="0">
     <tr>
       <td align="center" style="padding: 20px 0;" class="main-content">
-        <div style="max-width: 900px; width: 95%;padding: 25px; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); margin: 0 auto; text-align: left;">
-          
-          <p style="font-family: Arial, sans-serif; font-size: 14px; color: #555; margin-bottom: 20px;">Hello Admin,</p>
+        <div style="
+          max-width: 1100px;
+          width: 95%;
+          padding: 25px;
+          border-radius: 8px;
+          box-shadow: 0 2px 4px rgba(0,0,0,0.1);
+          margin: 0 auto;
+          text-align: left;
+        ">
 
-          <div style="margin-bottom: 20px; border-bottom: 2px solid #f2f2f2; padding-bottom: 10px;">
-            <h2 class="header-title" style="font-family: Arial, sans-serif; color: #333; margin: 0; font-size: 22px;">
+          <p style="
+            font-family: Arial, sans-serif;
+            font-size: 14px;
+            color: #555;
+            margin-bottom: 20px;
+          ">
+            Hello Admin,
+          </p>
+
+          <!-- Report Header -->
+          <div style="
+            margin-bottom: 20px;
+            border-bottom: 2px solid #f2f2f2;
+            padding-bottom: 10px;
+          ">
+
+            <h2 class="header-title" style="
+              font-family: Arial, sans-serif;
+              color: #333;
+              margin: 0;
+              font-size: 22px;
+            ">
+
               Attendance Report
-           
-                <span class="header-time" style="color: #666; font-size: 13px; font-weight: normal; vertical-align: middle; border-left: 1px solid #ccc; padding-left: 10px; margin-left: 10px;">
-                  Generated on <strong>{{date}}</strong> at <strong>{{time}}</strong>
-                </span>
+
+              <span class="header-time" style="
+                color: #666;
+                font-size: 13px;
+                font-weight: normal;
+                vertical-align: middle;
+                border-left: 1px solid #ccc;
+                padding-left: 10px;
+                margin-left: 10px;
+              ">
+                Generated on
+                <strong>{{date}}</strong>
+                at
+                <strong>{{time}}</strong>
+              </span>
+
             </h2>
+
           </div>
 
-          <div class="table-container">
-            <table cellspacing="0" cellpadding="0" border="0" style="width: auto; border-collapse: collapse; font-family: Arial, sans-serif; font-size: 13px;">
+          <!-- Attendance Table -->
+          <div class="table-container" style="width:100%; overflow-x:auto;">
+
+            <table
+              cellspacing="0"
+              cellpadding="0"
+              border="0"
+              style="
+                width:100%;
+                border-collapse:collapse;
+                font-family:Arial,sans-serif;
+                font-size:13px;
+              "
+            >
+
               <thead>
-                <tr>
-                  <th style="padding: 12px 10px; border: 1px solid #dee2e6; text-align: left; color: #495057; white-space: nowrap;">Emp ID</th>
-                  <th style="padding: 12px 10px; border: 1px solid #dee2e6; text-align: left; color: #495057; white-space: nowrap;">Name</th>
-                  <th style="padding: 12px 10px; border: 1px solid #dee2e6; text-align: center; color: #495057; white-space: nowrap;">Date</th>
-                  <th style="padding: 12px 10px; border: 1px solid #dee2e6; text-align: center; color: #495057; white-space: nowrap;">In</th>
-                  <th style="padding: 12px 10px; border: 1px solid #dee2e6; text-align: center; color: #495057; white-space: nowrap;">Out</th>
-                  <th style="padding: 12px 10px; border: 1px solid #dee2e6; text-align: center; color: #495057; white-space: nowrap;">Duration</th>
-                  <th style="padding: 12px 10px; border: 1px solid #dee2e6; text-align: center; color: #495057; white-space: nowrap;">Status</th>
+                <tr style="background-color:#f8f9fa;">
+
+                  <th style="padding:12px 10px;border:1px solid #dee2e6;text-align:left;color:#495057;white-space:nowrap;">
+                    Emp ID
+                  </th>
+
+                  <th style="padding:12px 10px;border:1px solid #dee2e6;text-align:left;color:#495057;white-space:nowrap;">
+                    Name
+                  </th>
+
+                  <th style="padding:12px 10px;border:1px solid #dee2e6;text-align:center;color:#495057;white-space:nowrap;">
+                    Date
+                  </th>
+
+                  <!-- Shift Details -->
+
+                  <th style="padding:12px 10px;border:1px solid #dee2e6;text-align:left;color:#495057;white-space:nowrap;">
+                    Shift Name
+                  </th>
+
+                  <th style="padding:12px 10px;border:1px solid #dee2e6;text-align:center;color:#495057;white-space:nowrap;">
+                    Shift Start Time
+                  </th>
+
+                  <th style="padding:12px 10px;border:1px solid #dee2e6;text-align:center;color:#495057;white-space:nowrap;">
+                    Shift End Time
+                  </th>
+
+                  <!-- Punch Details -->
+
+                  <th style="padding:12px 10px;border:1px solid #dee2e6;text-align:center;color:#495057;white-space:nowrap;">
+                    In
+                  </th>
+
+                  <th style="padding:12px 10px;border:1px solid #dee2e6;text-align:center;color:#495057;white-space:nowrap;">
+                    Out
+                  </th>
+
+                  <th style="padding:12px 10px;border:1px solid #dee2e6;text-align:center;color:#495057;white-space:nowrap;">
+                    Duration
+                  </th>
+
+                  <th style="padding:12px 10px;border:1px solid #dee2e6;text-align:center;color:#495057;white-space:nowrap;">
+                    Status
+                  </th>
+
                 </tr>
               </thead>
               <tbody>
@@ -50,14 +154,28 @@
             </table>
           </div>
 
-          <p style="margin-top: 30px; font-family: Arial, sans-serif; font-size: 14px; color: #333; line-height: 1.5;">
+          <!-- Footer -->
+          <p style="
+            margin-top:30px;
+            font-family:Arial,sans-serif;
+            font-size:14px;
+            color:#333;
+            line-height:1.5;
+          ">
+
             Best Regards,<br>
-            <strong style="color: #000;">HR Technical</strong>
+
+            <strong style="color:#000;">
+              HR Technical
+            </strong>
+
           </p>
 
         </div>
+
       </td>
     </tr>
   </table>
+
 </body>
 </html>

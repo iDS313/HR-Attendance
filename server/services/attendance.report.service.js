@@ -94,34 +94,101 @@ function buildEmployeeRowsHtml(rows) {
 
 async function fetchTodayAttendanceRows(client) {
   const result = await client.query(`
-   SELECT
-  da.emp_id,
+    SELECT
+      da.emp_id,
 
-  TRIM(
-    CONCAT_WS(' ', p.pr_first_name, p.pr_last_name)
-  ) AS emp_name,
+      TRIM(
+        CONCAT_WS(' ', p.pr_first_name, p.pr_last_name)
+      ) AS emp_name,
 
-  da.attendance_date,
-  da.punch_in,
-  da.punch_out,
-  da.total_hours,
-  st.status_name
+      da.attendance_date,
+      da.punch_in,
+      da.punch_out,
+      da.total_hours,
 
-FROM public.daily_attendance da
+      st.status_name,
 
-LEFT JOIN public.organizations o
-  ON TRIM(o.or_emp_id) = da.emp_id
+      -- Shift name
+      COALESCE(
+        sm.sm_shift_name,
+        'Default Shift'
+      ) AS shift_name,
 
-LEFT JOIN public.personal p
-  ON p.pr_id = o.pr_id
+      -- Shift start time (AM/PM)
+      TO_CHAR(
+        COALESCE(sm.sm_start_time, defaults.start_time),
+        'HH12:MI AM'
+      ) AS shift_start_time,
 
-LEFT JOIN public.attendence_status st
-  ON st.id = da.status_id
+      -- Shift end time (AM/PM)
+      TO_CHAR(
+        COALESCE(sm.sm_end_time, defaults.end_time),
+        'HH12:MI AM'
+      ) AS shift_end_time
 
-WHERE da.attendance_date =
+    FROM public.daily_attendance da
+
+    LEFT JOIN public.organizations o
+      ON TRIM(o.or_emp_id) = TRIM(da.emp_id)
+
+    LEFT JOIN public.personal p
+      ON p.pr_id = o.pr_id
+
+    LEFT JOIN public.attendence_status st
+      ON st.id = da.status_id
+
+    -- Latest active employee shift roster
+    LEFT JOIN LATERAL (
+      SELECT r.esr_shift_id
+      FROM public.employee_shift_roster r
+      WHERE r.esr_pr_id = o.pr_id
+        AND r.esr_isactive = TRUE
+        AND r.esr_effective_from <= da.attendance_date
+        AND (
+          r.esr_effective_to IS NULL
+          OR r.esr_effective_to >= da.attendance_date
+        )
+      ORDER BY
+        r.esr_effective_from DESC,
+        r.esr_roster_id DESC
+      LIMIT 1
+    ) r ON TRUE
+
+    -- Active shift master
+    LEFT JOIN public.shift_master sm
+      ON sm.sm_shift_id = r.esr_shift_id
+     AND sm.sm_isactive = TRUE
+
+    -- Default attendance settings
+    LEFT JOIN LATERAL (
+      SELECT
+        COALESCE(
+          wr.start_time,
+          cfg.office_start_time
+        ) AS start_time,
+
+        COALESCE(
+          wr.end_time,
+          cfg.office_end_time
+        ) AS end_time
+
+      FROM public.attendance_settings cfg
+
+      LEFT JOIN public.attendance_weekly_rules wr
+        ON wr.attendance_setting_id = cfg.id
+       AND wr.day_of_week =
+           EXTRACT(ISODOW FROM da.attendance_date)::INTEGER
+
+      WHERE cfg.is_active = TRUE
+      ORDER BY cfg.id DESC
+      LIMIT 1
+    ) defaults ON TRUE
+
+    WHERE da.attendance_date =
       (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::DATE
 
-ORDER BY da.emp_id
+      AND da.is_current = TRUE
+    ORDER BY da.emp_id
   `);
 
   return result.rows;
