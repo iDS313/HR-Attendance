@@ -498,21 +498,14 @@ router.get("/all-attendance", auth, async (req, res) => {
 
 router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
   try {
-    const {
-      search,
-      page = 1,
-      limit = 10,
-      weekStart,
-      weekEnd,
-      date,
-    } = req.query;
+    const { search, page = 1, limit = 10, weekStart, weekEnd, date } = req.query;
 
-    const pageInt = Math.max(parseInt(page) || 1, 1);
-    const limitInt = Math.max(parseInt(limit) || 10, 1);
+    const pageInt = Math.max(parseInt(page, 10) || 1, 1);
+    const limitInt = Math.max(parseInt(limit, 10) || 10, 1);
     const offset = (pageInt - 1) * limitInt;
+    const statusId = parseInt(req.query.status_id, 10) || null;
 
     const searchTerm = search && search.trim() ? search.trim() : null;
-    const isTimeSearch = !!searchTerm && searchTerm.includes(":");
 
     // =========================================================
     // DATE HELPERS
@@ -520,6 +513,7 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
 
     const DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
     const WEEK_SPAN_DAYS = 7;
+    const MAX_RANGE_DAYS = 31;
 
     const isValidYmd = (value) => {
       if (!DATE_REGEX.test(value)) return false;
@@ -764,13 +758,10 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
           TRIM(wa.emp_id) AS emp_id,
           wa.punch_in,
           wa.punch_out
-
         FROM public.weekly_attendance wa
-
         WHERE wa.attendance_date = $1::DATE
           AND wa.is_current = TRUE
       )
-
       SELECT
         COUNT(a.emp_id) AS total_employees,
         COUNT(CASE WHEN ta.punch_in IS NOT NULL THEN 1 END) AS present,
@@ -850,9 +841,17 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
         sm.sm_grace_out_minutes               AS shift_grace_out_minutes,
         sm.sm_is_overnight                    AS shift_is_overnight
 
-      FROM employees e
+      FROM page_employees pe
 
       CROSS JOIN calendar c
+
+      LEFT JOIN LATERAL (
+        SELECT ui.ui_imagepath
+        FROM public.User_Image ui
+        WHERE ui.pr_id = pe.pr_id
+        ORDER BY ui.ui_id DESC
+        LIMIT 1
+      ) ui ON TRUE
 
       LEFT JOIN public.weekly_attendance wa
         ON TRIM(wa.emp_id) = pe.emp_id
@@ -860,12 +859,9 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
         AND wa.is_current = TRUE
 
       LEFT JOIN public.attendence_status ast
-        ON ast.id = wa.status_id
-
-        AND COALESCE(
-          ast.is_active,
-          TRUE
-        ) = TRUE
+        ON ast.id = COALESCE(wa.status_id, ${absentIdSql})
+        AND c.date_only <= $3::DATE
+        AND COALESCE(ast.is_active, TRUE) = TRUE
 
       LEFT JOIN public.shift_master sm
         ON sm.sm_shift_id = wa.shift_id
@@ -878,6 +874,23 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
     // =========================================================
     // FORMAT HELPERS
     // =========================================================
+
+    const formatSeconds = (seconds) => {
+      const s = Number(seconds) || 0;
+      const h = Math.floor(s / 3600);
+      const m = Math.floor((s % 3600) / 60);
+      return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}`;
+    };
+
+    const formatClock = (value) =>
+      value
+        ? new Date(value).toLocaleTimeString("en-IN", {
+            hour: "2-digit",
+            minute: "2-digit",
+            hour12: true,
+            timeZone: "Asia/Kolkata",
+          })
+        : "-";
 
     const buildShift = (row) =>
       row.shift_id
@@ -925,19 +938,14 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
             ? formatSeconds(row.expected_seconds)
             : "09:00",
         late_arrival: row.late_arrival,
-
         is_late_arrived: row.is_late_arrived,
-
         early_go: row.early_go,
         is_early_gone: row.is_early_gone,
         is_regularized: row.is_regularized,
-
         regularization_id: row.regularization_id,
-
         status_id: row.status_id,
         status: row.status,
         shift_id: row.shift_id || null,
-
         shift: buildShift(row),
         background_color: row.background_color || "#94A3B8",
         font_color: row.font_color || "#FFFFFF",
@@ -956,20 +964,24 @@ router.get("/weekly-attendance", auth, isAdmin, async (req, res) => {
 
     return res.status(200).json({
       success: true,
-
       message: "Weekly attendance fetched successfully",
+      data: [...dayGroups.values()].sort(
+        (a, b) => new Date(b.date) - new Date(a.date),
+      ),
 
       totalItems,
-
+      totalPages: Math.max(1, Math.ceil(totalItems / limitInt)),
       page: pageInt,
-
       limit: limitInt,
 
-      weekStart: fromDate,
+      totalCount,
+      statuses,
 
+      weekStart: fromDate,
       weekEnd: today,
 
       employeeTotals,
+      grandTotalHours: formatSeconds(grandTotalSeconds),
 
       todaySummary,
     });
