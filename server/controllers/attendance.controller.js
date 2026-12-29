@@ -2228,7 +2228,6 @@ exports.getEmployeeAttendanceWithShifts = async (req, res) => {
   try {
     const { emp_id, from_date, to_date } = req.query;
 
-    // Validate required parameters
     if (!emp_id || !from_date || !to_date) {
       return res.status(400).json({
         success: false,
@@ -2236,7 +2235,6 @@ exports.getEmployeeAttendanceWithShifts = async (req, res) => {
       });
     }
 
-    // Validate date format and actual calendar dates
     const isValidDate = (date) =>
       /^\d{4}-\d{2}-\d{2}$/.test(date) &&
       !Number.isNaN(Date.parse(`${date}T00:00:00Z`)) &&
@@ -2306,7 +2304,12 @@ exports.getEmployeeAttendanceWithShifts = async (req, res) => {
 
         COALESCE(ast.status_name, 'Absent') AS status,
 
-        da.shift_id,
+        -- Actual attendance shift takes priority,
+        -- otherwise use the employee's roster shift
+        COALESCE(
+          da.shift_id,
+          roster.esr_shift_id
+        ) AS shift_id,
 
         sm.sm_shift_code AS shift_code,
         sm.sm_shift_name AS shift_name,
@@ -2316,7 +2319,17 @@ exports.getEmployeeAttendanceWithShifts = async (req, res) => {
         sm.sm_half_day_hours AS shift_half_day_hours,
         sm.sm_grace_in_minutes AS shift_grace_in_minutes,
         sm.sm_grace_out_minutes AS shift_grace_out_minutes,
+        sm.sm_half_day_after_minutes AS shift_half_day_after_minutes,
+        sm.sm_early_go_minutes AS shift_early_go_minutes,
         sm.sm_is_overnight AS shift_is_overnight,
+
+        roster.esr_roster_id,
+        roster.esr_assignment_type,
+        roster.esr_effective_from,
+        roster.esr_effective_to,
+
+        roster.smd_attendance_status_id AS scheduled_status_id,
+        scheduled_status.status_name AS scheduled_status,
 
         COALESCE(
           EXTRACT(EPOCH FROM da.total_hours),
@@ -2327,6 +2340,7 @@ exports.getEmployeeAttendanceWithShifts = async (req, res) => {
 
       CROSS JOIN employee e
 
+      -- Actual attendance record for this date
       LEFT JOIN public.daily_attendance da
         ON TRIM(da.emp_id) = TRIM(e.emp_id)
         AND da.attendance_date = d.attendance_date
@@ -2336,8 +2350,52 @@ exports.getEmployeeAttendanceWithShifts = async (req, res) => {
         ON ast.id = da.status_id
         AND COALESCE(ast.is_active, TRUE) = TRUE
 
+      -- Resolve roster shift for each date and weekday
+      LEFT JOIN LATERAL (
+        SELECT
+          esr.esr_roster_id,
+          esr.esr_shift_id,
+          esr.esr_assignment_type,
+          esr.esr_effective_from,
+          esr.esr_effective_to,
+          smd.smd_attendance_status_id
+
+        FROM public.employee_shift_roster esr
+
+        INNER JOIN public.shift_master sm_roster
+          ON sm_roster.sm_shift_id = esr.esr_shift_id
+          AND sm_roster.sm_isactive = TRUE
+
+        INNER JOIN public.shift_master_days smd
+          ON smd.smd_shift_id = esr.esr_shift_id
+          AND smd.smd_day_of_week =
+              EXTRACT(DOW FROM d.attendance_date)::SMALLINT
+          AND smd.smd_isactive = TRUE
+
+        WHERE esr.esr_pr_id = e.pr_id
+          AND esr.esr_isactive = TRUE
+          AND esr.esr_effective_from <= d.attendance_date
+          AND (
+            esr.esr_effective_to IS NULL
+            OR esr.esr_effective_to >= d.attendance_date
+          )
+
+        ORDER BY
+          esr.esr_effective_from DESC,
+          esr.esr_roster_id DESC
+
+        LIMIT 1
+      ) roster ON TRUE
+
+      -- Get shift details from attendance or roster
       LEFT JOIN public.shift_master sm
-        ON sm.sm_shift_id = da.shift_id
+        ON sm.sm_shift_id = COALESCE(
+          da.shift_id,
+          roster.esr_shift_id
+        )
+
+      LEFT JOIN public.attendence_status scheduled_status
+        ON scheduled_status.id = roster.smd_attendance_status_id
 
       ORDER BY d.attendance_date ASC;
     `;
@@ -2379,6 +2437,9 @@ exports.getEmployeeAttendanceWithShifts = async (req, res) => {
         status_id: row.status_id || null,
         status: row.status,
 
+        scheduled_status_id: row.scheduled_status_id || null,
+        scheduled_status: row.scheduled_status || null,
+
         shift_id: row.shift_id || null,
 
         shift: row.shift_id
@@ -2388,11 +2449,26 @@ exports.getEmployeeAttendanceWithShifts = async (req, res) => {
               name: row.shift_name,
               start_time: row.shift_start_time,
               end_time: row.shift_end_time,
-              expected_hours: Number(row.shift_expected_hours),
-              half_day_hours: Number(row.shift_half_day_hours),
+              expected_hours: row.shift_expected_hours
+                ? Number(row.shift_expected_hours)
+                : null,
+              half_day_hours: row.shift_half_day_hours
+                ? Number(row.shift_half_day_hours)
+                : null,
               grace_in_minutes: row.shift_grace_in_minutes,
               grace_out_minutes: row.shift_grace_out_minutes,
+              half_day_after_minutes: row.shift_half_day_after_minutes,
+              early_go_minutes: row.shift_early_go_minutes,
               is_overnight: row.shift_is_overnight,
+            }
+          : null,
+
+        roster: row.esr_roster_id
+          ? {
+              roster_id: row.esr_roster_id,
+              assignment_type: row.esr_assignment_type,
+              effective_from: row.esr_effective_from,
+              effective_to: row.esr_effective_to,
             }
           : null,
       };
