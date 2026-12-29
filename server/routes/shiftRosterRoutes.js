@@ -5,6 +5,12 @@ const auth = require("../middlewares/authMiddleware");
 
 const controller = require("../controllers/shiftRosterController");
 
+const rosterCalendar = require("../controllers/rosterCalendar.controller");
+
+router.get("/employee/:pr_id/calendar", auth, rosterCalendar.getEmployeeCalendar);
+router.put("/employee/:pr_id/range", auth, rosterCalendar.upsertEmployeeShiftRange);
+router.delete("/employee/:pr_id/range", auth, rosterCalendar.clearEmployeeShiftRange);
+
 router.post(
   "/",
   auth,
