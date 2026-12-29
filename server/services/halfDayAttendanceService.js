@@ -18,8 +18,12 @@ const YESTERDAY = `((CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::DATE - 1)`;
 async function linkHalfDayRecords(transaction) {
     const [ids] = await sequelize.query(
         `SELECT
-            MAX(action_status_record_id) FILTER (WHERE LOWER(TRIM(action_status_name)) = 'pending') AS pending_id,
-            MAX(action_status_record_id) FILTER (WHERE LOWER(TRIM(action_status_name)) = 'taken') AS taken_id
+            MAX(action_status_record_id)
+                FILTER (WHERE LOWER(TRIM(action_status_name)) = 'pending') AS pending_id,
+
+            MAX(action_status_record_id)
+                FILTER (WHERE LOWER(TRIM(action_status_name)) = 'request raised') AS taken_id
+
          FROM public.action_status`,
         { type: QueryTypes.SELECT, transaction }
     );
