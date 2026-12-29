@@ -1108,7 +1108,7 @@ exports.discardDraft = async (req, res) => {
 };
 
 /* ================================================================== */
-/* 4. CREATE (hydrates from draft if present, else minimal DRAFT)     */
+/* 4. CREATE (creates an uncalculated DRAFT; Generate calculates it) */
 /*    POST /api/employee-monthly-payroll                              */
 /* ================================================================== */
 
@@ -1133,7 +1133,7 @@ exports.create = async (req, res) => {
 
     const warnings = [];
     let mpId;
-    let usedDraft = false;
+    let hasSavedDraft = false;
 
     await sequelize.transaction(async (t) => {
       await assertNotLocked(prId, year, month, t);
@@ -1147,12 +1147,13 @@ exports.create = async (req, res) => {
       const employee = await Personal.findByPk(prId, { transaction: t });
       if (!employee) throw new ApiError(404, "Employee not found");
 
-      // ---- Draft hydration (optional) ----
+      // ---- Check for a saved draft and prevent duplicate input ----
       const draft = await Draft.findOne({
         where: { pd_pr_id: prId, pd_year: year, pd_month: month },
         transaction: t,
         lock: t.LOCK.UPDATE,
       });
+      hasSavedDraft = !!draft;
 
       if (draft && (req.body.new_adjustments !== undefined || req.body.adjustments !== undefined)) {
         throw new ApiError(400, "A saved draft already exists; do not resend adjustments");
@@ -1164,67 +1165,9 @@ exports.create = async (req, res) => {
       const salaryConfig = await findConfigForMonth(prId, period.from, period.to, t);
       if (!salaryConfig) throw new ApiError(400, "Please configure the employee salary first.");
 
-      if (draft) {
-        // ---------- Hydrate from draft ----------
-        usedDraft = true;
-        const items = await loadConfigItems(salaryConfig.esc_id, t);
-        const att = summaryFromApi(draft.pd_attendance);
-
-        const draftLines = Array.isArray(draft.pd_lines) ? draft.pd_lines : [];
-        const esaIds = draftLines
-          .filter((l) => l.mpd_esa_id !== null && l.mpd_esa_id !== undefined)
-          .map((l) => l.mpd_esa_id);
-
-        // Re-validate adjustments are still PENDING & free
-        const adjRows = esaIds.length
-          ? await loadAdjustmentsByIds(esaIds, prId, month, year, null, t)
-          : [];
-        const acmMap = await loadAdjustmentMap(t);
-
-        const manual = new Map();
-        draftLines
-          .filter((l) => !l.mpd_esa_id && Number(l.mpd_adjustment_amount) !== 0)
-          .forEach((l) => manual.set(up(l.mpd_component_code), {
-            adjustment: Number(l.mpd_adjustment_amount), remarks: l.mpd_remarks,
-          }));
-
-        const lines = [
-          ...buildRegularLines(items, Number(salaryConfig.esc_monthly_ctc), att, manual),
-          ...adjRows.map((a) => adjustmentToLine(a, acmMap)),
-        ];
-        const totals = computeTotals(lines);
-        const bank = await loadBank(prId, t);
-        if (!bank) warnings.push("No bank account found for this employee");
-
-        const payroll = await Payroll.create(
-          {
-            mp_pr_id: prId,
-            mp_esc_id: salaryConfig.esc_id,
-            mp_year: year,
-            mp_month: month,
-            ...headerValues({ config: salaryConfig, att, totals, bank, period }),
-            mp_ps_status: statuses.DRAFT,
-            mp_payment_status: "PENDING",
-            mp_remarks: draft.pd_remarks ?? remarks,
-            mp_created_by: createdBy,
-          },
-          { transaction: t }
-        );
-        mpId = payroll.mp_id;
-
-        await Detail.bulkCreate(
-          lines.map((l) => ({ ...l, mpd_mp_id: mpId })),
-          { transaction: t }
-        );
-        await linkAdjustments(mpId, adjRows.map((a) => a.esa_id), createdBy, t);
-
-        // consume draft
-        await draft.destroy({ transaction: t });
-        return;
-      }
-
-      // ---------- No draft: original direct-create path ----------
-      const adjustmentIds = await createAdjustments(
+      // Keep create separate from calculation. The Generate endpoint calculates
+      // payroll later, while any saved draft remains available.
+      await createAdjustments(
         adjustmentPayload, { prId, month, year, userId: createdBy }, t, adjustmentField
       );
 
@@ -1247,7 +1190,7 @@ exports.create = async (req, res) => {
         { transaction: t }
       );
       mpId = payroll.mp_id;
-      warnings.push("Created as a minimal DRAFT. Call generate to compute lines from live data.");
+      warnings.push("Created as a minimal DRAFT. Call generate to calculate payroll from the configured salary.");
     });
 
     const payroll = await Payroll.findByPk(mpId);
@@ -1255,11 +1198,10 @@ exports.create = async (req, res) => {
 
     return res.status(201).json({
       success: true,
-      message: usedDraft
-        ? "Monthly payroll created from saved draft"
-        : "Monthly payroll record created; generate payroll to calculate it",
-      used_draft: usedDraft,
-      payroll_generated: usedDraft,
+      message: "Monthly payroll record created; generate payroll to calculate it",
+      used_draft: false,
+      has_saved_draft: hasSavedDraft,
+      payroll_generated: false,
       payroll_status: data.status,
       warnings,
       data,

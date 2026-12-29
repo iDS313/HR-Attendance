@@ -1,6 +1,7 @@
 console.log("DB FILE LOADED");
 
-require("dotenv").config();
+const path = require("path");
+require("dotenv").config({ path: path.resolve(__dirname, "..", "..", ".env") });
 const { Pool, types } = require("pg"); // 1. Change Client to Pool
 types.setTypeParser(1082, (value) => value);
 console.log({

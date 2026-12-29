@@ -87,6 +87,15 @@ const buildPayrollSlipPdf = ({
         String(item.mpd_component_type).toUpperCase() === "DEDUCTION"
     );
 
+    // const componentLabel = (item, type) =>
+    //   item.mpd_esa_id !== null && item.mpd_esa_id !== undefined
+    //     ? `Adjustment (${type}): ${item.mpd_component_name || "Adjustment"}`
+    //     : item.mpd_component_name || "—";
+        const componentLabel = (item, type) =>
+      item.mpd_esa_id !== null && item.mpd_esa_id !== undefined
+        ? `${item.mpd_component_name || "Adjustment"}`
+        : item.mpd_component_name || "—";
+
     const maxRows = Math.max(
       earnings.length,
       deductions.length,
@@ -295,7 +304,7 @@ const buildPayrollSlipPdf = ({
 
     // --------------------------------------------------
     // TRANSFER SUMMARY
-    // Amount = Earnings - Deductions + Adjustment
+    // Adjustment lines are already included in earnings and deductions.
     // --------------------------------------------------
 
     const transferTop = infoTop + infoHeight;
@@ -311,15 +320,13 @@ const buildPayrollSlipPdf = ({
     );
 
     const transferColumns = [
-      { label: "Transfer date", value: formatDate(payroll.mp_payment_date), width: 0.11 },
-      { label: "Account No.", value: payroll.mp_account_number || "—", width: 0.14 },
-      { label: "Amount", value: currency(payroll.mp_net_salary), width: 0.12 },
+      { label: "Transfer date", value: formatDate(payroll.mp_payment_date), width: 0.13 },
+      { label: "Account No.", value: payroll.mp_account_number || "—", width: 0.18 },
+      { label: "Amount", value: currency(payroll.mp_net_salary), width: 0.14 },
       { label: "=", value: "=", width: 0.04, symbol: true },
-      { label: "Earnings", value: currency(payroll.mp_total_earnings), width: 0.13 },
+      { label: "Earnings (incl. adj.)", value: currency(payroll.mp_total_earnings), width: 0.19 },
       { label: "-", value: "-", width: 0.04, symbol: true },
-      { label: "Deductions", value: currency(payroll.mp_total_deductions), width: 0.13 },
-      { label: "+", value: "+", width: 0.04, symbol: true },
-      { label: "Adjustment", value: currency(payroll.mp_adjustment_amount), width: 0.25 },
+      { label: "Deductions (incl. adj.)", value: currency(payroll.mp_total_deductions), width: 0.28 },
     ];
 
     let transferX = M;
@@ -496,11 +503,11 @@ const buildPayrollSlipPdf = ({
 
       if (earning) {
         write(
-          earning.mpd_component_name || "—",
+          componentLabel(earning, "Earning"),
           earningX + 6,
           currentY,
           earningNameWidth - 12,
-          { size: 8 }
+          { size: 9, bold: true }
         );
 
         write(
@@ -509,7 +516,8 @@ const buildPayrollSlipPdf = ({
           currentY,
           earningAmountWidth - 10,
           {
-            size: 8,
+            size: 9,
+            bold: true,
             align: "right",
           }
         );
@@ -519,11 +527,11 @@ const buildPayrollSlipPdf = ({
 
       if (deduction) {
         write(
-          deduction.mpd_component_name || "—",
+          componentLabel(deduction, "Deduction"),
           deductionX + 6,
           currentY,
           deductionNameWidth - 12,
-          { size: 8 }
+          { size: 9, bold: true }
         );
 
         write(
@@ -532,7 +540,8 @@ const buildPayrollSlipPdf = ({
           currentY,
           deductionAmountWidth - 10,
           {
-            size: 8,
+            size: 9,
+            bold: true,
             align: "right",
           }
         );
