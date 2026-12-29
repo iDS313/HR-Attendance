@@ -35,6 +35,10 @@ module.exports = (sequelize, DataTypes) => {
         type: DataTypes.DATEONLY,
         allowNull: true,
       },
+      payroll_release_date: {
+        type: DataTypes.DATE,
+        allowNull: true,
+      },
       salary_generated_date: {
         type: DataTypes.DATEONLY,
         allowNull: true,

@@ -582,7 +582,7 @@ const writePayroll = async ({ prId, month, year, userId, remarks, existing, stat
   return { payroll, warnings };
 };
 
-const saveReleasedPayrollSlip = async (payroll, details, releasedBy, transaction, writtenFiles) => {
+const saveReleasedPayrollSlip = async (payroll, details, releasedBy, releasedAt, transaction, writtenFiles) => {
   await sequelize.query("SELECT pg_advisory_xact_lock(:prId, :period)", {
     replacements: { prId: payroll.mp_pr_id, period: payroll.mp_year * 100 + payroll.mp_month },
     type: QueryTypes.SELECT,
@@ -610,8 +610,9 @@ const saveReleasedPayrollSlip = async (payroll, details, releasedBy, transaction
         await salarySlip.update(
           {
             payroll_date: payroll.mp_payroll_run_date,
+            payroll_release_date: releasedAt,
             is_published: true,
-            published_at: new Date(),
+            published_at: releasedAt,
             published_by: releasedBy,
           },
           { transaction }
@@ -649,10 +650,13 @@ const saveReleasedPayrollSlip = async (payroll, details, releasedBy, transaction
         year: payroll.mp_year,
         salary_slip_no: null,
         payroll_date: payroll.mp_payroll_run_date,
+        payroll_release_date: releasedAt,
         salary_generated_date: todayIst(),
         is_published: false,
         created_by: releasedBy,
         created_at: now,
+        published_at: releasedAt,
+        published_by: releasedBy,
       },
       { transaction }
     );
@@ -683,7 +687,7 @@ const saveReleasedPayrollSlip = async (payroll, details, releasedBy, transaction
   );
 
   await salarySlip.update(
-    { is_published: true, published_at: new Date(), published_by: releasedBy },
+    { is_published: true, published_at: releasedAt, published_by: releasedBy },
     { transaction }
   );
   return salarySlip.salary_slip_id;
@@ -731,6 +735,7 @@ const releaseOne = async (id, releasedBy, payrollRunDate) => {
       }
 
       await refreshTotals(payroll, t);
+      const releasedAt = new Date();
 
       await payroll.update(
         {
@@ -738,12 +743,12 @@ const releaseOne = async (id, releasedBy, payrollRunDate) => {
           mp_released_by: releasedBy,
           mp_payroll_run_date: payrollRunDate,
           mp_updated_by: releasedBy,
-          mp_updated_at: new Date(),
+          mp_updated_at: releasedAt,
         },
         { transaction: t }
       );
 
-      const salarySlipId = await saveReleasedPayrollSlip(payroll, details, releasedBy, t, writtenFiles);
+      const salarySlipId = await saveReleasedPayrollSlip(payroll, details, releasedBy, releasedAt, t, writtenFiles);
       return { payrollId: payroll.mp_id, salarySlipId };
     });
   } catch (error) {
@@ -1595,10 +1600,10 @@ exports.employeeStatus = async (req, res) => {
              mp.mp_payment_status,
              CAST(mp.mp_payment_date AS TEXT) AS mp_payment_date,
              CAST(mp.mp_payroll_run_date AS DATE)::text AS mp_payroll_run_date,
-             TO_CHAR(mp.mp_created_at AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD HH24:MI:SS') AS mp_configuration_time,
+             TO_CHAR(mp.mp_created_at AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD"T"HH24:MI:SS') || '+05:30' AS mp_configuration_time,
 
              draft.pd_id,
-             TO_CHAR(draft.pd_updated_at AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD HH24:MI:SS') AS draft_last_change,
+             TO_CHAR(draft.pd_updated_at AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD"T"HH24:MI:SS') || '+05:30' AS draft_last_change,
              TO_CHAR(draft.pd_created_at AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD') AS draft_save_date,
 
              -- Monthly payroll lock status
