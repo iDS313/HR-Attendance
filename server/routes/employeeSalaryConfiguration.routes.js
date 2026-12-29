@@ -8,6 +8,7 @@ const controller = require("../controllers/employeeSalaryConfiguration.controlle
 router.get("/", controller.getAll);                                   // paginated list
 router.post("/preview", controller.preview);                          // calculate, nothing saved
 router.get("/employee/:prId/current", controller.getCurrentByEmployee);
+router.get("/configurations", controller.getAllConfigurations);
 router.post("/", controller.create);                                  // header + components + overrides
 router.get("/:id", controller.getById);                               // header + components + totals
 router.put("/:id", controller.update);                                // header, optional replace-all components
