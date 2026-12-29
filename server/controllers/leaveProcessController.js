@@ -2,6 +2,7 @@ const { db } = require("../db/connectDB");
 require("dotenv").config();
 const { getDeviceAttendance } = require("../services/zk.service");
 const sendEmail = require("../utils/mailer");
+
 const {
   successResponse,
   errorResponse,
@@ -407,66 +408,81 @@ function formatDDMMYYYY(dateStr) {
   const [year, month, day] = dateStr.split("-");
   return `${day}-${month}-${year}`;
 }
-const validatePastLeaveDates = async (client, empId, fromDate, toDate, isHalfDay) => {
+
+// ---------------------------------------------------------------------------
+// VERIFY these table/column names against your Sequelize models
+// ---------------------------------------------------------------------------
+// public.absent_attendance    (absent_attendance_pr_id, absent_attendance_date)
+// public.half_day_attendance  (half_day_attendance_pr_id, hd_date)
+// public.attendance_logs      (pr_id, punch_time)   punch_time in IST
+
+const getTodayIST = () =>
+  new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date()); // YYYY-MM-DD
+
+const throwError = (message, statusCode = 400) => {
+  const error = new Error(message);
+  error.statusCode = statusCode;
+  throw error;
+};
+
+// Past dates: only Absent / Half Day records can be regularised by leave
+const validatePastLeaveDates = async (client, prId, fromDate, toDate, isHalfDay, today) => {
   const { rows } = await client.query(
-    `SELECT TO_CHAR(d.day, 'DD-MM-YYYY') AS date_text,
-            d.day::date = t.today AS is_today,
-            LOWER(TRIM(s.status_name)) AS status,
-            da.punch_in IS NOT NULL AS has_punch_in,
-            da.punch_in IS NOT NULL AND da.punch_out IS NULL AS is_single_punch
-     FROM (SELECT (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::date AS today) t
-     CROSS JOIN LATERAL generate_series(
+    `SELECT TO_CHAR(d, 'YYYY-MM-DD') AS leave_date,
+            EXISTS (SELECT 1 FROM public.absent_attendance a
+                    WHERE a.absent_attendance_pr_id = $1 AND a.absent_attendance_attendance_date::date = d::date) AS is_absent,
+            EXISTS (SELECT 1 FROM public.half_day_attendance h
+                    WHERE h.half_day_attendance_pr_id = $1 AND h.half_day_attendance_attendance_date::date = d::date) AS is_half_day
+     FROM generate_series(
             $2::date,
-            LEAST($3::date, t.today),
+            LEAST($3::date, $4::date - 1),
             INTERVAL '1 day'
-          ) AS d(day)
-     LEFT JOIN public.daily_attendance da
-       ON da.emp_id = TRIM($1)
-      AND da.attendance_date = d.day::date
-      AND da.is_current = TRUE
-     LEFT JOIN public.attendence_status s ON s.id = da.status_id
-     ORDER BY d.day`,
-    [empId, fromDate, toDate]
+          ) AS d
+     WHERE EXTRACT(DOW FROM d) <> 0
+     ORDER BY d`,
+    [prId, fromDate, toDate, today]
   );
 
-  const fail = (message) => {
-    const error = new Error(message);
-    error.statusCode = 400;
-    throw error;
-  };
-
   for (const row of rows) {
-    const { date_text, status } = row;
-
-    if (status === "holiday" || status === "weekly off") continue;
-    if (status === "absent") continue;
-    // today with no punch yet
-    if (row.is_today && !row.has_punch_in) continue;
-
-    // today with a single punch, or a half-day attendance: half-day leave only
-    if ((row.is_today && row.is_single_punch) || status === "half day") {
-      if (!isHalfDay) fail(`Only half-day leave can be applied for ${date_text}.`);
-      continue;
+    if (!row.is_absent && !row.is_half_day) {
+      throwError(
+        `Leave cannot be applied for ${formatDDMMYYYY(row.leave_date)}. Past-date leave is allowed only for Absent or Half Day records.`
+      );
     }
+    if (!row.is_absent && !isHalfDay) {
+      throwError(
+        `${formatDDMMYYYY(row.leave_date)} is marked as Half Day. Please apply for half-day leave only.`
+      );
+    }
+  }
+};
 
-    fail(
-      `Leave cannot be applied for ${date_text}. Attendance is already marked as '${status || "not available"}'.`
+// Today's half-day leave: exactly one punch is required
+const validateTodayHalfDay = async (client, prId, empId, today) => {
+  // Repeated taps within the same minute count as one punch
+    const { rows } = await client.query(
+    `SELECT COUNT(DISTINCT date_trunc('minute', punch_time::timestamp))::int AS punch_count
+     FROM public.attendance_logs
+     WHERE emp_id = $1
+       AND is_active = TRUE
+       AND punch_time::timestamp::date = $2::date`,
+    [empId, today]
+  );
+
+  const punchCount = rows[0].punch_count;
+
+  if (punchCount !== 1) {
+    throwError(
+      `Today's half-day leave is allowed only with a single punch. Punches found: ${punchCount}.`
     );
   }
 };
+
 exports.applyLeave = async (req, res) => {
-  console.log("applyLeave called with body:", req.body);
   try {
     const prId = getLoggedInPrId(req);
     const { leave_type_id, from_date, to_date, reason } = req.body;
     const leaveTypeId = Number(leave_type_id);
-
-    let half;
-    try {
-      half = parseHalfDayInput(req.body, from_date, to_date);
-    } catch (e) {
-      return errorResponse(res, e.message, e.statusCode || 400);
-                }
 
     if (!Number.isInteger(leaveTypeId) || leaveTypeId <= 0) {
       return errorResponse(res, "Valid leave_type_id is required.", 400);
@@ -484,29 +500,35 @@ exports.applyLeave = async (req, res) => {
       return errorResponse(res, "Leave request cannot span multiple years. Please submit separate requests.", 400);
     }
 
+    // Parsed after the date checks, so it never receives invalid dates
+    let half;
+    try {
+      half = parseHalfDayInput(req.body, from_date, to_date);
+    } catch (e) {
+      return errorResponse(res, e.message, e.statusCode || 400);
+    }
+
     const year = Number(from_date.substring(0, 4));
+    const today = getTodayIST();
+    const [currentYear, currentMonth, currentDay] = today.split("-").map(Number);
 
     const result = await withTransaction(async (client) => {
       const employee = await getEmployee(client, prId);
 
-       const employeeResult = await client.query(
+      const employeeResult = await client.query(
         `SELECT o.or_id, o.pr_id, o.or_emp_id, o.or_organization_name, o.or_official_email, o.or_reporting_to_id, o.or_department_id, o.or_designation_id, p.pr_first_name, p.pr_last_name, p.pr_email FROM public.organizations o LEFT JOIN public.personal p ON p.pr_id = o.pr_id WHERE o.pr_id = $1 AND o.or_is_active = TRUE LIMIT 1`,
         [prId]
       );
 
       if (employeeResult.rows.length === 0) {
-        const error = new Error("Employee organization information not found.");
-        error.statusCode = 400;
-        throw error;
+        throwError("Employee organization information not found.");
       }
 
       const employeeDetails = employeeResult.rows[0];
       const reportingTo = employeeDetails.or_reporting_to_id;
 
       if (!reportingTo) {
-        const error = new Error("Reporting manager is not assigned to this employee.");
-        error.statusCode = 400;
-        throw error;
+        throwError("Reporting manager is not assigned to this employee.");
       }
 
       const managerResult = await client.query(
@@ -515,17 +537,13 @@ exports.applyLeave = async (req, res) => {
       );
 
       if (managerResult.rows.length === 0) {
-        const error = new Error("Reporting manager details not found.");
-        error.statusCode = 400;
-        throw error;
+        throwError("Reporting manager details not found.");
       }
 
       const manager = managerResult.rows[0];
 
       if (!manager.or_official_email) {
-        const error = new Error("Reporting manager email is not configured.");
-        error.statusCode = 400;
-        throw error;
+        throwError("Reporting manager email is not configured.");
       }
 
       const employeeName = [employeeDetails.pr_first_name, employeeDetails.pr_last_name].filter(Boolean).join(" ").trim();
@@ -535,20 +553,23 @@ exports.applyLeave = async (req, res) => {
       const leaveType = await getApplicableLeaveType(client, prId, leaveTypeId, from_date, to_date);
 
       if (!leaveType) {
-        const error = new Error("Invalid or inactive leave type.");
-        error.statusCode = 400;
-        throw error;
+        throwError("Invalid or inactive leave type.");
       }
 
-   const leaveTypeCode = String(leaveType.lt_leave_type_code || "").trim().toUpperCase();
+      const leaveTypeCode = String(leaveType.lt_leave_type_code || "").trim().toUpperCase();
       const totalDays = calculateTotalDays(from_date, to_date, leaveTypeCode, half.isHalfDay);
 
       if (totalDays <= 0) {
-        const error = new Error(
+        throwError(
           leaveTypeCode === "PL" ? "Invalid leave duration. PL leave does not count Sundays." : "Invalid leave duration."
         );
-        error.statusCode = 400;
-        throw error;
+      }
+
+      // Attendance-based validations
+      await validatePastLeaveDates(client, prId, from_date, to_date, half.isHalfDay, today);
+
+      if (half.isHalfDay && from_date === today) {
+        await validateTodayHalfDay(client, prId, employeeDetails.or_emp_id, today);
       }
 
       const isPaid = Boolean(leaveType.lt_is_paid);
@@ -556,112 +577,95 @@ exports.applyLeave = async (req, res) => {
       await ensureEmployeeQuota(client, prId, year, prId);
 
       const pendingStatusId = await getLeaveStatusId(client, "Pending");
-      await validatePastLeaveDates(
-  client,
-  employeeDetails.or_emp_id,
-  from_date,
-  to_date,
-  half.isHalfDay
-);
-    const overlapResult = await client.query(
-  `SELECT lr.lr_leave_request_id,
-          TO_CHAR(lr.lr_from_date, 'YYYY-MM-DD') AS lr_from_date,
-          TO_CHAR(lr.lr_to_date, 'YYYY-MM-DD') AS lr_to_date,
-          lr.lr_total_days, ls.ls_leave_status_name
-   FROM public.leave_requests lr
-   INNER JOIN public.leave_status ls ON ls.ls_leave_status_id = lr.lr_status_id
-   WHERE lr.lr_pr_id = $1
-     AND lr.lr_leave_type_id = $2
-     AND LOWER(ls.ls_leave_status_name) IN ('pending', 'approved')
-     AND lr.lr_from_date <= $4::date
-     AND lr.lr_to_date >= $3::date
-     AND NOT (
-           $5::boolean = TRUE
-           AND lr.lr_is_half_day = TRUE
-           AND lr.lr_half_day <> $6
-         )
-   LIMIT 1`,
-  [prId, leaveTypeId, from_date, to_date, half.isHalfDay, half.halfDay]
-);
+
+      // Serialises leave applications until commit (no duplicate leave or request_id)
+      await client.query(`SELECT pg_advisory_xact_lock(hashtext('leave_request_apply'))`);
+
+      // Checks ALL leave types
+      const overlapResult = await client.query(
+        `SELECT lr.lr_leave_request_id,
+                TO_CHAR(lr.lr_from_date, 'YYYY-MM-DD') AS lr_from_date,
+                TO_CHAR(lr.lr_to_date, 'YYYY-MM-DD') AS lr_to_date
+         FROM public.leave_requests lr
+         INNER JOIN public.leave_status ls ON ls.ls_leave_status_id = lr.lr_status_id
+         WHERE lr.lr_pr_id = $1
+           AND LOWER(ls.ls_leave_status_name) IN ('pending', 'approved')
+           AND lr.lr_from_date <= $3::date
+           AND lr.lr_to_date >= $2::date
+           AND NOT (
+                 $4::boolean = TRUE
+                 AND COALESCE(lr.lr_is_half_day, FALSE) = TRUE
+                 AND lr.lr_half_day <> $5
+               )
+         LIMIT 1`,
+        [prId, from_date, to_date, half.isHalfDay, half.halfDay]
+      );
 
       if (overlapResult.rows.length > 0) {
         const existing = overlapResult.rows[0];
-        const error = new Error(
-      `Leave already exists from ${formatDDMMYYYY(existing.lr_from_date)} to ${formatDDMMYYYY(existing.lr_to_date)}.`
+        throwError(
+          `Leave already exists from ${formatDDMMYYYY(existing.lr_from_date)} to ${formatDDMMYYYY(existing.lr_to_date)}.`,
+          409
         );
-        error.statusCode = 409;
-        throw error;
       }
 
-const quotaResult = await client.query(
+      const quotaResult = await client.query(
         `SELECT lq_id, COALESCE(lq_allocated_days, 0) AS lq_allocated_days, COALESCE(lq_carry_forward_days, 0) AS lq_carry_forward_days, COALESCE(lq_used_days, 0) AS lq_used_days, COALESCE(lq_pending_days, 0) AS lq_pending_days, (COALESCE(lq_allocated_days, 0) + COALESCE(lq_carry_forward_days, 0) - COALESCE(lq_used_days, 0) - COALESCE(lq_pending_days, 0)) AS available_days FROM public.leave_quota WHERE lq_pr_id = $1 AND lq_leave_type_id = $2 AND lq_leave_year = $3 FOR UPDATE`,
         [prId, leaveTypeId, year]
       );
 
       if (quotaResult.rows.length === 0) {
-        const error = new Error("Leave quota could not be created.");
-        error.statusCode = 400;
-        throw error;
+        throwError("Leave quota could not be created.");
       }
 
       const quota = quotaResult.rows[0];
       const availableDays = Number(quota.available_days) || 0;
 
       if (leaveTypeCode === "PL") {
-        const currentDate = new Date();
-        const currentYear = currentDate.getFullYear();
-        const currentMonth = currentDate.getMonth() + 1;
         let earnedPLDays = 12;
-
-       if (year === currentYear) earnedPLDays = Math.min(currentMonth, 12);
-        if (year < currentYear) earnedPLDays = 12;
+        if (year === currentYear) earnedPLDays = Math.min(currentMonth, 12);
         if (year > currentYear) earnedPLDays = 0;
 
-        const usedPLDays = Number(quota.lq_used_days) || 0;
-        const pendingPLDays = Number(quota.lq_pending_days) || 0;
-        const utilizedPLDays = usedPLDays + pendingPLDays;
+        const utilizedPLDays =
+          (Number(quota.lq_used_days) || 0) + (Number(quota.lq_pending_days) || 0);
         const remainingEarnedPLDays = Math.max(0, earnedPLDays - utilizedPLDays);
 
         if (totalDays > remainingEarnedPLDays) {
-          const error = new Error(
+          throwError(
             `PL leave limit exceeded. Available: ${remainingEarnedPLDays} day(s), Requested: ${totalDays} day(s).`
           );
-          error.statusCode = 400;
-          throw error;
         }
       }
 
       if (isPaid && availableDays < totalDays) {
-        const error = new Error(
-          `Insufficient leave balance.Available: ${availableDays}, Requested: ${totalDays}. Use Unpaid Quota.`
+        throwError(
+          `Insufficient leave balance. Available: ${availableDays}, Requested: ${totalDays}. Use Unpaid Quota.`
         );
-        error.statusCode = 400;
-        throw error;
       }
 
-      const maxReIdResult = await client.query(
-        `SELECT COALESCE(COUNT(*), 0) + 1 AS next_request_id FROM public.leave_requests where lr_created_at::date = CURRENT_DATE;`
-      );
-      const nextRequestId = Number(maxReIdResult.rows[0].next_request_id);
+      const pad = (n) => String(n).padStart(2, "0");
+      const idPrefix = `IHR-${pad(currentDay)}${pad(currentMonth)}${currentYear}-`;
 
-      const currentDate = new Date();
-      const day = String(currentDate.getDate()).padStart(2, "0");
-      const month = String(currentDate.getMonth() + 1).padStart(2, "0");
-      const currentYear = currentDate.getFullYear();
-      const requestId = `IHR-${day}${month}${currentYear}-${String(nextRequestId).padStart(3, "0")}`;
+      const maxReIdResult = await client.query(
+        `SELECT COALESCE(MAX(split_part(request_id, '-', 3)::int), 0) + 1 AS next_request_id
+         FROM public.leave_requests
+         WHERE request_id LIKE $1`,
+        [`${idPrefix}%`]
+      );
+      const requestId = `${idPrefix}${String(maxReIdResult.rows[0].next_request_id).padStart(3, "0")}`;
 
       const insertResult = await client.query(
-  `INSERT INTO public.leave_requests
-   (lr_pr_id, lr_leave_type_id, lr_from_date, lr_to_date, lr_total_days, lr_reason,
-    lr_status_id, lr_reporting_to, lr_ismailfromrequester, lr_ismailfromapprover,
-    lr_applied_at, lr_created_at, lr_created_by, request_id,
-    lr_is_half_day, lr_half_day, lr_from_time, lr_to_time)
-   VALUES ($1,$2,$3,$4,$5,$6,$7,$8,FALSE,FALSE,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,$1,$9,
-           $10,$11,$12,$13)
-   RETURNING *`,
-  [prId, leaveTypeId, from_date, to_date, totalDays, reason || null, pendingStatusId,
-   reportingTo, requestId, half.isHalfDay, half.halfDay, half.fromTime, half.toTime]
-);
+        `INSERT INTO public.leave_requests
+         (lr_pr_id, lr_leave_type_id, lr_from_date, lr_to_date, lr_total_days, lr_reason,
+          lr_status_id, lr_reporting_to, lr_ismailfromrequester, lr_ismailfromapprover,
+          lr_applied_at, lr_created_at, lr_created_by, request_id,
+          lr_is_half_day, lr_half_day, lr_from_time, lr_to_time)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,FALSE,FALSE,CURRENT_TIMESTAMP,CURRENT_TIMESTAMP,$1,$9,
+                 $10,$11,$12,$13)
+         RETURNING *`,
+        [prId, leaveTypeId, from_date, to_date, totalDays, reason || null, pendingStatusId,
+          reportingTo, requestId, half.isHalfDay, half.halfDay, half.fromTime, half.toTime]
+      );
 
       await client.query(
         `UPDATE public.leave_quota SET lq_pending_days = COALESCE(lq_pending_days, 0) + $1, lq_updated_at = CURRENT_TIMESTAMP, lq_updated_by = $2 WHERE lq_id = $3`,
@@ -673,7 +677,7 @@ const quotaResult = await client.query(
         employee: {
           pr_id: employeeDetails.pr_id,
           emp_id: employeeDetails.or_emp_id,
-     name: employeeName || employeeDetails.or_emp_id || "Employee",
+          name: employeeName || employeeDetails.or_emp_id || "Employee",
           email: employeeEmail,
         },
         reporting_manager: {
@@ -688,7 +692,7 @@ const quotaResult = await client.query(
         total_days: totalDays,
         is_paid: isPaid,
         available_before: isPaid ? availableDays : null,
-       available_after: isPaid ? availableDays - totalDays : null,
+        available_after: isPaid ? availableDays - totalDays : null,
       };
     });
 
@@ -701,19 +705,20 @@ const quotaResult = await client.query(
         throw new Error("Reporting manager email is not configured.");
       }
 
-      const appliedAt = (() => {
-        const date = new Date(request.lr_applied_at);
-        const day = String(date.getDate()).padStart(2, "0");
-        const month = String(date.getMonth() + 1).padStart(2, "0");
-        const year = date.getFullYear();
-        let hours = date.getHours();
-        const minutes = String(date.getMinutes()).padStart(2, "0");
-        const amPm = hours >= 12 ? "PM" : "AM";
-        hours = hours % 12;
-        hours = hours || 12;
-        hours = String(hours).padStart(2, "0");
-        return `${day}-${month}-${year} ${hours}:${minutes} ${amPm}`;
-      })();
+      // Always format in IST, whatever the server time zone is
+      const appliedAt = new Intl.DateTimeFormat("en-GB", {
+        timeZone: "Asia/Kolkata",
+        day: "2-digit",
+        month: "2-digit",
+        year: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: true,
+      })
+        .format(new Date(request.lr_applied_at))
+        .replace(/\//g, "-")
+        .replace(",", "")
+        .toUpperCase();
 
       const emailData = {
         manager_name: manager.name || "Manager",
@@ -739,24 +744,13 @@ const quotaResult = await client.query(
       }
 
       const hrAdminResult = await db.query(
-        `SELECT DISTINCT
-          o.pr_id,
-          o.or_emp_id,
-          o.or_official_email,
-          p.pr_first_name,
-          p.pr_last_name,
-          p.pr_email
-        FROM public.user_role_relation urr
-        INNER JOIN public.usr_role_master urm
-          ON urm.rm_role_id = urr.rl_role_id
-        INNER JOIN public.organizations o
-          ON o.pr_id = urr.pr_id
-          AND o.or_is_active = TRUE
-        LEFT JOIN public.personal p
-          ON p.pr_id = o.pr_id
-        WHERE UPPER(TRIM(urm.rm_role_name)) = 'HR-ADMIN'
-          AND o.or_official_email IS NOT NULL
-          AND TRIM(o.or_official_email) <> ''`
+        `SELECT DISTINCT o.or_official_email
+         FROM public.user_role_relation urr
+         INNER JOIN public.usr_role_master urm ON urm.rm_role_id = urr.rl_role_id
+         INNER JOIN public.organizations o ON o.pr_id = urr.pr_id AND o.or_is_active = TRUE
+         WHERE UPPER(TRIM(urm.rm_role_name)) = 'HR-ADMIN'
+           AND o.or_official_email IS NOT NULL
+           AND TRIM(o.or_official_email) <> ''`
       );
 
       const hrAdminEmails = [
@@ -769,27 +763,10 @@ const quotaResult = await client.query(
 
       for (const hrAdminEmail of hrAdminEmails) {
         try {
-          await sendEmail(
-            hrAdminEmail,
-            `Leave Request - ${
-              request.request_id || employee.emp_id
-            }`,
-            "leave_request",
-            emailData
-          );
-
-          console.log(
-            `[LEAVE HR EMAIL SENT] Request=${
-              request.request_id
-            } HR=${hrAdminEmail}`
-          );
+          await sendEmail(hrAdminEmail, `Leave Request - ${request.request_id || employee.emp_id}`, "leave_request", emailData);
+          console.log(`[LEAVE HR EMAIL SENT] Request=${request.request_id} HR=${hrAdminEmail}`);
         } catch (hrEmailError) {
-          console.error(
-            `[LEAVE HR EMAIL ERROR] Request=${
-              request.request_id
-            } HR=${hrAdminEmail}`,
-            hrEmailError
-          );
+          console.error(`[LEAVE HR EMAIL ERROR] Request=${request.request_id} HR=${hrAdminEmail}`, hrEmailError);
         }
       }
 
@@ -800,16 +777,15 @@ const quotaResult = await client.query(
         [request.lr_leave_request_id]
       );
 
-console.log(`[LEAVE EMAIL SENT] Request=${request.request_id} Manager=${manager.email} Employee=${employee.email || "N/A"}`);
+      console.log(`[LEAVE EMAIL SENT] Request=${request.request_id} Manager=${manager.email} Employee=${employee.email || "N/A"}`);
     } catch (emailError) {
       console.error(`[LEAVE EMAIL ERROR] Request=${result.request.request_id}`, emailError);
     }
 
     return successResponse(res, 200, result, "Leave applied successfully.");
   } catch (error) {
-  if (error.statusCode) return errorResponse(res, error.statusCode, error.message, error.code);
-  return handleDbError(res, error);
-}
+    return handleDbError(res, error);
+  }
 };
 
 exports.getMyLeaveRequests = async (req, res) => {
@@ -1618,6 +1594,51 @@ return res.status(200).json({ success: true, message: mapped, data: total, pagin
   }
 };
 
+// const getTodayIST = () =>
+//   new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date()); // YYYY-MM-DD
+
+const validateApprovalAttendance = async (client, prId, empId, fromDate, toDate, isHalfDay) => {
+  const today = getTodayIST();
+
+  // Only past dates and today are checked, never future dates. Sundays are skipped.
+  const { rows } = await client.query(
+    `SELECT TO_CHAR(d, 'YYYY-MM-DD') AS leave_date,
+            EXISTS (SELECT 1 FROM public.absent_attendance a
+                    WHERE a.absent_attendance_pr_id = $1 AND a.absent_attendance_attendance_date::date = d::date) AS is_absent,
+            EXISTS (SELECT 1 FROM public.half_day_attendance h
+                    WHERE h.half_day_attendance_pr_id = $1 AND h.half_day_attendance_attendance_date::date = d::date) AS is_half_day,
+            EXISTS (SELECT 1 FROM public.attendance_logs al
+                    WHERE al.emp_id = $5
+                      AND al.is_active = TRUE
+                      AND al.punch_time::timestamp::date = d::date) AS has_punch
+     FROM generate_series($2::date, LEAST($3::date, $4::date), INTERVAL '1 day') AS d
+     WHERE EXTRACT(DOW FROM d) <> 0
+     ORDER BY d`,
+    [prId, fromDate, toDate, today, empId]
+  );
+
+  for (const row of rows) {
+    const date = formatDDMMYYYY(row.leave_date);
+    let message = null;
+
+    if (row.leave_date < today) {
+      if (!row.is_absent && !row.is_half_day) {
+        message = `Leave cannot be approved. Employee is not marked Absent or Half Day on ${date}.`;
+      } else if (!row.is_absent && !isHalfDay) {
+        message = `${date} is a Half Day. Only a half-day leave can be approved.`;
+      }
+    } else if (!isHalfDay && row.has_punch) {
+      message = `Full-day leave cannot be approved. Employee is present today (${date}).`;
+    }
+
+    if (message) {
+      const error = new Error(message);
+      error.statusCode = 400;
+      throw error;
+    }
+  }
+};
+
 exports.approveLeave = async (req, res) => {
   try {
     const approverPrId = getLoggedInPrId(req);
@@ -1635,17 +1656,20 @@ exports.approveLeave = async (req, res) => {
       const approvedStatusId = await getLeaveStatusId(client, "Approved");
 
       const requestResult = await client.query(
-        `SELECT lr.*, ls.ls_leave_status_name, employee.or_id AS employee_or_id, employee.pr_id AS employee_pr_id, employee.or_emp_id AS employee_emp_id, employee.or_official_email AS employee_official_email, employee.or_reporting_to_id, cm.cpt_name AS employee_organization_name, employee_personal.pr_first_name AS employee_first_name, employee_personal.pr_last_name AS employee_last_name, employee_personal.pr_email AS employee_personal_email, manager.pr_id AS manager_pr_id, manager.or_emp_id AS manager_emp_id, manager.or_official_email AS manager_official_email, manager_personal.pr_first_name AS manager_first_name, manager_personal.pr_last_name AS manager_last_name, manager_personal.pr_email AS manager_personal_email, lt.lt_leave_type_name, lt.lt_leave_type_code
-        FROM public.leave_requests lr
-        INNER JOIN public.leave_status ls ON ls.ls_leave_status_id = lr.lr_status_id
-        INNER JOIN public.organizations employee ON employee.pr_id = lr.lr_pr_id
-        INNER JOIN public.personal employee_personal ON employee_personal.pr_id = employee.pr_id
-        INNER JOIN public.organizations manager ON manager.or_id = employee.or_reporting_to_id
-        LEFT JOIN public.personal manager_personal ON manager_personal.pr_id = manager.pr_id
-        INNER JOIN public.leave_types lt ON lt.lt_leave_type_id = lr.lr_leave_type_id
-        LEFT JOIN public.companies_master cm ON cm.cpt_id = employee.or_company_id
-        WHERE lr.lr_leave_request_id = $1
-        FOR UPDATE OF lr`,
+        `SELECT lr.*,
+                TO_CHAR(lr.lr_from_date, 'YYYY-MM-DD') AS from_date_str,
+                TO_CHAR(lr.lr_to_date, 'YYYY-MM-DD') AS to_date_str,
+                ls.ls_leave_status_name, employee.or_id AS employee_or_id, employee.pr_id AS employee_pr_id, employee.or_emp_id AS employee_emp_id, employee.or_official_email AS employee_official_email, employee.or_reporting_to_id, cm.cpt_name AS employee_organization_name, employee_personal.pr_first_name AS employee_first_name, employee_personal.pr_last_name AS employee_last_name, employee_personal.pr_email AS employee_personal_email, manager.pr_id AS manager_pr_id, manager.or_emp_id AS manager_emp_id, manager.or_official_email AS manager_official_email, manager_personal.pr_first_name AS manager_first_name, manager_personal.pr_last_name AS manager_last_name, manager_personal.pr_email AS manager_personal_email, lt.lt_leave_type_name, lt.lt_leave_type_code
+         FROM public.leave_requests lr
+         INNER JOIN public.leave_status ls ON ls.ls_leave_status_id = lr.lr_status_id
+         INNER JOIN public.organizations employee ON employee.pr_id = lr.lr_pr_id AND employee.or_is_active = TRUE
+         INNER JOIN public.personal employee_personal ON employee_personal.pr_id = employee.pr_id
+         INNER JOIN public.organizations manager ON manager.pr_id = employee.or_reporting_to_id AND manager.or_is_active = TRUE
+         LEFT JOIN public.personal manager_personal ON manager_personal.pr_id = manager.pr_id
+         INNER JOIN public.leave_types lt ON lt.lt_leave_type_id = lr.lr_leave_type_id
+         LEFT JOIN public.companies_master cm ON cm.cpt_id = employee.or_company_id
+         WHERE lr.lr_leave_request_id = $1
+         FOR UPDATE OF lr`,
         [requestId]
       );
 
@@ -1671,9 +1695,18 @@ exports.approveLeave = async (req, res) => {
         throw error;
       }
 
+      await validateApprovalAttendance(
+        client,
+        leaveRequest.lr_pr_id,        // for the absent and half-day tables
+        leaveRequest.employee_emp_id, // for attendance_logs
+        leaveRequest.from_date_str,
+        leaveRequest.to_date_str,
+        leaveRequest.lr_is_half_day === true
+      );
+
       const quotaResult = await client.query(
         `SELECT lq_id, lq_pr_id, lq_leave_type_id, lq_leave_year, lq_allocated_days, lq_carry_forward_days, lq_used_days, lq_pending_days FROM public.leave_quota WHERE lq_pr_id = $1 AND lq_leave_type_id = $2 AND lq_leave_year = EXTRACT(YEAR FROM $3::date) FOR UPDATE`,
-        [leaveRequest.lr_pr_id, leaveRequest.lr_leave_type_id, leaveRequest.lr_from_date]
+        [leaveRequest.lr_pr_id, leaveRequest.lr_leave_type_id, leaveRequest.from_date_str]
       );
 
       if (quotaResult.rows.length === 0) {
@@ -1773,8 +1806,6 @@ exports.approveLeave = async (req, res) => {
 
     const request = result.request;
     const leaveRequestId = request.request_id || request.lr_leave_request_id;
-    const formattedAppliedAt = formatDateTimeLocal(request.lr_applied_at);
-    const formattedApprovedAt = formatDateTimeLocal(request.lr_approver_at);
 
     const emailData = {
       employee_name: result.employee.name,
@@ -1792,8 +1823,8 @@ exports.approveLeave = async (req, res) => {
       total_days: request.lr_total_days,
       reason: request.lr_reason || "No reason provided",
       status: "Approved",
-      applied_at: formattedAppliedAt,
-      approved_at: formattedApprovedAt,
+      applied_at: formatDateTimeLocal(request.lr_applied_at),
+      approved_at: formatDateTimeLocal(request.lr_approver_at),
       approver_remark: request.lr_approver_remark || "No remark provided",
       allocated_days: result.quota.allocated_days,
       carry_forward_days: result.quota.carry_forward_days,
@@ -3259,142 +3290,3 @@ exports.getReportingLeaveStatusCounts = async (req, res) => {
 module.exports.getLoggedInPrId = getLoggedInPrId;
 module.exports.calculateTotalDays = calculateTotalDays;
 module.exports.validateYear = validateYear;
-
-exports.getPendingApprovals = async (req, res) => {
-  try {
-    const approverPrId = getLoggedInPrId(req);
-    const { page, limit } = getPaginationParams(req);
-    const result = await approvalService.getPendingApprovals({
-      approverPrId,
-      requestType: "LEAVE",
-      page,
-      limit,
-    });
-    const mapped = await Promise.all(
-      result.items.map(async (item) => {
-        const rows = await sequelize.query(
-          `SELECT lr.lr_leave_request_id AS request_id, lr.lr_pr_id, lr.lr_leave_type_id,
-                  lr.lr_from_date, lr.lr_to_date, lr.lr_total_days, lr.lr_reason,
-                  lr.lr_applied_at, ls.ls_leave_status_name AS request_status,
-                  lt.lt_leave_type_name, lt.lt_leave_type_code,
-                  o.or_emp_id AS employee_id, o.or_organization_name AS employee_name
-             FROM public.leave_requests lr
-             JOIN public.leave_status ls ON ls.ls_leave_status_id = lr.lr_status_id
-             JOIN public.leave_types lt ON lt.lt_leave_type_id = lr.lr_leave_type_id
-             LEFT JOIN public.organizations o ON o.pr_id = lr.lr_pr_id
-            WHERE lr.lr_leave_request_id = $1`,
-          { bind: [item.request_id], type: QueryTypes.SELECT }
-        );
-        return { ...item, request: rows[0] || null };
-      })
-    );
-    return res.status(200).json({
-      success: true,
-      message: mapped,
-      data: result.total,
-      pagination: limit,
-    });
-  } catch (error) {
-    if (error.statusCode) return errorResponse(res, error.statusCode, error.message, error.code);
-    return handleDbError(res, error);
-  }
-};
-
-async function processLeaveApprovalAction(req, res, action) {
-  try {
-    const approverPrId = getLoggedInPrId(req);
-    const requestId = Number(req.params.id);
-    if (!Number.isInteger(requestId) || requestId <= 0) {
-      return errorResponse(res, 400, "Valid leave request ID is required.");
-    }
-
-    const remarks = req.body?.remark ?? req.body?.remarks ?? null;
-    const result = await sequelize.transaction(async (transaction) => {
-      const rows = await sequelize.query(
-        `SELECT lr.lr_leave_request_id, ls.ls_leave_status_name
-           FROM public.leave_requests lr
-           JOIN public.leave_status ls ON ls.ls_leave_status_id = lr.lr_status_id
-          WHERE lr.lr_leave_request_id = $1
-          FOR UPDATE OF lr`,
-        { bind: [requestId], transaction, type: QueryTypes.SELECT }
-      );
-      if (!rows.length) {
-        const error = new Error("Leave request not found.");
-        error.statusCode = 404;
-        throw error;
-      }
-      if (!["pending", "in review"].includes(String(rows[0].ls_leave_status_name).toLowerCase())) {
-        const error = new Error(`Leave request is not pending (status: ${rows[0].ls_leave_status_name}).`);
-        error.statusCode = 409;
-        throw error;
-      }
-
-      // Block approval if the employee is marked Present on any leave date
-      if (action === "approve") {
-  const blockedDays = await sequelize.query(
-    `SELECT TO_CHAR(d.day, 'DD-MM-YYYY') AS date_text,
-            s.status_name AS status
-       FROM public.leave_requests lr
-       JOIN public.organizations o ON o.pr_id = lr.lr_pr_id
-       CROSS JOIN LATERAL generate_series(
-              lr.lr_from_date::date,
-              lr.lr_to_date::date,
-              INTERVAL '1 day'
-            ) AS d(day)
-       LEFT JOIN public.daily_attendance da
-         ON da.emp_id = TRIM(o.or_emp_id)
-        AND da.attendance_date = d.day::date
-        AND da.is_current = TRUE
-       LEFT JOIN public.attendence_status s ON s.id = da.status_id
-      WHERE lr.lr_leave_request_id = $1
-        AND CASE
-              /* past dates: only Absent or Half Day */
-              WHEN d.day::date < (CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::date
-                THEN COALESCE(LOWER(TRIM(s.status_name)), '')
-                     NOT IN ('absent', 'half day', 'holiday', 'weekly off')
-              /* today and future: block only if Present */
-              ELSE COALESCE(LOWER(TRIM(s.status_name)), '') = 'present'
-            END
-      ORDER BY d.day`,
-    { bind: [requestId], transaction, type: QueryTypes.SELECT }
-  );
-
-  if (blockedDays.length) {
-    const details = blockedDays
-      .map((d) => `${d.date_text} (${d.status || "no attendance record"})`)
-      .join(", ");
-    const error = new Error(`Leave cannot be approved. Attendance on: ${details}.`);
-    error.statusCode = 409;
-    throw error;
-  }
-}
-
-      const params = {
-        requestTypeCode: "LEAVE",
-        requestId,
-        approverPrId,
-        remarks,
-        transaction,
-      };
-
-      return action === "approve"
-        ? approvalService.processApproval(params)
-        : approvalService.processRejection(params);
-    });
-
-    const message =
-      action === "reject"
-        ? "Leave request rejected."
-        : result.finalApproved
-          ? "Leave approved successfully."
-          : "Approval recorded; workflow continues.";
-
-    return successResponse(res, 200, result, message);
-  } catch (error) {
-    if (error.statusCode) return errorResponse(res, error.statusCode, error.message, error.code);
-    return handleDbError(res, error);
-  }
-}
-
-exports.approveLeave = (req, res) => processLeaveApprovalAction(req, res, "approve");
-exports.rejectLeave = (req, res) => processLeaveApprovalAction(req, res, "reject");
