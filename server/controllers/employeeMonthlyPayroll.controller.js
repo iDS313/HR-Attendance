@@ -1,6 +1,5 @@
 const { Op, QueryTypes } = require("sequelize");
 const db = require("../models");
-const payrollCrypto = require("../utils/payrollCrypto");
 const { withIstApiResponses } = require("../utils/istApiSerialization");
 
 const sequelize = db.sequelize;
@@ -611,7 +610,7 @@ const headerValues = ({ config, att, totals, bank, period }) => ({
   mp_bank_account_id: bank ? bank.ba_id : null,
   mp_bank_name: bank ? bank.ba_bank_name : null,
   mp_account_holder_name: bank ? bank.ba_account_holder_name : null,
-  mp_account_number: bank ? payrollCrypto.encrypt(bank.ba_account_number) : null,
+  mp_account_number: bank ? bank.ba_account_number : null,
   mp_ifsc_code: bank ? bank.ba_ifsc_code : null,
   mp_branch_name: bank ? bank.ba_branch_name : null,
 });
@@ -694,7 +693,6 @@ const payrollToApi = async (payroll) => {
   const statusRow = await Status.findByPk(payroll.mp_ps_status);
   const status = statusToApi(statusRow);
   const h = payroll.toJSON();
-  h.mp_account_number = h.mp_account_number ? payrollCrypto.mask(h.mp_account_number) : null;
   const lines = details.map((d) => d.toJSON());
   const isAdj = (l) => l.mpd_esa_id !== null;
 

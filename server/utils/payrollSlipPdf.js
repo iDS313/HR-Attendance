@@ -21,6 +21,20 @@ const formatDate = (value) => {
   )}-${date.getUTCFullYear()}`;
 };
 
+const formatIstDateTime = (value) => {
+  if (!value) return "—";
+
+  const date = value instanceof Date ? value : new Date(value);
+  if (Number.isNaN(date.getTime())) return String(value);
+
+  return new Intl.DateTimeFormat("en-IN", {
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+    timeZone: "Asia/Kolkata",
+  }).format(date);
+};
+
 const buildPayrollSlipPdf = ({
   payroll,
   employee,
@@ -320,13 +334,13 @@ const buildPayrollSlipPdf = ({
     );
 
     const transferColumns = [
-      { label: "Transfer date", value: formatDate(payroll.mp_payment_date), width: 0.13 },
+      { label: "Transfer date", value: formatIstDateTime(payroll.mp_updated_at), width: 0.18 },
       { label: "Account No.", value: payroll.mp_account_number || "—", width: 0.18 },
       { label: "Amount", value: currency(payroll.mp_net_salary), width: 0.14 },
       { label: "=", value: "=", width: 0.04, symbol: true },
       { label: "Earnings (incl. adj.)", value: currency(payroll.mp_total_earnings), width: 0.19 },
       { label: "-", value: "-", width: 0.04, symbol: true },
-      { label: "Deductions (incl. adj.)", value: currency(payroll.mp_total_deductions), width: 0.28 },
+      { label: "Deductions (incl. adj.)", value: currency(payroll.mp_total_deductions), width: 0.23 },
     ];
 
     let transferX = M;
@@ -677,4 +691,4 @@ const buildPayrollSlipPdf = ({
     doc.end();
   });
 
-module.exports = buildPayrollSlipPdf;
+module.exports = buildPayrollSlipPdf; 

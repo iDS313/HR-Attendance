@@ -2,6 +2,7 @@ const { Op, Sequelize } = require("sequelize");
 const fs = require("fs");
 const path = require("path");
 const { db: pool } = require("../db/connectDB");
+const { withIstApiResponses } = require("../utils/istApiSerialization");
 
 const {
   Personal,
@@ -293,6 +294,7 @@ const getDepartmentEmployeesSalarySlipsV2 = async (req, res) => {
               year: salarySlip.year,
               salary_slip_no: salarySlip.salary_slip_no,
               payroll_date: salarySlip.payroll_date,
+              payroll_release_date: salarySlip.payroll_release_date,
               salary_generated_date: salarySlip.salary_generated_date,
               is_published: salarySlip.is_published,
               created_by: salarySlip.created_by,
@@ -1074,6 +1076,7 @@ const getSalarySlips = async (req, res) => {
         year: slip.year,
         salary_slip_no: slip.salary_slip_no,
         payroll_date: slip.payroll_date,
+        payroll_release_date: slip.payroll_release_date,
         salary_generated_date:
           slip.salary_generated_date,
         is_published: slip.is_published,
@@ -1243,6 +1246,7 @@ const getSalarySlipById = async (req, res) => {
           year: slip.year,
           salary_slip_no: slip.salary_slip_no,
           payroll_date: slip.payroll_date,
+          payroll_release_date: slip.payroll_release_date,
           salary_generated_date:
             slip.salary_generated_date,
           is_published: slip.is_published,
@@ -1313,6 +1317,7 @@ const getSalarySlipById = async (req, res) => {
         year: slip.year,
         salary_slip_no: slip.salary_slip_no,
         payroll_date: slip.payroll_date,
+        payroll_release_date: slip.payroll_release_date,
         salary_generated_date:
           slip.salary_generated_date,
         is_published: slip.is_published,
@@ -2002,6 +2007,7 @@ const getSalarySlipsPaginated = async (
         ss.year,
         ss.salary_slip_no,
         ss.payroll_date,
+        ss.payroll_release_date,
         ss.salary_generated_date,
         ss.is_published,
         ss.created_by,
@@ -2276,7 +2282,7 @@ const bulkPublishSalarySlips = async (req, res) => {
   }
 };
 
-module.exports = {
+module.exports = withIstApiResponses({
   getDepartmentEmployees,
   createSalarySlip,
   createMultipleSalarySlips,
@@ -2289,4 +2295,4 @@ module.exports = {
   getDepartmentEmployeesSalarySlipsV2,
   getDepartmentEmployeesv2,
   bulkPublishSalarySlips,
-};
+});
