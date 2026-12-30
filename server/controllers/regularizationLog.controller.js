@@ -14,7 +14,8 @@ const isAdmin = async (prId) => {
 };
 
 const FROM = `
-  FROM public.regularization_logs l
+FROM public.regularization_logs l
+  LEFT JOIN public.attendance_regularization ar ON ar.ar_id = l.regularization_id
   LEFT JOIN public.personal emp ON emp.pr_id = l.change_of_emp
   LEFT JOIN public.personal actor ON actor.pr_id = l.change_by_emp`;
 
@@ -22,7 +23,7 @@ const empCode = (column) =>
   `(SELECT o.or_emp_id FROM public.organizations o WHERE o.pr_id = ${column} ORDER BY o.or_id DESC LIMIT 1)`;
 
 const SELECT = `
-  SELECT l.*,
+  SELECT l.*, ar.ar_request_id,
          NULLIF(CONCAT_WS(' ', emp.pr_first_name, emp.pr_last_name), '') AS employee_name,
          ${empCode("l.change_of_emp")} AS employee_emp_id,
          NULLIF(CONCAT_WS(' ', actor.pr_first_name, actor.pr_last_name), '') AS changed_by_name,
@@ -64,7 +65,7 @@ exports.getRegularizationLogs = async (req, res) => {
     if (pr_id) add(Number(pr_id), (p) => `l.change_of_emp = ${p}`);
     if (search) {
       add(`%${search}%`, (p) =>
-        `(l.log_serial_id ILIKE ${p} OR CONCAT_WS(' ', emp.pr_first_name, emp.pr_last_name) ILIKE ${p})`);
+        `(l.log_serial_id ILIKE ${p} OR ar.ar_request_id ILIKE ${p} OR CONCAT_WS(' ', emp.pr_first_name, emp.pr_last_name) ILIKE ${p})`);
     }
     if (from) add(from, (p) => `(l.changes_at AT TIME ZONE 'Asia/Kolkata')::date >= ${p}::date`);
     if (to) add(to, (p) => `(l.changes_at AT TIME ZONE 'Asia/Kolkata')::date <= ${p}::date`);
@@ -87,6 +88,7 @@ exports.getRegularizationLogs = async (req, res) => {
         log_no: Number(row.log_no),
         log_serial_id: row.log_serial_id,
         regularization_id: row.regularization_id,
+        request_id: row.ar_request_id,
         profile: "Regularization",
         status: row.status,
         action_level: row.action_level,
