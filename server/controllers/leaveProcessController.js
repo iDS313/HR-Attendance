@@ -10,6 +10,7 @@ const {
   handleDbError,
 } = require("../utils/response");
 const { getPaginationParams } = require("../utils/pagination");
+const { writeLeaveLog } = require("../leaveAudit");
 
 const { Op, literal, QueryTypes, Sequelize } = require("sequelize");
 const models = require("../models");
@@ -429,10 +430,28 @@ const throwError = (message, statusCode = 400) => {
 const validatePastLeaveDates = async (client, prId, fromDate, toDate, isHalfDay, today) => {
   const { rows } = await client.query(
     `SELECT TO_CHAR(d, 'YYYY-MM-DD') AS leave_date,
-            EXISTS (SELECT 1 FROM public.absent_attendance a
-                    WHERE a.absent_attendance_pr_id = $1 AND a.absent_attendance_attendance_date::date = d::date) AS is_absent,
-            EXISTS (SELECT 1 FROM public.half_day_attendance h
-                    WHERE h.half_day_attendance_pr_id = $1 AND h.half_day_attendance_attendance_date::date = d::date) AS is_half_day
+            EXISTS (
+              SELECT 1
+              FROM public.organizations o
+              JOIN public.daily_attendance da ON da.emp_id::text = o.or_emp_id::text
+              JOIN public.attendence_status s ON s.id = da.status_id
+              WHERE o.pr_id = $1
+                AND o.or_is_active = TRUE
+                AND da.is_current = TRUE
+                AND da.attendance_date = d::date
+                AND LOWER(TRIM(s.status_name)) = 'absent'
+            ) AS is_absent,
+            EXISTS (
+              SELECT 1
+              FROM public.organizations o
+              JOIN public.daily_attendance da ON da.emp_id::text = o.or_emp_id::text
+              JOIN public.attendence_status s ON s.id = da.status_id
+              WHERE o.pr_id = $1
+                AND o.or_is_active = TRUE
+                AND da.is_current = TRUE
+                AND da.attendance_date = d::date
+                AND LOWER(TRIM(s.status_name)) = 'half day'
+            ) AS is_half_day
      FROM generate_series(
             $2::date,
             LEAST($3::date, $4::date - 1),
@@ -446,12 +465,14 @@ const validatePastLeaveDates = async (client, prId, fromDate, toDate, isHalfDay,
   for (const row of rows) {
     if (!row.is_absent && !row.is_half_day) {
       throwError(
-        `Leave cannot be applied for ${formatDDMMYYYY(row.leave_date)}. Past-date leave is allowed only for Absent or Half Day records.`
+        `Leave cannot be applied for ${formatDDMMYYYY(row.leave_date)}. Past-date leave is allowed only for Absent or Half Day records.`,
+        400
       );
     }
     if (!row.is_absent && !isHalfDay) {
       throwError(
-        `${formatDDMMYYYY(row.leave_date)} is marked as Half Day. Please apply for half-day leave only.`
+        `${formatDDMMYYYY(row.leave_date)} is marked as Half Day. Please apply for half-day leave only.`,
+        400
       );
     }
   }
@@ -671,7 +692,7 @@ exports.applyLeave = async (req, res) => {
         `UPDATE public.leave_quota SET lq_pending_days = COALESCE(lq_pending_days, 0) + $1, lq_updated_at = CURRENT_TIMESTAMP, lq_updated_by = $2 WHERE lq_id = $3`,
         [totalDays, prId, quota.lq_id]
       );
-
+      await writeLeaveLog(client, insertResult.rows[0].lr_leave_request_id, "Created", prId);
       return {
         request: insertResult.rows[0],
         employee: {
@@ -1232,6 +1253,8 @@ exports.cancelLeave = async (req, res) => {
                 ]
             );
 
+            await writeLeaveLog(client, requestId, "Cancelled", prId);  
+
             const employeeName = [
                 leaveRequest.employee_first_name,
                 leaveRequest.employee_last_name
@@ -1751,7 +1774,7 @@ exports.approveLeave = async (req, res) => {
         `UPDATE public.leave_requests SET request_id = COALESCE(request_id, $1), lr_status_id = $2, lr_approver_by = $3, lr_approver_at = CURRENT_TIMESTAMP, lr_approver_remark = $4, lr_ismailfromapprover = FALSE, lr_updated_at = CURRENT_TIMESTAMP, lr_updated_by = $3 WHERE lr_leave_request_id = $5 RETURNING *`,
         [generatedRequestId, approvedStatusId, approverPrId, remark, requestId]
       );
-
+      await writeLeaveLog(client, requestId, "Approved", approverPrId);
       const employeeName = [leaveRequest.employee_first_name, leaveRequest.employee_last_name].filter(Boolean).join(" ").trim();
       const managerName = [leaveRequest.manager_first_name, leaveRequest.manager_last_name].filter(Boolean).join(" ").trim();
       const employeeOfficialEmail = leaveRequest.employee_official_email || null;
@@ -2272,7 +2295,7 @@ try {
         error.statusCode = 400;
         throw error;
       }
-
+      await writeLeaveLog(client, requestId, "Updated", prId); 
       return {
         request: updateResult.rows[0],
         employee: {
@@ -2491,6 +2514,8 @@ exports.rejectLeave = async (req, res) => {
         [rejectedStatusId, approverPrId, remark, requestId]
       );
 
+       await writeLeaveLog(client, requestId, "Rejected", approverPrId); 
+       
       const employeeName = [leaveRequest.employee_first_name, leaveRequest.employee_last_name].filter(Boolean).join(" ").trim();
       const managerName = [leaveRequest.manager_first_name, leaveRequest.manager_last_name].filter(Boolean).join(" ").trim();
       const employeeOfficialEmail = leaveRequest.employee_official_email || null;
