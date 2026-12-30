@@ -761,7 +761,11 @@ exports.getEmployeeMonth = async (req, res) => {
     const monthlyConfiguration = {
       is_configured: !!payroll,
       status: payroll ? "CONFIGURED" : "NOT_CONFIGURED",
-      configured_at: payroll ? payroll.mp_created_at || null : null,
+      configured_at: payroll?.mp_created_at
+        ? `${new Date(payroll.mp_created_at).toLocaleString("sv-SE", {
+            timeZone: "Asia/Kolkata",
+          })}+05:30`
+        : null,
       mp_id: payroll ? payroll.mp_id : null,
       payroll_status: payroll ? statusToApi(payroll) : null,
     };
