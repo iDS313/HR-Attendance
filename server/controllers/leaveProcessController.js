@@ -1627,34 +1627,36 @@ return res.status(200).json({ success: true, message: mapped, data: total, pagin
 // const getTodayIST = () =>
 //   new Intl.DateTimeFormat("en-CA", { timeZone: "Asia/Kolkata" }).format(new Date()); // YYYY-MM-DD
 
-const validateApprovalAttendance = async (client, prId, empId, fromDate, toDate, isHalfDay) => {
+const validateApprovalAttendance = async (client, empId, fromDate, toDate, isHalfDay) => {
   const today = getTodayIST();
 
-  // Only past dates and today are checked, never future dates. Sundays are skipped.
+  // Only past dates and today are checked, never future dates
   const { rows } = await client.query(
     `SELECT TO_CHAR(d, 'YYYY-MM-DD') AS leave_date,
-            EXISTS (SELECT 1 FROM public.absent_attendance a
-                    WHERE a.absent_attendance_pr_id = $1 AND a.absent_attendance_attendance_date::date = d::date) AS is_absent,
-            EXISTS (SELECT 1 FROM public.half_day_attendance h
-                    WHERE h.half_day_attendance_pr_id = $1 AND h.half_day_attendance_attendance_date::date = d::date) AS is_half_day,
-            EXISTS (SELECT 1 FROM public.attendance_logs al
-                    WHERE al.emp_id = $5
-                      AND al.is_active = TRUE
-                      AND al.punch_time::timestamp::date = d::date) AS has_punch
+            LOWER(TRIM(s.status_name)) AS status,
+            da.punch_in IS NOT NULL AS has_punch
      FROM generate_series($2::date, LEAST($3::date, $4::date), INTERVAL '1 day') AS d
+     LEFT JOIN public.daily_attendance da
+       ON da.emp_id = TRIM($1)
+      AND da.attendance_date = d::date
+      AND da.is_current = TRUE
+     LEFT JOIN public.attendence_status s ON s.id = da.status_id
      WHERE EXTRACT(DOW FROM d) <> 0
      ORDER BY d`,
-    [prId, fromDate, toDate, today, empId]
+    [empId, fromDate, toDate, today]
   );
 
   for (const row of rows) {
+    // non-working days don't block the range
+    if (row.status === "holiday" || row.status === "weekly off") continue;
+
     const date = formatDDMMYYYY(row.leave_date);
     let message = null;
 
     if (row.leave_date < today) {
-      if (!row.is_absent && !row.is_half_day) {
+      if (row.status !== "absent" && row.status !== "half day") {
         message = `Leave cannot be approved. Employee is not marked Absent or Half Day on ${date}.`;
-      } else if (!row.is_absent && !isHalfDay) {
+      } else if (row.status === "half day" && !isHalfDay) {
         message = `${date} is a Half Day. Only a half-day leave can be approved.`;
       }
     } else if (!isHalfDay && row.has_punch) {
@@ -1726,13 +1728,12 @@ exports.approveLeave = async (req, res) => {
       }
 
       await validateApprovalAttendance(
-        client,
-        leaveRequest.lr_pr_id,        // for the absent and half-day tables
-        leaveRequest.employee_emp_id, // for attendance_logs
-        leaveRequest.from_date_str,
-        leaveRequest.to_date_str,
-        leaveRequest.lr_is_half_day === true
-      );
+  client,
+  leaveRequest.employee_emp_id,
+  leaveRequest.from_date_str,
+  leaveRequest.to_date_str,
+  leaveRequest.lr_is_half_day === true
+);
 
       const quotaResult = await client.query(
         `SELECT lq_id, lq_pr_id, lq_leave_type_id, lq_leave_year, lq_allocated_days, lq_carry_forward_days, lq_used_days, lq_pending_days FROM public.leave_quota WHERE lq_pr_id = $1 AND lq_leave_type_id = $2 AND lq_leave_year = EXTRACT(YEAR FROM $3::date) FOR UPDATE`,
