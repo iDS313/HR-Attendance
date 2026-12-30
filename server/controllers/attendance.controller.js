@@ -665,30 +665,11 @@ exports.processAndSendAttendanceReport = async (
 
     const query = `
       WITH attendance_summary AS (
-        SELECT
-          da.emp_id,
-          da.attendance_date,
-          COUNT(*) AS punch_count,
-          MIN(da.punch_in) AS first_punch,
-          MAX(
-            CASE
-              WHEN da.punch_out = da.punch_in THEN NULL
-              ELSE da.punch_out
-            END
-          ) AS last_punch,
-          COALESCE(
-            SUM(
-              CASE 
-                WHEN da.punch_out IS NOT NULL 
-                THEN da.punch_out - da.punch_in
-                ELSE INTERVAL '0'
-              END
-            ),
-            INTERVAL '0 hours'
-          ) AS total_hours
+        SELECT da.emp_id, da.attendance_date, da.punch_in, da.punch_out,
+               da.total_hours, da.status_id
         FROM public.daily_attendance da
-        WHERE da.attendance_date = :todayIST
-        GROUP BY da.emp_id, da.attendance_date
+        WHERE da.attendance_date = :todayIST::DATE
+          AND da.is_current = TRUE
       )
       SELECT
         o.or_emp_id AS emp_id,
@@ -697,22 +678,48 @@ exports.processAndSendAttendanceReport = async (
         COALESCE(o.or_is_active, TRUE) AS is_active,
         o.or_department_id AS department,
         o.or_joining_date AS joining_date,
-        COALESCE(a.attendance_date, :todayIST::DATE) AS attendance_date,
-        a.first_punch AS punch_in,
-        a.last_punch AS punch_out,
+        COALESCE(TO_CHAR(a.attendance_date, 'DD-MM-YYYY'), TO_CHAR(:todayIST::DATE, 'DD-MM-YYYY')) AS attendance_date,
+        TO_CHAR(a.punch_in::TIMESTAMP, 'HH12:MI AM') AS punch_in,
+        TO_CHAR(a.punch_out::TIMESTAMP, 'HH12:MI AM') AS punch_out,
+        COALESCE(sm.sm_shift_name, 'Default Shift') AS shift_name,
+        TO_CHAR(COALESCE(sm.sm_start_time, defaults.start_time), 'HH12:MI AM') AS shift_start_time,
+        TO_CHAR(COALESCE(sm.sm_end_time, defaults.end_time), 'HH12:MI AM') AS shift_end_time,
         CASE
-          WHEN a.punch_count IS NULL THEN 'Absent'
-          WHEN a.punch_count >= 1 AND a.last_punch IS NULL THEN 'Working'
-          WHEN a.punch_count >= 1 THEN 'Present'
-          ELSE 'Absent'
+          WHEN a.emp_id IS NULL THEN 'Absent'
+          WHEN a.punch_in IS NOT NULL AND a.punch_out IS NULL THEN 'Working'
+          ELSE COALESCE(st.status_name, 'Present')
         END AS status,
-        COALESCE(a.punch_count, 0) AS punch_count,
-        COALESCE(a.total_hours, INTERVAL '0 hours') AS total_hours
+        COALESCE(a.total_hours::TEXT, '00:00:00') AS total_hours
       FROM organizations o
       JOIN personal p ON p.pr_id = o.pr_id
       JOIN user_role_relation urr ON urr.pr_id = p.pr_id
       JOIN usr_role_master rm ON rm.rm_role_id = urr.rl_role_id
       LEFT JOIN attendance_summary a ON a.emp_id = o.or_emp_id
+      LEFT JOIN attendence_status st ON st.id = a.status_id
+      LEFT JOIN LATERAL (
+        SELECT r.esr_shift_id
+        FROM employee_shift_roster r
+        WHERE r.esr_pr_id = o.pr_id
+          AND r.esr_isactive = TRUE
+          AND r.esr_effective_from <= :todayIST::DATE
+          AND (r.esr_effective_to IS NULL OR r.esr_effective_to >= :todayIST::DATE)
+        ORDER BY r.esr_effective_from DESC, r.esr_roster_id DESC
+        LIMIT 1
+      ) roster ON TRUE
+      LEFT JOIN shift_master sm
+        ON sm.sm_shift_id = roster.esr_shift_id
+       AND sm.sm_isactive = TRUE
+      LEFT JOIN LATERAL (
+        SELECT COALESCE(wr.start_time, cfg.office_start_time) AS start_time,
+               COALESCE(wr.end_time, cfg.office_end_time) AS end_time
+        FROM attendance_settings cfg
+        LEFT JOIN attendance_weekly_rules wr
+          ON wr.attendance_setting_id = cfg.id
+         AND wr.day_of_week = EXTRACT(ISODOW FROM :todayIST::DATE)::INTEGER
+        WHERE cfg.is_active = TRUE
+        ORDER BY cfg.id DESC
+        LIMIT 1
+      ) defaults ON TRUE
       WHERE LOWER(rm.rm_role_name) IN ('employee', 'admin')
       ORDER BY COALESCE(o.or_is_active, TRUE) DESC, p.pr_first_name ASC;
     `;
@@ -770,39 +777,18 @@ exports.processAndSendAttendanceReport = async (
                 ? "#dc3545"
                 : "#28a745";
 
-          const timeIn = emp.punch_in
-            ? new Date(emp.punch_in).toLocaleTimeString("en-IN", {
-                timeZone: "Asia/Kolkata",
-                hour: "2-digit",
-                minute: "2-digit",
-                hour12: true,
-              })
-            : "---";
-
-          const timeOut = emp.punch_out
-            ? new Date(emp.punch_out).toLocaleTimeString("en-IN", {
-                timeZone: "Asia/Kolkata",
-                hour: "2-digit",
-                minute: "2-digit",
-                hour12: true,
-              })
-            : "---";
-
-          const attendanceDate = emp.punch_in
-            ? new Date(emp.punch_in)
-                .toLocaleDateString("en-GB", {
-                  day: "2-digit",
-                  month: "2-digit",
-                  year: "numeric",
-                })
-                .replace(/\//g, "-")
-            : "---";
+          const timeIn = emp.punch_in || "---";
+          const timeOut = emp.punch_out || "---";
+          const attendanceDate = emp.attendance_date || "---";
 
           return `
           <tr>
             <td style="border:1px solid #ddd; padding:8px;">${emp.emp_id}</td>
             <td style="border:1px solid #ddd; padding:8px;">${emp.name}</td>
             <td style="border:1px solid #ddd; padding:8px; text-align:center;">${attendanceDate}</td>
+            <td style="border:1px solid #ddd; padding:8px; text-align:center;">${emp.shift_name || "Default Shift"}</td>
+            <td style="border:1px solid #ddd; padding:8px; text-align:center; white-space:nowrap;">${emp.shift_start_time || "---"}</td>
+            <td style="border:1px solid #ddd; padding:8px; text-align:center; white-space:nowrap;">${emp.shift_end_time || "---"}</td>
             <td style="border:1px solid #ddd; padding:8px; text-align:center;">${timeIn}</td>
             <td style="border:1px solid #ddd; padding:8px; text-align:center;">${timeOut}</td>
             <td style="border:1px solid #ddd; padding:8px; text-align:center;">${formatInterval(emp.total_hours) || "0h 0m"}</td>
@@ -839,7 +825,7 @@ exports.processAndSendAttendanceReport = async (
       await sendEmail(
         adminEmails,
         subject,
-        "admin_all_present",
+        "attendance_report",
         {
           date: formattedDate,
           time: new Date().toLocaleTimeString("en-IN", {
