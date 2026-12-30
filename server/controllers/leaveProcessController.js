@@ -387,19 +387,26 @@ function parseHalfDayInput(body, fromDate, toDate) {
   };
 
   if (fromDate !== toDate) fail("Half day leave must have the same from_date and to_date.");
-  if (!TIME_REGEX.test(body.from_time || "")) fail("Valid from_time (HH:mm) is required for half day leave.");
-  if (!TIME_REGEX.test(body.to_time || "")) fail("Valid to_time (HH:mm) is required for half day leave.");
 
-  const fromTime = body.from_time.slice(0, 5);
-  const toTime = body.to_time.slice(0, 5);
+  let fromTime = null;
+  let toTime = null;
 
-  if (fromTime >= toTime) fail("to_time must be greater than from_time.");
+  // Times are optional, but if one is sent, both must be valid
+  if (body.from_time || body.to_time) {
+    if (!TIME_REGEX.test(body.from_time || "") || !TIME_REGEX.test(body.to_time || "")) {
+      fail("Send both from_time and to_time in HH:mm format, or neither.");
+    }
+    fromTime = body.from_time.slice(0, 5);
+    toTime = body.to_time.slice(0, 5);
+    if (fromTime >= toTime) fail("to_time must be greater than from_time.");
+  }
 
   let halfDay = body.half_day ? String(body.half_day).trim().toUpperCase() : null;
-  if (halfDay && !["FIRST_HALF", "SECOND_HALF"].includes(halfDay)) {
+  if (!halfDay && fromTime) halfDay = fromTime < "13:00" ? "FIRST_HALF" : "SECOND_HALF";
+
+  if (!["FIRST_HALF", "SECOND_HALF"].includes(halfDay)) {
     fail("half_day must be FIRST_HALF or SECOND_HALF.");
   }
-  if (!halfDay) halfDay = fromTime < "13:00" ? "FIRST_HALF" : "SECOND_HALF";
 
   return { isHalfDay: true, halfDay, fromTime, toTime };
 }
