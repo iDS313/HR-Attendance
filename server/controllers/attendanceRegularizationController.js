@@ -1,6 +1,7 @@
 const service = require("../services/attendanceRegularizationService");
 const db = require("../models");
 const { Op } = require("sequelize");
+const { logRegularization, actionStatus } = require("../regularizationAudit"); 
 
 const ok = (
   res,
@@ -146,6 +147,8 @@ exports.raiseRequest = async (
         req.user
       );
 
+      await logRegularization(data?.ar_id ?? data?.id, "Created", "Employee", loggedInPrId);  
+
     return created(
       res,
       data,
@@ -228,6 +231,8 @@ exports.cancelRequest = async (
         Number(req.params.id),
         empPrId
       );
+
+      await logRegularization(req.params.id, "Cancelled", "Employee", empPrId); 
 
     return ok(
       res,
@@ -347,6 +352,8 @@ exports.managerAction = async (
         remarks
       );
 
+       await logRegularization(req.params.id, actionStatus(action), "Manager", managerPrId); 
+
     return ok(
       res,
       data,
@@ -437,6 +444,8 @@ exports.hrAction = async (
         remarks
       );
 
+await logRegularization(req.params.id, actionStatus(action), "HR", hrPrId);  
+
     return ok(
       res,
       data,
@@ -469,6 +478,8 @@ exports.cancelHrAction = async (req, res) => {
       hrPrId,
       remarks
     );
+
+     await logRegularization(arId, "Cancelled", "HR", hrPrId);
 
     return ok(
       res,

@@ -271,6 +271,7 @@ app.use("/api/unpaid-leave-attendance",unpaidLeaveAttendanceRoutes);
 app.use("/api/employee-payroll-lock", employeePayrollLockRoutes);
 app.use("/api/hr-support-logs", require("./routes/hrSupportLog.routes"));
 app.use("/api/master-logs", require("./routes/masterLog.routes"));
+app.use("/api/regularization-logs", authMiddleware, require("./routes/regularizationLog.routes"));
 app.use("/api/leave-logs", authMiddleware, require("./routes/leaveLog.routes"));
 
 app.get("/health", async (req, res) => {
