@@ -430,10 +430,28 @@ const throwError = (message, statusCode = 400) => {
 const validatePastLeaveDates = async (client, prId, fromDate, toDate, isHalfDay, today) => {
   const { rows } = await client.query(
     `SELECT TO_CHAR(d, 'YYYY-MM-DD') AS leave_date,
-            EXISTS (SELECT 1 FROM public.absent_attendance a
-                    WHERE a.absent_attendance_pr_id = $1 AND a.absent_attendance_attendance_date::date = d::date) AS is_absent,
-            EXISTS (SELECT 1 FROM public.half_day_attendance h
-                    WHERE h.half_day_attendance_pr_id = $1 AND h.half_day_attendance_attendance_date::date = d::date) AS is_half_day
+            EXISTS (
+              SELECT 1
+              FROM public.organizations o
+              JOIN public.daily_attendance da ON da.emp_id::text = o.or_emp_id::text
+              JOIN public.attendence_status s ON s.id = da.status_id
+              WHERE o.pr_id = $1
+                AND o.or_is_active = TRUE
+                AND da.is_current = TRUE
+                AND da.attendance_date = d::date
+                AND LOWER(TRIM(s.status_name)) = 'absent'
+            ) AS is_absent,
+            EXISTS (
+              SELECT 1
+              FROM public.organizations o
+              JOIN public.daily_attendance da ON da.emp_id::text = o.or_emp_id::text
+              JOIN public.attendence_status s ON s.id = da.status_id
+              WHERE o.pr_id = $1
+                AND o.or_is_active = TRUE
+                AND da.is_current = TRUE
+                AND da.attendance_date = d::date
+                AND LOWER(TRIM(s.status_name)) = 'half day'
+            ) AS is_half_day
      FROM generate_series(
             $2::date,
             LEAST($3::date, $4::date - 1),
@@ -447,12 +465,14 @@ const validatePastLeaveDates = async (client, prId, fromDate, toDate, isHalfDay,
   for (const row of rows) {
     if (!row.is_absent && !row.is_half_day) {
       throwError(
-        `Leave cannot be applied for ${formatDDMMYYYY(row.leave_date)}. Past-date leave is allowed only for Absent or Half Day records.`
+        `Leave cannot be applied for ${formatDDMMYYYY(row.leave_date)}. Past-date leave is allowed only for Absent or Half Day records.`,
+        400
       );
     }
     if (!row.is_absent && !isHalfDay) {
       throwError(
-        `${formatDDMMYYYY(row.leave_date)} is marked as Half Day. Please apply for half-day leave only.`
+        `${formatDDMMYYYY(row.leave_date)} is marked as Half Day. Please apply for half-day leave only.`,
+        400
       );
     }
   }

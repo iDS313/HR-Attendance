@@ -1,6 +1,6 @@
 const { db } = require("../db/connectDB");
 const { errorResponse, handleDbError } = require("../utils/response");
-const { getLoggedInPrId } = require("./leaveController"); // adjust to your file name
+const { getLoggedInPrId } = require("./leaveProcessController");
 
 const isAdmin = async (prId) => {
   const { rows } = await db.query(
@@ -41,6 +41,25 @@ const SELECT = `
   LEFT JOIN public.personal re ON re.pr_id = l.responded_by
   LEFT JOIN public.personal ca ON ca.pr_id = l.cancelled_by`;
 
+const LIST_SELECT = `
+  SELECT l.log_no, l.log_serial_id, l.leave_request_id, l.request_id, l.status, l.change_of_emp,
+         NULLIF(CONCAT_WS(' ', emp.pr_first_name, emp.pr_last_name), '') AS employee_name,
+         emp_org.or_emp_id AS employee_emp_id,
+         l.change_by_emp,
+         NULLIF(CONCAT_WS(' ', actor.pr_first_name, actor.pr_last_name), '') AS changed_by_name,
+         actor_org.or_emp_id AS changed_by_emp_id,
+         l.changes_at
+  ${FROM}
+  LEFT JOIN public.personal actor ON actor.pr_id = l.change_by_emp
+  LEFT JOIN LATERAL (
+    SELECT o.or_emp_id FROM public.organizations o
+    WHERE o.pr_id = l.change_of_emp ORDER BY o.or_id DESC LIMIT 1
+  ) emp_org ON TRUE
+  LEFT JOIN LATERAL (
+    SELECT o.or_emp_id FROM public.organizations o
+    WHERE o.pr_id = l.change_by_emp ORDER BY o.or_id DESC LIMIT 1
+  ) actor_org ON TRUE`;
+
 // GET /api/leave-logs?page=1&limit=10&status=Approved&pr_id=5&search=IHR&from=2026-12-01&to=2026-12-31
 exports.getLeaveLogs = async (req, res) => {
   try {
@@ -80,15 +99,38 @@ exports.getLeaveLogs = async (req, res) => {
     const clause = `WHERE ${where.join(" AND ")}`;
     const count = await db.query(`SELECT COUNT(*) AS total ${FROM} ${clause}`, params);
     const { rows } = await db.query(
-      `${SELECT} ${clause} ORDER BY l.log_no DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
+      `${LIST_SELECT} ${clause} ORDER BY l.log_no DESC LIMIT $${params.length + 1} OFFSET $${params.length + 2}`,
       [...params, limit, (page - 1) * limit]
     );
 
     const totalRecords = Number(count.rows[0].total);
     return res.status(200).json({
       success: true,
-      data: rows,
-      pagination: { page, limit, totalRecords, totalPages: Math.ceil(totalRecords / limit) },
+      total: totalRecords,
+      page,
+      limit,
+      total_pages: Math.ceil(totalRecords / limit),
+      data: rows.map((row) => ({
+        log_no: Number(row.log_no),
+        log_serial_id: row.log_serial_id,
+        leave_request_id: Number(row.leave_request_id),
+        request_id: row.request_id,
+        profile: "Leave",
+        status: row.status,
+        employee: {
+          pr_id: row.change_of_emp,
+          name: row.employee_name,
+          emp_id: row.employee_emp_id,
+        },
+        changed_by: row.change_by_emp == null ? null : {
+          pr_id: row.change_by_emp,
+          name: row.changed_by_name,
+          emp_id: row.changed_by_emp_id,
+        },
+        changed_at: row.changes_at
+          ? new Date(row.changes_at).toLocaleString("sv-SE", { timeZone: "Asia/Kolkata" }) + " +05:30"
+          : null,
+      })),
     });
   } catch (error) {
     return handleDbError(res, error);

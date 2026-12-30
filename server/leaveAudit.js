@@ -21,8 +21,8 @@ const LeaveLog = sequelize.define("LeaveLog", {
   changes_at: { type: DataTypes.DATE, allowNull: false, defaultValue: DataTypes.NOW },
 }, { tableName: "leave_logs", timestamps: false });
 
-// Each row is a snapshot: created / updated / responded / cancelled as of this change.
-// An edit sends the leave back to Pending, so it clears responded and cancelled.
+// Each row records one action. Action-specific columns are populated only for
+// the current event; older actions remain in their own rows.
 const SQL = `
   INSERT INTO public.leave_logs (
     leave_request_id, request_id, status, change_of_emp, change_by_emp,
@@ -31,21 +31,15 @@ const SQL = `
   )
   SELECT
     lr.lr_leave_request_id, lr.request_id, $2::varchar, lr.lr_pr_id, $3::int,
-    lr.lr_created_by, lr.lr_created_at,
-    CASE WHEN $2::varchar = 'Updated' THEN $3::int ELSE prev.updated_by END,
-    CASE WHEN $2::varchar = 'Updated' THEN now() ELSE prev.updated_at END,
-    CASE WHEN $2::varchar IN ('Approved', 'Rejected') THEN $3::int
-         WHEN $2::varchar = 'Updated' THEN NULL ELSE prev.responded_by END,
-    CASE WHEN $2::varchar IN ('Approved', 'Rejected') THEN now()
-         WHEN $2::varchar = 'Updated' THEN NULL ELSE prev.responded_at END,
+    CASE WHEN $2::varchar = 'Created' THEN $3::int END,
+    CASE WHEN $2::varchar = 'Created' THEN now() END,
+    CASE WHEN $2::varchar = 'Updated' THEN $3::int END,
+    CASE WHEN $2::varchar = 'Updated' THEN now() END,
+    CASE WHEN $2::varchar IN ('Approved', 'Rejected') THEN $3::int END,
+    CASE WHEN $2::varchar IN ('Approved', 'Rejected') THEN now() END,
     CASE WHEN $2::varchar = 'Cancelled' THEN $3::int END,
     CASE WHEN $2::varchar = 'Cancelled' THEN now() END
   FROM public.leave_requests lr
-  LEFT JOIN LATERAL (
-    SELECT * FROM public.leave_logs
-    WHERE leave_request_id = lr.lr_leave_request_id
-    ORDER BY log_no DESC LIMIT 1
-  ) prev ON TRUE
   WHERE lr.lr_leave_request_id = $1::int`;
 
 // client = the pg client from withTransaction, so the log commits or rolls back with the leave
