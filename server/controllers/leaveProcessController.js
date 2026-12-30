@@ -10,6 +10,7 @@ const {
   handleDbError,
 } = require("../utils/response");
 const { getPaginationParams } = require("../utils/pagination");
+const { writeLeaveLog } = require("../leaveAudit");
 
 const { Op, literal, QueryTypes, Sequelize } = require("sequelize");
 const models = require("../models");
@@ -671,7 +672,7 @@ exports.applyLeave = async (req, res) => {
         `UPDATE public.leave_quota SET lq_pending_days = COALESCE(lq_pending_days, 0) + $1, lq_updated_at = CURRENT_TIMESTAMP, lq_updated_by = $2 WHERE lq_id = $3`,
         [totalDays, prId, quota.lq_id]
       );
-
+      await writeLeaveLog(client, insertResult.rows[0].lr_leave_request_id, "Created", prId);
       return {
         request: insertResult.rows[0],
         employee: {
@@ -1232,6 +1233,8 @@ exports.cancelLeave = async (req, res) => {
                 ]
             );
 
+            await writeLeaveLog(client, requestId, "Cancelled", prId);  
+
             const employeeName = [
                 leaveRequest.employee_first_name,
                 leaveRequest.employee_last_name
@@ -1751,7 +1754,7 @@ exports.approveLeave = async (req, res) => {
         `UPDATE public.leave_requests SET request_id = COALESCE(request_id, $1), lr_status_id = $2, lr_approver_by = $3, lr_approver_at = CURRENT_TIMESTAMP, lr_approver_remark = $4, lr_ismailfromapprover = FALSE, lr_updated_at = CURRENT_TIMESTAMP, lr_updated_by = $3 WHERE lr_leave_request_id = $5 RETURNING *`,
         [generatedRequestId, approvedStatusId, approverPrId, remark, requestId]
       );
-
+      await writeLeaveLog(client, requestId, "Approved", approverPrId);
       const employeeName = [leaveRequest.employee_first_name, leaveRequest.employee_last_name].filter(Boolean).join(" ").trim();
       const managerName = [leaveRequest.manager_first_name, leaveRequest.manager_last_name].filter(Boolean).join(" ").trim();
       const employeeOfficialEmail = leaveRequest.employee_official_email || null;
@@ -2272,7 +2275,7 @@ try {
         error.statusCode = 400;
         throw error;
       }
-
+      await writeLeaveLog(client, requestId, "Updated", prId); 
       return {
         request: updateResult.rows[0],
         employee: {
@@ -2491,6 +2494,8 @@ exports.rejectLeave = async (req, res) => {
         [rejectedStatusId, approverPrId, remark, requestId]
       );
 
+       await writeLeaveLog(client, requestId, "Rejected", approverPrId); 
+       
       const employeeName = [leaveRequest.employee_first_name, leaveRequest.employee_last_name].filter(Boolean).join(" ").trim();
       const managerName = [leaveRequest.manager_first_name, leaveRequest.manager_last_name].filter(Boolean).join(" ").trim();
       const employeeOfficialEmail = leaveRequest.employee_official_email || null;
