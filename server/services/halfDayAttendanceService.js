@@ -20,56 +20,52 @@ async function linkHalfDayRecords(transaction) {
         `SELECT
             MAX(action_status_record_id)
                 FILTER (WHERE LOWER(TRIM(action_status_name)) = 'pending') AS pending_id,
-
             MAX(action_status_record_id)
                 FILTER (WHERE LOWER(TRIM(action_status_name)) = 'request raised') AS taken_id
-
          FROM public.action_status`,
         { type: QueryTypes.SELECT, transaction }
     );
     if (!ids?.pending_id || !ids?.taken_id) {
-        throw new Error("'Pending' / 'Taken' not found in action_status");
+        throw new Error("'Pending' / 'Request Raised' not found in action_status");
     }
 
     const rows = await sequelize.query(
         `UPDATE public.half_day_attendance hd
          SET half_day_attendance_leave_request_id = x.leave_id,
-             half_day_attendance_regularization_id = x.ar_id,
+             half_day_attendance_regularization_id = NULL,
              half_day_attendance_action_status = x.status_id,
+             half_day_attendance_is_visible = x.is_visible,
              half_day_attendance_updated_at = ${IST_NOW}
          FROM (
-             SELECT h.half_day_attendance_record_id AS record_id, l.leave_id, r.ar_id,
-                    CASE WHEN l.leave_id IS NOT NULL OR r.ar_id IS NOT NULL
+             SELECT h.half_day_attendance_record_id AS record_id,
+                    l.leave_id,
+                    CASE WHEN l.leave_id IS NOT NULL
                          THEN CAST(:takenId AS INTEGER)
                          ELSE CAST(:pendingId AS INTEGER)
-                    END AS status_id
+                    END AS status_id,
+                    COALESCE(l.leave_status, '') <> 'approved' AS is_visible
              FROM public.half_day_attendance h
              LEFT JOIN LATERAL (
-                 SELECT lr.lr_leave_request_id AS leave_id
+                 SELECT lr.lr_leave_request_id AS leave_id,
+                        LOWER(TRIM(ls.ls_leave_status_name)) AS leave_status
                  FROM public.leave_requests lr
                  JOIN public.leave_status ls ON ls.ls_leave_status_id = lr.lr_status_id
                  WHERE lr.lr_pr_id = h.half_day_attendance_pr_id
+                   AND lr.lr_is_half_day = TRUE
                    AND h.half_day_attendance_attendance_date
                        BETWEEN lr.lr_from_date::DATE AND lr.lr_to_date::DATE
-                   AND LOWER(ls.ls_leave_status_name) IN ('pending', 'approved')
-                 ORDER BY (LOWER(ls.ls_leave_status_name) = 'approved') DESC,
+                   AND LOWER(TRIM(ls.ls_leave_status_name)) IN ('pending', 'approved')
+                 ORDER BY (LOWER(TRIM(ls.ls_leave_status_name)) = 'approved') DESC,
                           lr.lr_leave_request_id DESC
                  LIMIT 1
              ) l ON TRUE
-             LEFT JOIN LATERAL (
-                 SELECT ar.ar_id
-                 FROM public.attendance_regularization ar
-                 WHERE ar.ar_pr_id = h.half_day_attendance_pr_id
-                   AND ar.ar_attendance_date = h.half_day_attendance_attendance_date
-                   AND ar.ar_status IN ('PENDING_MANAGER', 'PENDING_HR', 'APPROVED')
-                 ORDER BY ar.ar_id DESC
-                 LIMIT 1
-             ) r ON TRUE
          ) x
          WHERE hd.half_day_attendance_record_id = x.record_id
-           AND (hd.half_day_attendance_leave_request_id IS DISTINCT FROM x.leave_id
-             OR hd.half_day_attendance_regularization_id IS DISTINCT FROM x.ar_id
-             OR hd.half_day_attendance_action_status IS DISTINCT FROM x.status_id)
+           AND (hd.half_day_attendance_leave_request_id,
+                hd.half_day_attendance_regularization_id,
+                hd.half_day_attendance_action_status,
+                hd.half_day_attendance_is_visible)
+               IS DISTINCT FROM (x.leave_id, NULL, x.status_id, x.is_visible)
          RETURNING hd.half_day_attendance_record_id`,
         {
             replacements: { pendingId: ids.pending_id, takenId: ids.taken_id },
@@ -78,6 +74,14 @@ async function linkHalfDayRecords(transaction) {
         }
     );
     return rows.length;
+}
+
+async function refreshHalfDayRecords() {
+    try {
+        await linkHalfDayRecords();
+    } catch (error) {
+        console.error('[HALF DAY REFRESH ERROR]', error);
+    }
 }
 
 /**
@@ -202,6 +206,7 @@ function syncRecentHalfDayAttendance() {
 
 module.exports = {
     linkHalfDayRecords,
+     refreshHalfDayRecords, 
     syncHalfDayAttendance,
     syncRecentHalfDayAttendance,
     backfillHalfDayAttendance
