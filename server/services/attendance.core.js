@@ -81,23 +81,58 @@ const ALLOWED_TABLES = new Set([
 
 /* ---------- reusable SQL fragments ---------- */
 
-// Latest active roster row covering a date for a person.
-const rosterLateral = (prExpr, dateExpr) => `
+// Resolve the employee's shift for a date. An active roster takes priority.
+// Once an employee's roster has expired, use the active GS-01 General Shift
+// as the automatic fallback instead of reverting to office attendance times.
+const rosterLateral = (prExpr, dateExpr, shiftAlias = "sm") => `
   LEFT JOIN LATERAL
   (
-    SELECT r.*
-    FROM public.employee_shift_roster r
-    WHERE r.esr_pr_id = ${prExpr}
-      AND r.esr_isactive = TRUE
-      AND r.esr_effective_from <= ${dateExpr}
-      AND (r.esr_effective_to IS NULL OR r.esr_effective_to >= ${dateExpr})
-    ORDER BY r.esr_effective_from DESC, r.esr_roster_id DESC
+    SELECT resolved.*
+    FROM (
+      SELECT
+        r.esr_roster_id,
+        r.esr_pr_id,
+        r.esr_shift_id,
+        r.esr_effective_from,
+        r.esr_effective_to,
+        r.esr_assignment_type,
+        0 AS fallback_priority
+      FROM public.employee_shift_roster r
+      WHERE r.esr_pr_id = ${prExpr}
+        AND r.esr_isactive = TRUE
+        AND r.esr_effective_from <= ${dateExpr}
+        AND (r.esr_effective_to IS NULL OR r.esr_effective_to >= ${dateExpr})
+
+      UNION ALL
+
+      SELECT
+        NULL::bigint AS esr_roster_id,
+        ${prExpr}::integer AS esr_pr_id,
+        gs.sm_shift_id AS esr_shift_id,
+        NULL::date AS esr_effective_from,
+        NULL::date AS esr_effective_to,
+        'AUTO_DEFAULT'::varchar AS esr_assignment_type,
+        1 AS fallback_priority
+      FROM public.shift_master gs
+      WHERE gs.sm_shift_code = 'GS-01'
+        AND gs.sm_isactive = TRUE
+        AND EXISTS (
+          SELECT 1
+          FROM public.employee_shift_roster expired
+          WHERE expired.esr_pr_id = ${prExpr}
+            AND expired.esr_isactive = TRUE
+            AND expired.esr_effective_from <= ${dateExpr}
+            AND expired.esr_effective_to < ${dateExpr}
+        )
+    ) resolved
+    ORDER BY resolved.fallback_priority, resolved.esr_effective_from DESC NULLS LAST,
+      resolved.esr_roster_id DESC NULLS LAST
     LIMIT 1
   ) r ON TRUE
 
-  LEFT JOIN public.shift_master sm
-    ON sm.sm_shift_id = r.esr_shift_id
-   AND sm.sm_isactive = TRUE
+  LEFT JOIN public.shift_master ${shiftAlias}
+    ON ${shiftAlias}.sm_shift_id = r.esr_shift_id
+   AND ${shiftAlias}.sm_isactive = TRUE
 `;
 
 // Fallback rule from attendance_settings (+ weekly rule for that weekday).

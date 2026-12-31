@@ -9,6 +9,7 @@ const dotenv = require("dotenv");
 const path = require("path");
 const { Op, fn, col, literal, where: seqWhere } = require("sequelize");
 const env = process.env.NODE_ENV;
+const { rosterLateral } = require("../services/attendance.core");
 
 // Pick the correct file
 const envFile = env === "production" ? ".env.production" : ".env.local";
@@ -696,18 +697,9 @@ exports.processAndSendAttendanceReport = async (
       JOIN usr_role_master rm ON rm.rm_role_id = urr.rl_role_id
       LEFT JOIN attendance_summary a ON a.emp_id = o.or_emp_id
       LEFT JOIN attendence_status st ON st.id = a.status_id
-      LEFT JOIN LATERAL (
-        SELECT r.esr_shift_id
-        FROM employee_shift_roster r
-        WHERE r.esr_pr_id = o.pr_id
-          AND r.esr_isactive = TRUE
-          AND r.esr_effective_from <= :todayIST::DATE
-          AND (r.esr_effective_to IS NULL OR r.esr_effective_to >= :todayIST::DATE)
-        ORDER BY r.esr_effective_from DESC, r.esr_roster_id DESC
-        LIMIT 1
-      ) roster ON TRUE
+        ${rosterLateral("o.pr_id", ":todayIST::DATE", "roster_shift")}
       LEFT JOIN shift_master sm
-        ON sm.sm_shift_id = roster.esr_shift_id
+        ON sm.sm_shift_id = r.esr_shift_id
        AND sm.sm_isactive = TRUE
       LEFT JOIN LATERAL (
         SELECT COALESCE(wr.start_time, cfg.office_start_time) AS start_time,
@@ -1190,7 +1182,7 @@ exports.getTodayOrganizationAttendance = async (req, res) => {
         /*
          * SHIFT (stored on the attendance row for that date)
          */
-        da.shift_id,
+        COALESCE(da.shift_id, r.esr_shift_id) AS shift_id,
         sm.sm_shift_code                      AS shift_code,
         sm.sm_shift_name                      AS shift_name,
         TO_CHAR(sm.sm_start_time, 'HH24:MI')  AS shift_start_time,
@@ -1224,8 +1216,10 @@ exports.getTodayOrganizationAttendance = async (req, res) => {
         ON ast.id = da.status_id
         AND COALESCE(ast.is_active, TRUE) = TRUE
 
+      ${rosterLateral("p.pr_id", ":attendanceDate::DATE", "roster_shift")}
+
       LEFT JOIN public.shift_master sm
-        ON sm.sm_shift_id = da.shift_id
+        ON sm.sm_shift_id = COALESCE(da.shift_id, r.esr_shift_id)
 
       WHERE ${commonWhere}
 
@@ -2239,7 +2233,7 @@ exports.getEmployeeAttendanceWithShifts = async (req, res) => {
         -- otherwise use the employee's roster shift
         COALESCE(
           da.shift_id,
-          roster.esr_shift_id
+          r.esr_shift_id
         ) AS shift_id,
 
         sm.sm_shift_code AS shift_code,
@@ -2318,11 +2312,13 @@ exports.getEmployeeAttendanceWithShifts = async (req, res) => {
         LIMIT 1
       ) roster ON TRUE
 
+      ${rosterLateral("e.pr_id", "d.attendance_date", "roster_shift")}
+
       -- Get shift details from attendance or roster
       LEFT JOIN public.shift_master sm
         ON sm.sm_shift_id = COALESCE(
           da.shift_id,
-          roster.esr_shift_id
+          r.esr_shift_id
         )
 
       LEFT JOIN public.attendence_status scheduled_status
