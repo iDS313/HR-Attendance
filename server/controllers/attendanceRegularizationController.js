@@ -2,7 +2,7 @@ const service = require("../services/attendanceRegularizationService");
 const db = require("../models");
 const { Op } = require("sequelize");
 const { logRegularization, actionStatus } = require("../regularizationAudit"); 
-
+const { refreshAbsentRecords } = require("../services/absentAttendanceService");
 const ok = (
   res,
   data,
@@ -445,7 +445,7 @@ exports.hrAction = async (
       );
 
 await logRegularization(req.params.id, actionStatus(action), "HR", hrPrId);  
-
+await refreshAbsentRecords();
     return ok(
       res,
       data,
