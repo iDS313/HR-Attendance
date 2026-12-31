@@ -2,6 +2,7 @@ const { db } = require("../db/connectDB");
 require("dotenv").config();
 const { getDeviceAttendance } = require("../services/zk.service");
 const sendEmail = require("../utils/mailer");
+const { refreshMissingPunchVisibility } = require("../services/missingPunchAttendanceService");
 const { refreshAbsentRecords } = require("../services/absentAttendanceService");
 const {
   successResponse,
@@ -813,10 +814,12 @@ exports.applyLeave = async (req, res) => {
 
       console.log(`[LEAVE EMAIL SENT] Request=${request.request_id} Manager=${manager.email} Employee=${employee.email || "N/A"}`);
       await refreshAbsentRecords();
+      await refreshMissingPunchVisibility();
     } catch (emailError) {
       console.error(`[LEAVE EMAIL ERROR] Request=${result.request.request_id}`, emailError);
     }
 await refreshAbsentRecords();
+await refreshMissingPunchVisibility();
     return successResponse(res, 200, result, "Leave applied successfully.");
   } catch (error) {
     return handleDbError(res, error);
@@ -1912,6 +1915,7 @@ exports.approveLeave = async (req, res) => {
       console.error(`[LEAVE APPROVAL EMAIL ERROR] Request=${leaveRequestId}`, emailError);
     }
     await refreshAbsentRecords();
+    await refreshMissingPunchVisibility();
     return successResponse(
       res,
       200,
@@ -2443,6 +2447,7 @@ try {
       console.error(`[LEAVE EDIT EMAIL ERROR] Request=${result.request.lr_leave_request_id}`, emailError);
     }
 await refreshAbsentRecords();
+await refreshMissingPunchVisibility();
     return successResponse(res, 200, result, "Leave request edited successfully and sent for approval again.");
   } catch (error) {
     console.error("[EDIT LEAVE ERROR]", error);
@@ -2661,6 +2666,7 @@ exports.rejectLeave = async (req, res) => {
       console.error(`[LEAVE REJECTION EMAIL ERROR] Request=${leaveRequestId}`, emailError);
     }
 await refreshAbsentRecords();
+await refreshMissingPunchVisibility();
     return successResponse(
       res,
       200,
