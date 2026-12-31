@@ -812,6 +812,7 @@ exports.applyLeave = async (req, res) => {
       );
 
       console.log(`[LEAVE EMAIL SENT] Request=${request.request_id} Manager=${manager.email} Employee=${employee.email || "N/A"}`);
+      await refreshAbsentRecords();
     } catch (emailError) {
       console.error(`[LEAVE EMAIL ERROR] Request=${result.request.request_id}`, emailError);
     }
