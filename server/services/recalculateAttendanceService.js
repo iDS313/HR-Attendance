@@ -73,6 +73,15 @@ function createTimestampString(attendanceDate, hours, minutes, seconds = 0) {
   );
 }
 
+function addOneDayToTimestamp(value) {
+  const normalized = normalizeTimestampString(value);
+  if (!normalized) return null;
+  const [datePart, timePart] = normalized.split(" ");
+  const [year, month, day] = datePart.split("-").map(Number);
+  const next = new Date(Date.UTC(year, month - 1, day + 1));
+  return `${next.toISOString().slice(0, 10)} ${timePart}`;
+}
+
 function secondsToTime(totalSeconds) {
   const safeSeconds = Math.max(0, Math.floor(totalSeconds));
 
@@ -337,7 +346,7 @@ async function getStatusIds(transaction) {
 const PUNCH_DEBOUNCE_SECONDS = 60;
 
 async function calculateSessions({
-  prId, empId, attendanceDate, items, base, punchIn, punchOut, transaction,
+  prId, empId, attendanceDate, items, base, punchIn, punchOut, shift, transaction,
 }) {
   const has = (type) =>
     (items || []).some(
@@ -345,9 +354,15 @@ async function calculateSessions({
     );
 
   const hrIn = has("PUNCH_IN") ? punchIn : null;
-  const hrOut = has("PUNCH_OUT") ? punchOut : null;
+  let hrOut = has("PUNCH_OUT") ? punchOut : null;
   const baseIn = base.punch_in ? normalizeTimestampString(base.punch_in) : null;
   const baseOut = base.punch_out ? normalizeTimestampString(base.punch_out) : null;
+  const isOvernight = Boolean(shift.sm_is_overnight) ||
+    timeStringToMinutes(shift.sm_end_time) <= timeStringToMinutes(shift.sm_start_time);
+  const effectiveIn = hrIn || baseIn;
+  if (isOvernight && effectiveIn && hrOut && hrOut <= effectiveIn) {
+    hrOut = addOneDayToTimestamp(hrOut);
+  }
 
   // punches that HR replaced. A lone punch (no punch out yet) is NOT replaced
   // by a punch in: it is usually the real punch out.
@@ -361,7 +376,14 @@ async function calculateSessions({
       FROM public.attendance_logs
       WHERE TRIM(emp_id) = :empId
         AND COALESCE(is_active, TRUE) = TRUE
-        AND (punch_time AT TIME ZONE 'Asia/Kolkata')::date = CAST(:day AS date)
+        AND (
+          (punch_time AT TIME ZONE 'Asia/Kolkata')::date = CAST(:day AS date)
+          OR (
+            :overnight = TRUE
+            AND (punch_time AT TIME ZONE 'Asia/Kolkata')::date = CAST(:day AS date) + 1
+            AND (punch_time AT TIME ZONE 'Asia/Kolkata')::time <= CAST(:shiftEnd AS time)
+          )
+        )
     ),
     raw AS (
       SELECT t FROM existing
@@ -394,7 +416,10 @@ async function calculateSessions({
       FROM debounced
     ),
     shift AS (
-      SELECT sm.sm_shift_id AS id
+      SELECT sm.sm_shift_id AS id,
+             sm.sm_start_time AS start_time,
+             sm.sm_end_time AS end_time,
+             COALESCE(sm.sm_is_overnight, sm.sm_end_time <= sm.sm_start_time, FALSE) AS is_overnight
       FROM (
         SELECT esr_shift_id
         FROM public.employee_shift_roster
@@ -415,10 +440,19 @@ async function calculateSessions({
         CASE WHEN s_out IS NULL THEN 0 ELSE GREATEST(0,
           EXTRACT(EPOCH FROM (s_out - s_in)) - COALESCE((
             SELECT SUM(GREATEST(0, EXTRACT(EPOCH FROM (
-              LEAST(s_out, CAST(:day AS date) + b.smb_end_time)
-              - GREATEST(s_in, CAST(:day AS date) + b.smb_start_time)))))
+              LEAST(s_out, bt.break_end) - GREATEST(s_in, bt.break_start)))))
             FROM public.shift_master_breaks b
             JOIN shift ON shift.id = b.smb_shift_id
+            CROSS JOIN LATERAL (
+              SELECT
+                CAST(:day AS date) + b.smb_start_time
+                  + CASE WHEN shift.is_overnight AND b.smb_start_time < shift.start_time
+                         THEN INTERVAL '1 day' ELSE INTERVAL '0' END AS break_start,
+                CAST(:day AS date) + b.smb_end_time
+                  + CASE WHEN shift.is_overnight
+                          AND (b.smb_end_time <= b.smb_start_time OR b.smb_end_time < shift.start_time)
+                         THEN INTERVAL '1 day' ELSE INTERVAL '0' END AS break_end
+            ) bt
             WHERE COALESCE(b.smb_isactive, TRUE) = TRUE
               AND COALESCE(b.smb_is_paid, TRUE) = FALSE
           ), 0))
@@ -430,6 +464,8 @@ async function calculateSessions({
       replacements: {
         prId: Number(prId), empId: String(empId).trim(), day: attendanceDate,
         hrIn, hrOut, replacedIn, replacedOut, debounce: PUNCH_DEBOUNCE_SECONDS,
+        overnight: isOvernight,
+        shiftEnd: shift.sm_end_time,
       },
       transaction,
     }
@@ -594,10 +630,15 @@ async function upsertAttendanceRow(Model, empId, attendanceDate, values, transac
 // ON_DUTY without punches covers the full shift
 function fillOnDutyTimes(punchIn, punchOut, attendanceDate, shift) {
   const toTimestamp = (time) => `${attendanceDate} ${String(time).slice(0, 8)}`;
+  const isOvernight = Boolean(shift.sm_is_overnight) ||
+    timeStringToMinutes(shift.sm_end_time) <= timeStringToMinutes(shift.sm_start_time);
+  const shiftEnd = toTimestamp(shift.sm_end_time);
 
   return {
     punchIn: punchIn || normalizeTimestampString(toTimestamp(shift.sm_start_time)),
-    punchOut: punchOut || normalizeTimestampString(toTimestamp(shift.sm_end_time)),
+    punchOut: punchOut || normalizeTimestampString(
+      isOvernight ? addOneDayToTimestamp(shiftEnd) : shiftEnd
+    ),
   };
 }
 
@@ -627,7 +668,7 @@ async function recalculateAttendanceForRegularization({
     ({ punchIn, punchOut } = fillOnDutyTimes(punchIn, punchOut, attendanceDate, shift));
   } else {
     ({ punchIn, punchOut, workedSeconds } = await calculateSessions({
-      prId, empId, attendanceDate, items, base, punchIn, punchOut, transaction,
+      prId, empId, attendanceDate, items, base, punchIn, punchOut, shift, transaction,
     }));
   }
 

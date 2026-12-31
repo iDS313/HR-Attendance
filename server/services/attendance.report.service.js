@@ -63,7 +63,7 @@ function buildEmployeeRowsHtml(rows) {
   if (!rows.length) {
     return `
       <tr>
-        <td colspan="7" style="padding: 16px; border: 1px solid #dee2e6; text-align: center; color: #6b7280;">
+        <td colspan="10" style="padding: 16px; border: 1px solid #dee2e6; text-align: center; color: #6b7280;">
           No attendance records for this date yet.
         </td>
       </tr>`;
@@ -79,6 +79,9 @@ function buildEmployeeRowsHtml(rows) {
         <td style="padding: 10px; border: 1px solid #dee2e6; white-space: nowrap;">${escapeHtml(r.emp_id)}</td>
         <td style="padding: 10px; border: 1px solid #dee2e6; white-space: nowrap;">${escapeHtml(r.emp_name || "-")}</td>
         <td style="padding: 10px; border: 1px solid #dee2e6; text-align: center; white-space: nowrap;">${formatDate(r.attendance_date)}</td>
+        <td style="padding: 10px; border: 1px solid #dee2e6; text-align: center; white-space: nowrap;">${escapeHtml(r.shift_name || "Default Shift")}</td>
+        <td style="padding: 10px; border: 1px solid #dee2e6; text-align: center; white-space: nowrap;">${escapeHtml(r.shift_start_time || "--")}</td>
+        <td style="padding: 10px; border: 1px solid #dee2e6; text-align: center; white-space: nowrap;">${escapeHtml(r.shift_end_time || "--")}</td>
         <td style="padding: 10px; border: 1px solid #dee2e6; text-align: center; white-space: nowrap;">${formatTime(r.punch_in)}</td>
         <td style="padding: 10px; border: 1px solid #dee2e6; text-align: center; white-space: nowrap;">${formatTime(r.punch_out)}</td>
         <td style="padding: 10px; border: 1px solid #dee2e6; text-align: center; white-space: nowrap;">${formatDuration(r.total_hours)}</td>
