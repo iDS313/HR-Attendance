@@ -171,7 +171,10 @@ const getAbsentAttendance = async (req, res) => {
             return res.status(400).json({ success: false, message: 'search is too long' });
         }
 
-        const where = { absent_attendance_is_active: true };
+        const where = {
+    absent_attendance_is_active: true,
+    absent_attendance_is_visible: true
+};
 
         if (prId) where.absent_attendance_pr_id = Number(prId);
 
