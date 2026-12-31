@@ -128,7 +128,10 @@ const getHalfDayAttendance = async (req, res) => {
             return res.status(400).json({ success: false, message: 'search is too long' });
         }
 
-        const where = { half_day_attendance_is_active: true };
+        const where = {
+    half_day_attendance_is_active: true,
+    half_day_attendance_is_visible: true
+};
 
         if (prId) where.half_day_attendance_pr_id = Number(prId);
         if (actionStatusId) where.half_day_attendance_action_status = Number(actionStatusId);

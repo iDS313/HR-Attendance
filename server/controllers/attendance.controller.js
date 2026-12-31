@@ -889,7 +889,7 @@ exports.getTodayOrganizationAttendance = async (req, res) => {
       const isRealDate =
         isFormatValid &&
         new Date(`${dateParam}T00:00:00Z`).toISOString().slice(0, 10) ===
-          dateParam;
+        dateParam;
 
       if (!isRealDate) {
         return res.status(400).json({
@@ -957,10 +957,16 @@ exports.getTodayOrganizationAttendance = async (req, res) => {
      *
      * status_id is coming from daily_attendance.
      */
+
+
+    const absentIdSql = `(SELECT id FROM public.attendence_status WHERE status_name = 'Absent' LIMIT 1)`;
+
+    // Status filter applies only to the list and its count, not to the status buttons
+    let listWhere = commonWhere;
     if (statusId) {
-      commonWhere += `
-        AND da.status_id = :statusId
-      `;
+      listWhere += `
+    AND COALESCE(da.status_id, ${absentIdSql}) = :statusId
+  `;
     }
 
     const baseReplacements = {
@@ -992,7 +998,7 @@ exports.getTodayOrganizationAttendance = async (req, res) => {
         ON ast.id = da.status_id
         AND COALESCE(ast.is_active, TRUE) = TRUE
 
-      WHERE ${commonWhere}
+      WHERE ${listWhere}
     `;
 
     const [countRow] = await sequelize.query(countQuery, {
@@ -1064,6 +1070,57 @@ exports.getTodayOrganizationAttendance = async (req, res) => {
       replacements: baseReplacements,
       type: sequelize.QueryTypes.SELECT,
     });
+
+    /*
+ * STATUS LIST + COUNTS (respects search and date, ignores the status filter)
+ */
+    const statusRows = await sequelize.query(
+      `
+    SELECT id, status_name, background_color, font_color
+    FROM public.attendence_status
+    WHERE COALESCE(is_active, TRUE) = TRUE
+    ORDER BY id ASC
+  `,
+      { type: sequelize.QueryTypes.SELECT },
+    );
+
+    const statusCountRows = await sequelize.query(
+      `
+    SELECT
+      COALESCE(da.status_id, ${absentIdSql}) AS status_id,
+      COUNT(DISTINCT o.or_id) AS total
+    FROM public.organizations o
+    INNER JOIN public.personal p
+      ON p.pr_id = o.pr_id
+    LEFT JOIN public.daily_attendance da
+      ON TRIM(da.emp_id) = TRIM(o.or_emp_id)
+      AND da.attendance_date = :attendanceDate
+      AND da.is_current = TRUE
+    WHERE ${commonWhere}
+    GROUP BY 1
+  `,
+      {
+        replacements: baseReplacements,
+        type: sequelize.QueryTypes.SELECT,
+      },
+    );
+
+    const countById = new Map(
+      statusCountRows.map((r) => [Number(r.status_id), parseInt(r.total, 10) || 0]),
+    );
+
+    const totalCount = statusCountRows.reduce(
+      (sum, r) => sum + (parseInt(r.total, 10) || 0),
+      0,
+    );
+
+    const statuses = statusRows.map((s) => ({
+      id: s.id,
+      label: s.status_name,
+      backgroundColor: s.background_color || "#E2E8F0",
+      fontColor: s.font_color || "#0F172A",
+      count: countById.get(Number(s.id)) || 0,
+    }));
 
     const attendanceSummary = {
       total_employees: parseInt(summaryRow.total_employees, 10) || 0,
@@ -1221,7 +1278,7 @@ exports.getTodayOrganizationAttendance = async (req, res) => {
       LEFT JOIN public.shift_master sm
         ON sm.sm_shift_id = COALESCE(da.shift_id, r.esr_shift_id)
 
-      WHERE ${commonWhere}
+      WHERE ${listWhere}
 
       ORDER BY TRIM(o.or_emp_id) ASC
 
@@ -1260,20 +1317,20 @@ exports.getTodayOrganizationAttendance = async (req, res) => {
 
       const punchIn = row.punch_in
         ? new Date(row.punch_in).toLocaleTimeString("en-IN", {
-            hour: "2-digit",
-            minute: "2-digit",
-            hour12: true,
-            timeZone: "Asia/Kolkata",
-          })
+          hour: "2-digit",
+          minute: "2-digit",
+          hour12: true,
+          timeZone: "Asia/Kolkata",
+        })
         : "--";
 
       const punchOut = row.punch_out
         ? new Date(row.punch_out).toLocaleTimeString("en-IN", {
-            hour: "2-digit",
-            minute: "2-digit",
-            hour12: true,
-            timeZone: "Asia/Kolkata",
-          })
+          hour: "2-digit",
+          minute: "2-digit",
+          hour12: true,
+          timeZone: "Asia/Kolkata",
+        })
         : "--";
 
       let expectedHours = "00:00";
@@ -1301,17 +1358,17 @@ exports.getTodayOrganizationAttendance = async (req, res) => {
         shift_id: row.shift_id || null,
         shift: row.shift_id
           ? {
-              shift_id: row.shift_id,
-              code: row.shift_code,
-              name: row.shift_name,
-              start_time: row.shift_start_time,
-              end_time: row.shift_end_time,
-              expected_hours: Number(row.shift_expected_hours),
-              half_day_hours: Number(row.shift_half_day_hours),
-              grace_in_minutes: row.shift_grace_in_minutes,
-              grace_out_minutes: row.shift_grace_out_minutes,
-              is_overnight: row.shift_is_overnight,
-            }
+            shift_id: row.shift_id,
+            code: row.shift_code,
+            name: row.shift_name,
+            start_time: row.shift_start_time,
+            end_time: row.shift_end_time,
+            expected_hours: Number(row.shift_expected_hours),
+            half_day_hours: Number(row.shift_half_day_hours),
+            grace_in_minutes: row.shift_grace_in_minutes,
+            grace_out_minutes: row.shift_grace_out_minutes,
+            is_overnight: row.shift_is_overnight,
+          }
           : null,
 
         /*
@@ -1334,9 +1391,9 @@ exports.getTodayOrganizationAttendance = async (req, res) => {
 
     return res.status(200).json({
       success: true,
-
       date: attendanceDate,
-
+      totalCount,
+      statuses,
       summary: {
         total_employees: attendanceSummary.total_employees,
         punch_in: attendanceSummary.punch_in,
@@ -1344,14 +1401,12 @@ exports.getTodayOrganizationAttendance = async (req, res) => {
         absent: attendanceSummary.absent,
         leave: attendanceSummary.leave,
       },
-
       employees: formattedRows,
-
       pagination: {
         currentPage: page,
-        totalItems: totalItems,
+        totalItems,
         totalPages: Math.ceil(totalItems / limit),
-        limit: limit,
+        limit,
       },
     });
   } catch (error) {

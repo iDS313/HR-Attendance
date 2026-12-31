@@ -23,7 +23,8 @@ module.exports = (sequelize, DataTypes) => {
             half_day_attendance_day_status_id: { type: DataTypes.INTEGER },
             half_day_attendance_is_active: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: true },
             half_day_attendance_created_at: { type: DataTypes.DATE },
-            half_day_attendance_updated_at: { type: DataTypes.DATE }
+            half_day_attendance_updated_at: { type: DataTypes.DATE },
+            half_day_attendance_is_visible: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: true }
         },
         {
             tableName: 'half_day_attendance',

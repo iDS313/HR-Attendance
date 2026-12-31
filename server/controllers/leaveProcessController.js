@@ -2,7 +2,7 @@ const { db } = require("../db/connectDB");
 require("dotenv").config();
 const { getDeviceAttendance } = require("../services/zk.service");
 const sendEmail = require("../utils/mailer");
-
+const { refreshAbsentRecords } = require("../services/absentAttendanceService");
 const {
   successResponse,
   errorResponse,
@@ -401,8 +401,7 @@ function parseHalfDayInput(body, fromDate, toDate) {
     if (fromTime >= toTime) fail("to_time must be greater than from_time.");
   }
 
-  let halfDay = body.half_day ? String(body.half_day).trim().toUpperCase() : null;
-  if (!halfDay && fromTime) halfDay = fromTime < "13:00" ? "FIRST_HALF" : "SECOND_HALF";
+    const halfDay = String(body.half_day || "").trim().toUpperCase();
 
   if (!["FIRST_HALF", "SECOND_HALF"].includes(halfDay)) {
     fail("half_day must be FIRST_HALF or SECOND_HALF.");
@@ -470,16 +469,23 @@ const validatePastLeaveDates = async (client, prId, fromDate, toDate, isHalfDay,
   );
 
   for (const row of rows) {
+    const date = formatDDMMYYYY(row.leave_date);
+
     if (!row.is_absent && !row.is_half_day) {
       throwError(
-        `Leave cannot be applied for ${formatDDMMYYYY(row.leave_date)}. Past-date leave is allowed only for Absent or Half Day records.`,
-        400
+        `Leave cannot be applied for ${date}. Past-date leave is allowed only for Absent or Half Day records.`
       );
     }
-    if (!row.is_absent && !isHalfDay) {
+
+    if (isHalfDay && !row.is_half_day) {
       throwError(
-        `${formatDDMMYYYY(row.leave_date)} is marked as Half Day. Please apply for half-day leave only.`,
-        400
+        `Half-day leave cannot be applied for ${date}. No half-day presence found. Please apply full-day leave.`
+      );
+    }
+
+    if (!isHalfDay && !row.is_absent) {
+      throwError(
+        `${date} is marked as Half Day. Please apply half-day leave and select First Half or Second Half.`
       );
     }
   }
@@ -806,10 +812,11 @@ exports.applyLeave = async (req, res) => {
       );
 
       console.log(`[LEAVE EMAIL SENT] Request=${request.request_id} Manager=${manager.email} Employee=${employee.email || "N/A"}`);
+      await refreshAbsentRecords();
     } catch (emailError) {
       console.error(`[LEAVE EMAIL ERROR] Request=${result.request.request_id}`, emailError);
     }
-
+await refreshAbsentRecords();
     return successResponse(res, 200, result, "Leave applied successfully.");
   } catch (error) {
     return handleDbError(res, error);
@@ -1646,10 +1653,7 @@ const validateApprovalAttendance = async (client, empId, fromDate, toDate, isHal
     [empId, fromDate, toDate, today]
   );
 
-  for (const row of rows) {
-    // non-working days don't block the range
-    if (row.status === "holiday" || row.status === "weekly off") continue;
-
+      for (const row of rows) {
     const date = formatDDMMYYYY(row.leave_date);
     let message = null;
 
@@ -1727,13 +1731,22 @@ exports.approveLeave = async (req, res) => {
         throw error;
       }
 
-      await validateApprovalAttendance(
+     await validateApprovalAttendance(
   client,
   leaveRequest.employee_emp_id,
   leaveRequest.from_date_str,
   leaveRequest.to_date_str,
   leaveRequest.lr_is_half_day === true
 );
+
+       await validatePastLeaveDates(
+        client,
+        leaveRequest.lr_pr_id,
+        leaveRequest.from_date_str,
+        leaveRequest.to_date_str,
+        leaveRequest.lr_is_half_day === true,
+        getTodayIST()
+      );
 
       const quotaResult = await client.query(
         `SELECT lq_id, lq_pr_id, lq_leave_type_id, lq_leave_year, lq_allocated_days, lq_carry_forward_days, lq_used_days, lq_pending_days FROM public.leave_quota WHERE lq_pr_id = $1 AND lq_leave_type_id = $2 AND lq_leave_year = EXTRACT(YEAR FROM $3::date) FOR UPDATE`,
@@ -1898,7 +1911,7 @@ exports.approveLeave = async (req, res) => {
     } catch (emailError) {
       console.error(`[LEAVE APPROVAL EMAIL ERROR] Request=${leaveRequestId}`, emailError);
     }
-
+    await refreshAbsentRecords();
     return successResponse(
       res,
       200,
@@ -2112,6 +2125,14 @@ try {
 
       const newLeaveTypeId = Number(leaveTypeId);
 
+        await validatePastLeaveDates(
+        client, prId, from_date, to_date, half.isHalfDay, getTodayIST()
+      );
+
+      if (half.isHalfDay && from_date === getTodayIST()) {
+        await validateTodayHalfDay(client, prId, employee.or_emp_id, getTodayIST());
+      }
+      
       if (!Number.isInteger(newLeaveTypeId) || newLeaveTypeId <= 0) {
         const error = new Error("Invalid new leave type ID.");
         error.statusCode = 400;
@@ -2421,7 +2442,7 @@ try {
     } catch (emailError) {
       console.error(`[LEAVE EDIT EMAIL ERROR] Request=${result.request.lr_leave_request_id}`, emailError);
     }
-
+await refreshAbsentRecords();
     return successResponse(res, 200, result, "Leave request edited successfully and sent for approval again.");
   } catch (error) {
     console.error("[EDIT LEAVE ERROR]", error);
@@ -2639,7 +2660,7 @@ exports.rejectLeave = async (req, res) => {
     } catch (emailError) {
       console.error(`[LEAVE REJECTION EMAIL ERROR] Request=${leaveRequestId}`, emailError);
     }
-
+await refreshAbsentRecords();
     return successResponse(
       res,
       200,
