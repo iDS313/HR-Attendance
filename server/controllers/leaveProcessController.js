@@ -1730,14 +1730,13 @@ exports.approveLeave = async (req, res) => {
         throw error;
       }
 
-      await validateApprovalAttendance(
-        client,
-        leaveRequest.lr_pr_id,        // for the absent and half-day tables
-        leaveRequest.employee_emp_id, // for attendance_logs
-        leaveRequest.from_date_str,
-        leaveRequest.to_date_str,
-        leaveRequest.lr_is_half_day === true
-      );
+     await validateApprovalAttendance(
+  client,
+  leaveRequest.employee_emp_id,
+  leaveRequest.from_date_str,
+  leaveRequest.to_date_str,
+  leaveRequest.lr_is_half_day === true
+);
 
        await validatePastLeaveDates(
         client,
