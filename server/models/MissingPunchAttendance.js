@@ -19,7 +19,8 @@ module.exports = (sequelize, DataTypes) => {
             missing_punch_attendance_day_status_id: { type: DataTypes.INTEGER },
             missing_punch_attendance_is_active: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: true },
             missing_punch_attendance_created_at: { type: DataTypes.DATE },
-            missing_punch_attendance_updated_at: { type: DataTypes.DATE }
+            missing_punch_attendance_updated_at: { type: DataTypes.DATE },
+            missing_punch_attendance_is_visible: { type: DataTypes.BOOLEAN,  allowNull: false, defaultValue: true},
         },
         { tableName: 'missing_punch_attendance', schema: 'public', timestamps: false }
     );

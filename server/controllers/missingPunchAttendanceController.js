@@ -149,7 +149,7 @@ const getMissingPunchAttendance = async (req, res) => {
             return res.status(400).json({ success: false, message: 'search is too long' });
         }
 
-        const where = { missing_punch_attendance_is_active: true };
+        const where = {  missing_punch_attendance_is_active: true, missing_punch_attendance_is_visible: true};
 
         if (prId) where.missing_punch_attendance_pr_id = Number(prId);
         if (actionStatusId) where.missing_punch_attendance_action_status = Number(actionStatusId);
