@@ -1,6 +1,7 @@
 
 const { QueryTypes } = require('sequelize');
 const { sequelize } = require('../db/SequelizeDB');
+const { refreshHalfDayRecords } = require('./halfDayAttendanceService');
 
 const BACKFILL_START_DATE =
     process.env.ATTENDANCE_BACKFILL_START_DATE || '2025-07-01';
@@ -354,6 +355,7 @@ function syncRecentAbsentAttendance() {
 }
 
 async function refreshAbsentRecords() {
+     await refreshHalfDayRecords();
     try {
         await linkAbsentRecords(undefined, { fromDate: BACKFILL_START_DATE });
     } catch (error) {
