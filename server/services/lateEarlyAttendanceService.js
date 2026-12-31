@@ -43,28 +43,44 @@ async function linkLateEarlyRecords(transaction) {
          SET late_early_attendance_leave_request_id = NULL,
              late_early_attendance_regularization_id = x.ar_id,
              late_early_attendance_action_status = x.status_id,
+             late_early_attendance_is_visible = x.is_visible,
              late_early_attendance_updated_at = ${IST_NOW}
          FROM (
              SELECT m.late_early_attendance_record_id AS record_id, r.ar_id,
                     CASE WHEN r.ar_id IS NOT NULL
                          THEN CAST(:takenId AS INTEGER)
                          ELSE CAST(:pendingId AS INTEGER)
-                    END AS status_id
+                    END AS status_id,
+                    NOT (
+                        COALESCE(r.ar_status = 'APPROVED', FALSE)
+                        OR COALESCE(
+                            d.expected_hours > INTERVAL '0'
+                            AND d.total_hours >= d.expected_hours, FALSE)
+                    ) AS is_visible
              FROM public.late_early_attendance m
              LEFT JOIN LATERAL (
-                 SELECT ar.ar_id
+                 SELECT da.total_hours, da.expected_hours
+                 FROM public.daily_attendance da
+                 WHERE da.emp_id = m.late_early_attendance_emp_id
+                   AND da.attendance_date = m.late_early_attendance_attendance_date
+                   AND da.is_current = TRUE
+                 LIMIT 1
+             ) d ON TRUE
+             LEFT JOIN LATERAL (
+                 SELECT ar.ar_id, ar.ar_status
                  FROM public.attendance_regularization ar
                  WHERE ar.ar_pr_id = m.late_early_attendance_pr_id
                    AND ar.ar_attendance_date = m.late_early_attendance_attendance_date
                    AND ar.ar_status IN ('PENDING_MANAGER', 'PENDING_HR', 'APPROVED')
-                 ORDER BY ar.ar_id DESC
+                 ORDER BY (ar.ar_status = 'APPROVED') DESC, ar.ar_id DESC
                  LIMIT 1
              ) r ON TRUE
          ) x
          WHERE le.late_early_attendance_record_id = x.record_id
            AND (le.late_early_attendance_leave_request_id IS NOT NULL
              OR le.late_early_attendance_regularization_id IS DISTINCT FROM x.ar_id
-             OR le.late_early_attendance_action_status IS DISTINCT FROM x.status_id)
+             OR le.late_early_attendance_action_status IS DISTINCT FROM x.status_id
+             OR le.late_early_attendance_is_visible IS DISTINCT FROM x.is_visible)
          RETURNING le.late_early_attendance_record_id`,
         {
             replacements: { pendingId: ids.pending_id, takenId: ids.taken_id },
@@ -74,6 +90,15 @@ async function linkLateEarlyRecords(transaction) {
     );
     return rows.length;
 }
+
+async function refreshLateEarlyRecords() {
+    try {
+        await linkLateEarlyRecords();
+    } catch (error) {
+        console.error('[LATE EARLY REFRESH ERROR]', error);
+    }
+}
+
 /** No arguments -> yesterday only. Today is never included. */
 /** No arguments -> yesterday only. Today is never included. */
 async function syncLateEarlyAttendance({ fromDate = null, toDate = null } = {}) {

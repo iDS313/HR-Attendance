@@ -24,7 +24,8 @@ module.exports = (sequelize, DataTypes) => {
             late_early_attendance_day_status_id: { type: DataTypes.INTEGER },
             late_early_attendance_is_active: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: true },
             late_early_attendance_created_at: { type: DataTypes.DATE },
-            late_early_attendance_updated_at: { type: DataTypes.DATE }
+            late_early_attendance_updated_at: { type: DataTypes.DATE },
+            late_early_attendance_is_visible: { type: DataTypes.BOOLEAN, allowNull: false, defaultValue: true }
         },
         { tableName: 'late_early_attendance', schema: 'public', timestamps: false }
     );

@@ -5,6 +5,7 @@ const { Op } = require("sequelize");
 const { logRegularization, actionStatus } = require("../regularizationAudit"); 
 const { refreshAbsentRecords } = require("../services/absentAttendanceService");
 const { refreshMissingPunchVisibility } = require("../services/missingPunchAttendanceService");
+const { refreshLateEarlyRecords } = require('../services/lateEarlyAttendanceService');
 const ok = (
   res,
   data,
@@ -151,6 +152,7 @@ exports.raiseRequest = async (
 
       await logRegularization(data?.ar_id ?? data?.id, "Created", "Employee", loggedInPrId);  
       await refreshAbsentRecords();
+      await refreshLateEarlyRecords();
       await refreshMissingPunchVisibility();
     return created(
       res,
@@ -238,6 +240,7 @@ exports.cancelRequest = async (
 
       await logRegularization(req.params.id, "Cancelled", "Employee", empPrId); 
       await refreshAbsentRecords();
+      await refreshLateEarlyRecords();
       await refreshMissingPunchVisibility();
     return ok(
       res,
@@ -359,6 +362,7 @@ exports.managerAction = async (
 
        await logRegularization(req.params.id, actionStatus(action), "Manager", managerPrId); 
       await refreshAbsentRecords();
+      await refreshLateEarlyRecords();
       await refreshMissingPunchVisibility();
     return ok(
       res,
@@ -452,6 +456,7 @@ exports.hrAction = async (
 
 await logRegularization(req.params.id, actionStatus(action), "HR", hrPrId);  
 await refreshAbsentRecords();
+await refreshLateEarlyRecords();
 await refreshMissingPunchVisibility();
     return ok(
       res,
@@ -488,6 +493,7 @@ exports.cancelHrAction = async (req, res) => {
 
      await logRegularization(arId, "Cancelled", "HR", hrPrId);
       await refreshAbsentRecords();
+      await refreshLateEarlyRecords();
       await refreshMissingPunchVisibility();
 
     return ok(
