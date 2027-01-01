@@ -4,7 +4,7 @@ const { sequelize } = require('../db/SequelizeDB');
 const { refreshHalfDayRecords } = require('./halfDayAttendanceService');
 
 const BACKFILL_START_DATE =
-    process.env.ATTENDANCE_BACKFILL_START_DATE || '2025-07-01';
+    process.env.ATTENDANCE_BACKFILL_START_DATE || '2026-11-01';
 
 const DAILY_PK = 'id';
 

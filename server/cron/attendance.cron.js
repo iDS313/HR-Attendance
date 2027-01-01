@@ -1,3 +1,8 @@
+const { refreshHalfDayRecords } = require('../services/halfDayAttendanceService');
+const { refreshAbsentRecords } = require("../services/absentAttendanceService");
+const { refreshMissingPunchVisibility } = require("../services/missingPunchAttendanceService");
+const { refreshLateEarlyRecords } = require('../services/lateEarlyAttendanceService');
+
 const {
   loadSchedules,
 } = require("../cron/scheduler.manager");
@@ -9,6 +14,11 @@ const {
     );
 
     await loadSchedules();
+    await refreshAbsentRecords();
+    await refreshLateEarlyRecords();
+    await refreshMissingPunchVisibility();
+    await refreshHalfDayRecords();
+
 
     console.log(
       "[CRON] Scheduler initialized successfully"
