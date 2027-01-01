@@ -538,6 +538,7 @@ function computeAttendance({
   let statusId;
   if (isHoliday) statusId = statusIds.holiday;
   else if (isWeeklyOff) statusId = statusIds.weekly_off;
+  else if (isHalfLeave && punchIn && punchOut) statusId = statusIds.half_day_leave;
   else if (onDuty) statusId = statusIds.present;
   else if (!punchIn) {
     if (!leave) statusId = statusIds.absent;

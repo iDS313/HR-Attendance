@@ -854,7 +854,11 @@ calculated AS
     CASE
       WHEN dk.is_holiday THEN sid.holiday_id
       WHEN dk.is_weekly_off THEN sid.weekly_off_id
-      /* approved leave counts only when there is no punch at all */
+      /* Half-day leave stays visible as the status even with both punches. */
+      WHEN dk.is_half_day_leave
+       AND p.punch_in IS NOT NULL
+       AND p.punch_out IS NOT NULL THEN sid.half_day_leave_id
+      /* Full-day leave is applied only when there are no punches. */
       WHEN p.punch_in IS NULL AND dk.is_paid_leave THEN sid.leave_id
       WHEN p.punch_in IS NULL AND dk.is_unpaid_leave
         THEN COALESCE(sid.unpaid_leave_id, sid.leave_id)
