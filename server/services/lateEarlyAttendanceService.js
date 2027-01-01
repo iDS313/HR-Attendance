@@ -4,6 +4,7 @@ const { sequelize } = require('../db/SequelizeDB');
 const BACKFILL_START_DATE = process.env.ATTENDANCE_BACKFILL_START_DATE || '2025-07-01';
 const DAILY_PK = 'id';
 const RECENT_MONTHS = 2;
+const LATE_EARLY_MINUTES = 100;
 const IST_NOW = `(NOW() AT TIME ZONE 'Asia/Kolkata')`;
 const YESTERDAY = `((CURRENT_TIMESTAMP AT TIME ZONE 'Asia/Kolkata')::DATE - 1)`;
 
@@ -51,21 +52,8 @@ async function linkLateEarlyRecords(transaction) {
                          THEN CAST(:takenId AS INTEGER)
                          ELSE CAST(:pendingId AS INTEGER)
                     END AS status_id,
-                    NOT (
-                        COALESCE(r.ar_status = 'APPROVED', FALSE)
-                        OR COALESCE(
-                            d.expected_hours > INTERVAL '0'
-                            AND d.total_hours >= d.expected_hours, FALSE)
-                    ) AS is_visible
+                    UPPER(TRIM(COALESCE(r.ar_status, ''))) <> 'APPROVED' AS is_visible
              FROM public.late_early_attendance m
-             LEFT JOIN LATERAL (
-                 SELECT da.total_hours, da.expected_hours
-                 FROM public.daily_attendance da
-                 WHERE da.emp_id = m.late_early_attendance_emp_id
-                   AND da.attendance_date = m.late_early_attendance_attendance_date
-                   AND da.is_current = TRUE
-                 LIMIT 1
-             ) d ON TRUE
              LEFT JOIN LATERAL (
                  SELECT ar.ar_id, ar.ar_status
                  FROM public.attendance_regularization ar
@@ -128,14 +116,18 @@ async function syncLateEarlyAttendance({ fromDate = null, toDate = null } = {}) 
              SELECT DISTINCT ON (da.emp_id, da.attendance_date)
                 o.pr_id, da.emp_id, da.attendance_date, da.${DAILY_PK},
                 da.punch_in, da.punch_out,
-                CASE WHEN da.is_late_arrived THEN COALESCE(da.late_arrival, 0) ELSE 0 END,
-                CASE WHEN da.is_early_gone THEN COALESCE(da.early_go, 0) ELSE 0 END,
-                COALESCE(da.is_late_arrived, FALSE), COALESCE(da.is_early_gone, FALSE),
+                COALESCE(da.late_arrival, 0),
+                COALESCE(da.early_go, 0),
+                COALESCE(da.late_arrival, 0) >= :thresholdMinutes,
+                COALESCE(da.early_go, 0) >= :thresholdMinutes,
                 CAST(:pendingId AS INTEGER), TRUE, ${IST_NOW}, ${IST_NOW},
                 sm.sm_shift_id, sm.sm_shift_code, sm.sm_shift_name,
                 sm.sm_start_time, sm.sm_end_time, smd.smd_attendance_status_id
              FROM public.daily_attendance da
              LEFT JOIN public.organizations o ON TRIM(o.or_emp_id) = da.emp_id
+             INNER JOIN public.attendence_status attendance_status
+                     ON attendance_status.id = da.status_id
+                    AND LOWER(TRIM(attendance_status.status_name)) = 'present'
              LEFT JOIN LATERAL (
                  SELECT esr.esr_shift_id
                  FROM public.employee_shift_roster esr
@@ -153,7 +145,8 @@ async function syncLateEarlyAttendance({ fromDate = null, toDate = null } = {}) 
                    AND smd.smd_day_of_week = EXTRACT(DOW FROM da.attendance_date)
                    AND smd.smd_isactive = TRUE
              WHERE da.is_current = TRUE
-               AND (da.is_late_arrived = TRUE OR da.is_early_gone = TRUE)
+               AND (COALESCE(da.late_arrival, 0) >= :thresholdMinutes
+                 OR COALESCE(da.early_go, 0) >= :thresholdMinutes)
                AND ${range('da.attendance_date')}
              ORDER BY da.emp_id, da.attendance_date, o.or_is_active DESC NULLS LAST
              ON CONFLICT (late_early_attendance_emp_id, late_early_attendance_attendance_date)
@@ -175,7 +168,7 @@ async function syncLateEarlyAttendance({ fromDate = null, toDate = null } = {}) 
                 late_early_attendance_is_active = TRUE,
                 late_early_attendance_updated_at = ${IST_NOW}
              RETURNING late_early_attendance_record_id`,
-            options
+            { ...options, replacements: { ...replacements, thresholdMinutes: LATE_EARLY_MINUTES } }
         );
 
         // 2. Link regularization and set Pending / Taken
@@ -190,13 +183,21 @@ async function syncLateEarlyAttendance({ fromDate = null, toDate = null } = {}) 
              WHERE da.emp_id = le.late_early_attendance_emp_id
                AND da.attendance_date = le.late_early_attendance_attendance_date
                AND da.is_current = TRUE
-               AND COALESCE(da.is_late_arrived, FALSE) = FALSE
-               AND COALESCE(da.is_early_gone, FALSE) = FALSE
+               AND (
+                   (COALESCE(da.late_arrival, 0) < :thresholdMinutes
+                    AND COALESCE(da.early_go, 0) < :thresholdMinutes)
+                   OR NOT EXISTS (
+                       SELECT 1
+                       FROM public.attendence_status attendance_status
+                       WHERE attendance_status.id = da.status_id
+                         AND LOWER(TRIM(attendance_status.status_name)) = 'present'
+                   )
+               )
                AND le.late_early_attendance_is_active = TRUE
                AND le.late_early_attendance_regularization_id IS NULL
                AND ${range('le.late_early_attendance_attendance_date')}
              RETURNING le.late_early_attendance_record_id`,
-            options
+            { ...options, replacements: { ...replacements, thresholdMinutes: LATE_EARLY_MINUTES } }
         );
 
         return { saved: saved.length, linked, deactivated: deactivated.length };
@@ -217,5 +218,6 @@ module.exports = {
     linkLateEarlyRecords,
     syncLateEarlyAttendance,
     syncRecentLateEarlyAttendance,
-    backfillLateEarlyAttendance
+    backfillLateEarlyAttendance,
+    refreshLateEarlyRecords
 };

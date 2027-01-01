@@ -8,10 +8,10 @@
  *   1. Look in employee_shift_roster for an active row covering the date
  *      (latest effective_from wins).
  *   2. If that roster row points to an ACTIVE shift_master row  -> use shift_master.
- *   3. Otherwise (no roster row, or shift inactive)             -> use
- *      attendance_settings + attendance_weekly_rules (ISODOW).
- *   Each field falls back individually:
- *      COALESCE(shift_master value, attendance_settings value)
+ *   3. If no roster covers the date, use the active GS-01 shift.
+ *   4. If GS-01 is unavailable, use attendance_settings and
+ *      attendance_weekly_rules (ISODOW).
+ *   Shift fields fall back individually to attendance settings when missing.
  *
  * PUNCHES (several in / out punches per day)
  *   Devices send punch_type = 'IN' for every scan, so punch_type is ignored.
@@ -82,7 +82,7 @@ const ALLOWED_TABLES = new Set([
 /* ---------- reusable SQL fragments ---------- */
 
 // Resolve the employee's shift for a date. An active roster takes priority.
-// Once an employee's roster has expired, use the active GS-01 General Shift
+// When no active roster covers the date, use the active GS-01 General Shift
 // as the automatic fallback instead of reverting to office attendance times.
 const rosterLateral = (prExpr, dateExpr, shiftAlias = "sm") => `
   LEFT JOIN LATERAL
@@ -116,14 +116,6 @@ const rosterLateral = (prExpr, dateExpr, shiftAlias = "sm") => `
       FROM public.shift_master gs
       WHERE gs.sm_shift_code = 'GS-01'
         AND gs.sm_isactive = TRUE
-        AND EXISTS (
-          SELECT 1
-          FROM public.employee_shift_roster expired
-          WHERE expired.esr_pr_id = ${prExpr}
-            AND expired.esr_isactive = TRUE
-            AND expired.esr_effective_from <= ${dateExpr}
-            AND expired.esr_effective_to < ${dateExpr}
-        )
     ) resolved
     ORDER BY resolved.fallback_priority, resolved.esr_effective_from DESC NULLS LAST,
       resolved.esr_roster_id DESC NULLS LAST
@@ -144,6 +136,7 @@ const defaultsLateral = (dateExpr) => `
       COALESCE(wr.end_time, cfg.office_end_time) AS end_time,
       COALESCE(cfg.grace_period_minutes, 0) AS grace_in_minutes,
       COALESCE(cfg.early_go_minutes, 0) AS grace_out_minutes,
+      COALESCE(cfg.early_go_minutes, ${EARLY_GO_THRESHOLD_MINUTES}) AS early_go_minutes,
       wr.half_day_hours,
       wr.full_day_hours,
       COALESCE(wr.is_working_day, TRUE) AS is_working_day
@@ -166,6 +159,7 @@ const shiftColumns = `
     COALESCE(sm.sm_end_time, defaults.end_time) AS sm_end_time,
     COALESCE(sm.sm_grace_in_minutes, defaults.grace_in_minutes, 0) AS sm_grace_in_minutes,
     COALESCE(sm.sm_grace_out_minutes, defaults.grace_out_minutes, 0) AS sm_grace_out_minutes,
+    COALESCE(sm.sm_early_go_minutes, defaults.early_go_minutes, ${EARLY_GO_THRESHOLD_MINUTES}) AS sm_early_go_minutes,
     COALESCE(sm.sm_half_day_hours, defaults.half_day_hours) AS sm_half_day_hours,
     COALESCE(
       sm.sm_expected_hours,
@@ -852,7 +846,7 @@ calculated AS
       WHEN dk.half_day_part = 'SECOND_HALF' THEN FALSE
       WHEN sr.expected_end IS NULL THEN FALSE
       WHEN p.punch_out <
-           (sr.expected_end - MAKE_INTERVAL(mins => ${EARLY_GO_THRESHOLD_MINUTES}))
+           (sr.expected_end - MAKE_INTERVAL(mins => COALESCE(sr.sm_early_go_minutes, ${EARLY_GO_THRESHOLD_MINUTES})))
         THEN TRUE
       ELSE FALSE
     END AS is_early_gone,

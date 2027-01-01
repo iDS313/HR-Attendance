@@ -3,7 +3,7 @@ const { sequelize } = require('../db/SequelizeDB');
 
 const BACKFILL_START_DATE = process.env.ATTENDANCE_BACKFILL_START_DATE || '2025-07-01';
 const DAILY_PK = 'id'; // primary key column of daily_attendance
-// Punch-in at/after this time => worked "Second Half", otherwise "First Half"
+// Session boundary used to identify which half was missed for a half-day row.
 const HALF_DAY_SPLIT_TIME = process.env.HALF_DAY_SPLIT_TIME || '13:00';
 const RECENT_MONTHS = 2; // daily cron looks back this many months
 const IST_NOW = `(NOW() AT TIME ZONE 'Asia/Kolkata')`;
@@ -122,7 +122,7 @@ async function syncHalfDayAttendance({ fromDate = null, toDate = null } = {}) {
                 o.pr_id, da.emp_id, da.attendance_date, da.${DAILY_PK},
                 da.punch_in, da.punch_out, da.total_hours, da.expected_hours,
                 CASE WHEN da.punch_in::TIME >= CAST(:splitTime AS TIME)
-                     THEN 'Second Half' ELSE 'First Half' END,
+                     THEN 'First Half' ELSE 'Second Half' END,
                 TRUE, ${IST_NOW}, ${IST_NOW},
                 sm.sm_shift_id, sm.sm_shift_code, sm.sm_shift_name,
                 sm.sm_start_time, sm.sm_end_time, smd.smd_attendance_status_id

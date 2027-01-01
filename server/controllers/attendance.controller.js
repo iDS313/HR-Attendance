@@ -682,7 +682,7 @@ exports.processAndSendAttendanceReport = async (
         COALESCE(TO_CHAR(a.attendance_date, 'DD-MM-YYYY'), TO_CHAR(:todayIST::DATE, 'DD-MM-YYYY')) AS attendance_date,
         TO_CHAR(a.punch_in::TIMESTAMP, 'HH12:MI AM') AS punch_in,
         TO_CHAR(a.punch_out::TIMESTAMP, 'HH12:MI AM') AS punch_out,
-        COALESCE(sm.sm_shift_name, 'Default Shift') AS shift_name,
+        COALESCE(sm.sm_shift_name) AS shift_name,
         TO_CHAR(COALESCE(sm.sm_start_time, defaults.start_time), 'HH12:MI AM') AS shift_start_time,
         TO_CHAR(COALESCE(sm.sm_end_time, defaults.end_time), 'HH12:MI AM') AS shift_end_time,
         CASE
