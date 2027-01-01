@@ -719,11 +719,15 @@ leave_info AS
     ) AS unpaid_leave_request_id,
     BOOL_OR(COALESCE(lr.lr_is_half_day, FALSE)) AS is_half_day_leave,
     MAX(lr.lr_half_day) FILTER (WHERE lr.lr_is_half_day = TRUE) AS half_day_part
-  FROM employees e
+    FROM employees e
   JOIN public.leave_requests lr
     ON lr.lr_pr_id = e.pr_id
    AND e.attendance_date BETWEEN lr.lr_from_date AND lr.lr_to_date
-   AND lr.lr_status_id = 2
+   AND lr.lr_status_id IN (
+     SELECT ls.ls_leave_status_id
+     FROM public.leave_status ls
+     WHERE LOWER(TRIM(ls.ls_leave_status_name)) IN ('approved', 'approved by system')
+   )
   LEFT JOIN public.leave_types lt
     ON lt.lt_leave_type_id = lr.lr_leave_type_id
   GROUP BY e.emp_id, e.attendance_date

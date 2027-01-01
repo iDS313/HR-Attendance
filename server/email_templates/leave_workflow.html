@@ -1,0 +1,422 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+
+    <title>{{email_title}}</title>
+
+    <style>
+      body {
+        margin: 0;
+        padding: 0;
+        background-color: #f5f6f8;
+        font-family: Arial, Helvetica, sans-serif;
+        color: #1e293b;
+      }
+      table {
+        border-spacing: 0;
+        border-collapse: collapse;
+      }
+      img {
+        border: 0;
+        display: block;
+      }
+
+      .email-wrapper {
+        width: 100%;
+        background-color: #f5f6f8;
+        padding: 40px 15px;
+      }
+      .email-container {
+        width: 100%;
+        max-width: 600px;
+        margin: 0 auto;
+        background-color: #ffffff;
+        border-radius: 12px;
+        overflow: hidden;
+        box-shadow: 0 4px 20px rgba(15, 23, 42, 0.08);
+      }
+
+      .header {
+        padding: 28px 35px;
+        background-color: #ffffff;
+      }
+      .logo {
+        width: 135px;
+        max-width: 135px;
+        height: auto;
+      }
+      .system-name {
+        color: #336298;
+        font-size: 20px;
+        font-weight: 700;
+        white-space: nowrap;
+      }
+      .header-divider {
+        height: 2px;
+        background-color: #336298;
+        line-height: 2px;
+        font-size: 0;
+      }
+
+      .content {
+        padding: 38px 45px 42px 45px;
+      }
+      .title {
+        margin: 0;
+        color: #336298;
+        font-size: 32px;
+        line-height: 40px;
+        font-weight: 700;
+        text-align: center;
+      }
+      .title-line {
+        width: 115px;
+        height: 3px;
+        background-color: #336298;
+        margin: 20px auto 35px auto;
+      }
+
+      .hello {
+        margin: 0 0 22px 0;
+        font-size: 18px;
+        line-height: 28px;
+        color: #1e293b;
+      }
+      .message {
+        margin: 0 0 25px 0;
+        font-size: 16px;
+        line-height: 27px;
+        color: #334155;
+      }
+
+      .status-badge {
+        display: inline-block;
+        padding: 6px 14px;
+        border-radius: 20px;
+        font-size: 13px;
+        font-weight: 700;
+        color: #ffffff;
+      }
+      .status-approved {
+        background-color: #15803d;
+      }
+      .status-system {
+        background-color: #7c3aed;
+      }
+      .status-rejected {
+        background-color: #b91c1c;
+      }
+      .status-cancelled {
+        background-color: #64748b;
+      }
+      .status-pending {
+        background-color: #d97706;
+      }
+      .status-reminder {
+        background-color: #ea580c;
+      }
+
+      .card {
+        background-color: #f9fafb;
+        border: 1px solid #e5e7eb;
+        border-radius: 10px;
+        padding: 22px;
+        margin-bottom: 22px;
+      }
+      .card-title {
+        margin: 0 0 15px 0;
+        color: #336298;
+        font-size: 18px;
+        line-height: 25px;
+        font-weight: 700;
+      }
+
+      .summary-table {
+        width: 100%;
+        border-collapse: collapse;
+      }
+      .summary-table td {
+        padding: 10px 0;
+        border-bottom: 1px solid #e5e7eb;
+        font-size: 14px;
+        line-height: 20px;
+      }
+      .summary-table tr:last-child td {
+        border-bottom: none;
+      }
+      .label {
+        color: #64748b;
+        width: 45%;
+        vertical-align: top;
+      }
+      .value {
+        color: #1e293b;
+        font-weight: 600;
+        text-align: right;
+        vertical-align: top;
+        word-break: break-word;
+      }
+
+      .step-table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 13px;
+      }
+      .step-table th {
+        text-align: left;
+        color: #64748b;
+        font-weight: 700;
+        padding: 8px 6px;
+        border-bottom: 2px solid #e5e7eb;
+      }
+      .step-table td {
+        padding: 10px 6px;
+        border-bottom: 1px solid #e5e7eb;
+        color: #1e293b;
+        vertical-align: top;
+      }
+      .step-table tr:last-child td {
+        border-bottom: none;
+      }
+
+      .action-message {
+        margin: 5px 0 25px 0;
+        font-size: 15px;
+        line-height: 25px;
+        color: #334155;
+      }
+
+      .footer {
+        background-color: #336298;
+        padding: 30px 35px;
+        text-align: center;
+      }
+      .footer-title {
+        margin: 0;
+        color: #ffffff;
+        font-size: 15px;
+        font-weight: 700;
+      }
+      .footer-divider {
+        height: 1px;
+        background-color: rgba(255, 255, 255, 0.4);
+        margin: 22px 0;
+      }
+      .footer-text {
+        margin: 8px 0 0 0;
+        color: #dbeafe;
+        font-size: 13px;
+        line-height: 20px;
+      }
+      .footer-copy {
+        margin: 0;
+        color: #ffffff;
+        font-size: 14px;
+        line-height: 22px;
+      }
+
+      @media only screen and (max-width: 600px) {
+        .email-wrapper {
+          padding: 20px 10px !important;
+        }
+        .header {
+          padding: 22px 20px !important;
+        }
+        .content {
+          padding: 30px 25px 35px 25px !important;
+        }
+        .title {
+          font-size: 28px !important;
+          line-height: 35px !important;
+        }
+        .system-name {
+          font-size: 15px !important;
+        }
+        .logo {
+          width: 105px !important;
+          max-width: 105px !important;
+        }
+        .card {
+          padding: 18px !important;
+        }
+        .summary-table td,
+        .step-table td {
+          font-size: 13px !important;
+        }
+        .footer {
+          padding: 25px 20px !important;
+        }
+      }
+    </style>
+  </head>
+
+  <body>
+    <table
+      role="presentation"
+      width="100%"
+      cellpadding="0"
+      cellspacing="0"
+      border="0"
+      class="email-wrapper"
+    >
+      <tr>
+        <td align="center">
+          <table
+            role="presentation"
+            width="600"
+            cellpadding="0"
+            cellspacing="0"
+            border="0"
+            class="email-container"
+          >
+            <!-- HEADER -->
+            <tr>
+              <td class="header">
+                <table
+                  role="presentation"
+                  width="100%"
+                  cellpadding="0"
+                  cellspacing="0"
+                  border="0"
+                >
+                  <tr>
+                    <td align="left" valign="middle" width="50%">
+                      <img
+                        src="https://www.i-diligence.com/images/logo/new%20ids18.png"
+                        alt="IDS - iDiligence Solution"
+                        class="logo"
+                      />
+                    </td>
+                    <td
+                      align="right"
+                      valign="middle"
+                      width="50%"
+                      class="system-name"
+                    >
+                      HR-Management System
+                    </td>
+                  </tr>
+                </table>
+              </td>
+            </tr>
+
+            <!-- BLUE DIVIDER -->
+            <tr>
+              <td class="header-divider">&nbsp;</td>
+            </tr>
+
+            <!-- CONTENT -->
+            <tr>
+              <td class="content">
+                <h1 class="title">{{email_heading}}</h1>
+                <div class="title-line"></div>
+
+                <p class="hello">Hello <strong>{{recipient_name}}</strong>,</p>
+
+                <p class="message">{{intro_message}}</p>
+
+                <p style="margin: 0 0 25px 0">
+                  <span class="status-badge {{status_class}}"
+                    >{{status_label}}</span
+                  >
+                </p>
+
+                <!-- EMPLOYEE DETAILS -->
+                <div class="card">
+                  <h3 class="card-title">Employee Details</h3>
+                  <table role="presentation" class="summary-table" width="100%">
+                    <tr>
+                      <td class="label">Employee Name</td>
+                      <td class="value">{{employee_name}}</td>
+                    </tr>
+                    <tr>
+                      <td class="label">Employee ID</td>
+                      <td class="value">{{employee_id}}</td>
+                    </tr>
+                    <tr>
+                      <td class="label">Employee Email</td>
+                      <td class="value">{{employee_email}}</td>
+                    </tr>
+                  </table>
+                </div>
+
+                <!-- LEAVE REQUEST DETAILS -->
+                <div class="card">
+                  <h3 class="card-title">Leave Request Details</h3>
+                  <table role="presentation" class="summary-table" width="100%">
+                    <tr>
+                      <td class="label">Request ID</td>
+                      <td class="value">{{request_id}}</td>
+                    </tr>
+                    <tr>
+                      <td class="label">Applied At</td>
+                      <td class="value">{{applied_at}}</td>
+                    </tr>
+                    <tr>
+                      <td class="label">Leave Type</td>
+                      <td class="value">{{leave_type}}</td>
+                    </tr>
+                    <tr>
+                      <td class="label">From Date</td>
+                      <td class="value">{{from_date}}</td>
+                    </tr>
+                    <tr>
+                      <td class="label">To Date</td>
+                      <td class="value">{{to_date}}</td>
+                    </tr>
+                    <tr>
+                      <td class="label">Total Days</td>
+                      <td class="value">{{total_days}}</td>
+                    </tr>
+                    <tr>
+                      <td class="label">Reason</td>
+                      <td class="value">{{reason}}</td>
+                    </tr>
+                    <tr>
+                      <td class="label">Current Status</td>
+                      <td class="value">{{status_label}}</td>
+                    </tr>
+                  </table>
+                </div>
+
+                <!-- APPROVAL CHAIN PROGRESS -->
+                <div class="card">
+                  <h3 class="card-title">Approval Progress</h3>
+                  <table role="presentation" class="step-table" width="100%">
+                    <tr>
+                      <th>Step</th>
+                      <th>Approver</th>
+                      <th>Status</th>
+                      <th>Action Time</th>
+                    </tr>
+                    {{step_progress_rows}}
+                  </table>
+                </div>
+
+                <!-- ACTION MESSAGE -->
+                <p class="action-message">{{action_message}}</p>
+              </td>
+            </tr>
+
+            <!-- FOOTER -->
+            <tr>
+              <td class="footer">
+                <p class="footer-title">HR-Management System</p>
+                <div class="footer-divider"></div>
+                <p class="footer-copy">
+                  &copy; iDiligence Solution. All rights reserved.
+                </p>
+                <p class="footer-text">
+                  This is an automated email. Please do not reply directly to
+                  this message.
+                </p>
+              </td>
+            </tr>
+          </table>
+        </td>
+      </tr>
+    </table>
+  </body>
+</html>

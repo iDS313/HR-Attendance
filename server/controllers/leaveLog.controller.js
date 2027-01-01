@@ -1,6 +1,8 @@
 const { db } = require("../db/connectDB");
 const { errorResponse, handleDbError } = require("../utils/response");
 const { getLoggedInPrId } = require("./leaveProcessController");
+const { openForMe, involvedAsApprover } = require("../services/leaveWorkflowQueries");
+const { isHrAdmin } = require("../services/leaveWorkflowService");
 
 const isAdmin = async (prId) => {
   const { rows } = await db.query(
@@ -142,20 +144,26 @@ exports.getLeaveLogHistory = async (req, res) => {
   try {
     const prId = getLoggedInPrId(req);
     const id = Number(req.params.leaveRequestId);
+
     if (!Number.isInteger(id) || id <= 0) {
       return errorResponse(res, "Valid leave request ID is required.", 400);
     }
 
-    const leave = await db.query(
-      `SELECT lr_pr_id, lr_reporting_to FROM public.leave_requests WHERE lr_leave_request_id = $1`,
-      [id]
+    const { rows: access } = await db.query(
+      `SELECT
+         (lr.lr_pr_id = $2)
+         OR ${involvedAsApprover("lr", "$2")}
+         OR ${openForMe("lr", "$2")} AS is_participant
+       FROM public.leave_requests lr
+       WHERE lr.lr_leave_request_id = $1`,
+      [id, prId]
     );
-    if (!leave.rows.length) return errorResponse(res, "Leave request not found.", 404);
 
-    const { lr_pr_id, lr_reporting_to } = leave.rows[0];
-    const allowed =
-      [lr_pr_id, lr_reporting_to].map(Number).includes(prId) || (await isAdmin(prId));
-    if (!allowed) return errorResponse(res, "You are not authorized to view these logs.", 403);
+    if (!access.length) return errorResponse(res, "Leave request not found.", 404);
+
+    if (!access[0].is_participant && !(await isHrAdmin(db, prId))) {
+      return errorResponse(res, "You are not authorized to view these logs.", 403);
+    }
 
     const { rows } = await db.query(
       `${SELECT} WHERE l.leave_request_id = $1 ORDER BY l.log_no DESC`,

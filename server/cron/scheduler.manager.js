@@ -25,6 +25,8 @@ const {
   sendEveningAttendanceReport,
 } = require("../services/attendance.report.service");
 
+const { processLeaveSla } = require("../services/leaveSlaProcessor");
+
 const DEFAULT_TIMEZONE = "Asia/Kolkata";
 
 /*
@@ -94,6 +96,7 @@ const jobHandlers = {
   monthly_attendance: generateMonthlyAttendance,
   daily_attendance_report_morning: sendMorningAttendanceReport,
   daily_attendance_report_evening: sendEveningAttendanceReport,
+   leave_sla_processor: processLeaveSla,
 };
 
 

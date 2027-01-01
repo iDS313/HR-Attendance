@@ -213,9 +213,27 @@ function syncRecentLateEarlyAttendance() {
     return syncLateEarlyAttendance({ fromDate: ist.toISOString().slice(0, 10) });
 }
 
+/* Moves the current chain to history. Called before a restart. */
+async function archiveChain(client, requestId) {
+  await client.query(
+    `INSERT INTO public.leave_request_steps_history
+     SELECT s.*, CURRENT_TIMESTAMP
+     FROM public.leave_request_steps s
+     WHERE s.lrs_leave_request_id = $1`,
+    [requestId]
+  );
+  await client.query(
+    `DELETE FROM public.leave_request_steps
+     WHERE lrs_leave_request_id = $1`,
+    [requestId]
+  );
+}
+
 module.exports = {
     linkLateEarlyRecords,
     syncLateEarlyAttendance,
     syncRecentLateEarlyAttendance,
-    backfillLateEarlyAttendance
+    backfillLateEarlyAttendance,
+    refreshLateEarlyRecords,
+    archiveChain
 };
