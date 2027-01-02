@@ -972,14 +972,25 @@ exports.getLeaveRequestById = async (req, res) => {
 
     const lr = result.toJSON();
 
-    // lr_reporting_to now holds the approver of the CURRENT open step (null once the chain is closed)
-    const [employeePersonal, reportingPersonal, employeeOrg, reportingOrg] = await Promise.all([
-      Personal.findOne({ where: { pr_id: lr.lr_pr_id } }),
-      Personal.findOne({ where: { pr_id: lr.lr_reporting_to } }),
-      Organizations.findOne({ where: { pr_id: lr.lr_pr_id } }),
-      Organizations.findOne({ where: { pr_id: lr.lr_reporting_to } }),
-    ]);
+   // Requester's organization row (active, latest)
+    const employeeOrg = await Organizations.findOne({
+      where: { pr_id: lr.lr_pr_id, or_is_active: true },
+      order: [["or_id", "DESC"]],
+    });
 
+    // Fixed reporting manager of the requester, from the same row
+    const reportingPrId = employeeOrg?.or_reporting_to_id ?? null;
+
+    const [employeePersonal, reportingPersonal, reportingOrg] = await Promise.all([
+      Personal.findOne({ where: { pr_id: lr.lr_pr_id } }),
+      reportingPrId ? Personal.findOne({ where: { pr_id: reportingPrId } }) : null,
+      reportingPrId
+        ? Organizations.findOne({
+            where: { pr_id: reportingPrId, or_is_active: true },
+            order: [["or_id", "DESC"]],
+          })
+        : null,
+    ]);
     const payload = {
       lr_leave_request_id: lr.lr_leave_request_id,
       request_id: lr.request_id,
@@ -2309,7 +2320,7 @@ exports.getLeaveChain = async (req, res) => {
       return errorResponse(res, "You are not authorized to view this approval chain.", 403);
     }
 
-        const steps = await loadChain(db, requestId);
+    const steps = await loadChain(db, requestId);
     const { is_participant, ...request } = access[0];
 
     // Can the logged-in user act on the open step right now?

@@ -403,6 +403,43 @@ exports.searchWorkflowEmployees = async (req, res) => {
   }
 };
 
+const APPROVER_EMPLOYEE_ROLE = "HR-MANAGER";
+// GET /api/leave/workflow/approver-candidates?search=
+// Only active employees holding the HR-MANAGER role can be chosen as a specific approver.
+exports.searchApproverCandidates = async (req, res) => {
+  try {
+    await requireHr(getLoggedInPrId(req));
+
+    const search = String(req.query.search || "").trim();
+
+    const { rows } = await db.query(
+      `SELECT o.pr_id,
+              TRIM(o.or_emp_id) AS employee_id,
+              TRIM(COALESCE(p.pr_first_name, '') || ' ' || COALESCE(p.pr_last_name, '')) AS name
+       FROM public.organizations o
+       LEFT JOIN public.personal p ON p.pr_id = o.pr_id
+       WHERE o.or_is_active = TRUE
+         AND EXISTS (
+           SELECT 1
+           FROM public.user_role_relation urr
+           INNER JOIN public.usr_role_master rm ON rm.rm_role_id = urr.rl_role_id
+           WHERE urr.pr_id = o.pr_id
+             AND UPPER(TRIM(rm.rm_role_name)) = $2
+         )
+         AND ($1 = ''
+              OR o.or_emp_id ILIKE '%' || $1 || '%'
+              OR TRIM(COALESCE(p.pr_first_name, '') || ' ' || COALESCE(p.pr_last_name, '')) ILIKE '%' || $1 || '%')
+       ORDER BY name
+       LIMIT 50`,
+      [search, APPROVER_EMPLOYEE_ROLE]
+    );
+
+    return successResponse(res, 200, rows, "Approver candidates fetched successfully.");
+  } catch (error) {
+    return sendError(res, error);
+  }
+};
+
 /* ============================================================
    Write
 ============================================================ */

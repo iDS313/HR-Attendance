@@ -110,7 +110,7 @@ router.post("/workflow/templates", auth, leaveWorkflowController.createWorkflowT
 router.put("/workflow/templates/:id", auth, leaveWorkflowController.updateWorkflowTemplate);
 router.patch("/workflow/templates/:id/status", auth, leaveWorkflowController.setWorkflowTemplateStatus);
 router.get("/workflow/employees", auth, leaveWorkflowController.searchWorkflowEmployees);
-
+router.get("/workflow/approver-candidates", auth, leaveWorkflowController.searchApproverCandidates);
 // Approval route preview: HR for anyone, employee for themselves
 router.get("/workflow/resolve", auth, leaveWorkflowController.resolveWorkflowForEmployee);
 
